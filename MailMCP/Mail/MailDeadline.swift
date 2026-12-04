@@ -1,7 +1,6 @@
 import Foundation
 
 enum MailDeadline {
-    static let searchDefault: TimeInterval = 20
     static let probeDefault: TimeInterval = 8
     static let accountConcurrency = 3
 

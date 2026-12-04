@@ -454,6 +454,8 @@ struct MailSummary: Codable, Hashable, Sendable, Identifiable {
     var mailboxKind: String?
     /// The Message-ID header, for IMAP threading; nil where the provider has native threads.
     var rfcMessageID: String?
+    /// Local MailMCP tags, filled in for agent results; nil when not looked up.
+    var tags: [String]?
 
     init(
         id: String,
@@ -514,6 +516,7 @@ struct MailMessage: Codable, Hashable, Sendable, Identifiable {
     var mailbox: String? = nil
     var mailboxKind: String? = nil
     var rfcMessageID: String? = nil
+    var tags: [String]? = nil
 }
 
 struct MailFolderCount: Codable, Hashable, Sendable, Identifiable {
@@ -535,6 +538,7 @@ struct MailThread: Codable, Hashable, Sendable, Identifiable {
     var date: Date?
     var messageCount: Int
     var isUnread: Bool
+    var tags: [String]? = nil
 }
 
 extension MailThread {
@@ -609,6 +613,7 @@ struct InboxDigest: Codable, Sendable {
     var agingUnread: [MailSummary]
     var topSenders: [MailContact]
     var note: String
+    var freshness: MailboxFreshness?
 }
 
 struct MailAttachmentData: Codable, Hashable, Sendable {

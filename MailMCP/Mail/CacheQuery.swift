@@ -141,39 +141,3 @@ struct TextQuery: Equatable, Sendable {
         return (clauses, bindings)
     }
 }
-
-struct ParsedCacheQuery {
-    var fromTokens: [String] = []
-    var toTokens: [String] = []
-    var subjectTokens: [String] = []
-    var unreadOnly: Bool?
-    var text = TextQuery()
-
-    static func parse(_ raw: String) -> ParsedCacheQuery {
-        var remaining = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        var result = ParsedCacheQuery()
-        if remaining.isEmpty { return result }
-
-        _ = takePrefixedToken(prefix: "in:", from: &remaining)
-        while let token = takePrefixedToken(prefix: "from:", from: &remaining) {
-            result.fromTokens.append(token)
-        }
-        while let token = takePrefixedToken(prefix: "to:", from: &remaining) {
-            result.toTokens.append(token)
-        }
-        while let token = takePrefixedToken(prefix: "subject:", from: &remaining) {
-            result.subjectTokens.append(token)
-        }
-        while let token = takePrefixedToken(prefix: "is:", from: &remaining) {
-            if token.lowercased() == "unread" { result.unreadOnly = true }
-            if token.lowercased() == "read" { result.unreadOnly = false }
-        }
-        remaining = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
-        if remaining.lowercased() == "unseen" {
-            result.unreadOnly = true
-            return result
-        }
-        result.text = TextQuery.parse(remaining)
-        return result
-    }
-}

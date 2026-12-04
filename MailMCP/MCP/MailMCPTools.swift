@@ -17,17 +17,16 @@ enum MailMCPTools {
         ),
         tool(
             "search_messages",
-            "Search messages across selected accounts, including Spam/Junk and Trash/Deleted Items. mailbox=everywhere (default) searches inbox, spam, and trash with provider-specific names. Returns a structured result: status is no_matches, partial, incomplete, unsupported, error, or ok. Use the returned message_id to open mail found in Spam or Trash. Does not mark messages read. " + linkHint,
+            "Search the local copy of mail across accounts, including Spam/Junk and Trash/Deleted Items (mailbox=everywhere, the default). query takes Gmail search syntax, e.g. `from:amazon has:attachment newer_than:30d`, `\"order confirmation\" -in:trash`, `tag:receipts is:unread` (full operator list under query). Never contacts a mail server, so results are as current as each account's last sync: every entry in accounts has freshness.syncedAt (when its last complete sync finished), freshness.syncState, and complete (whether the searched folders are completely stored). If that is too old for the question, call sync_accounts, then search again. Newest first, one entry per message, limit per page (default 20, max 100); total is how many match, and nextCursor fetches the next page. status is ok, partial (matches, but some folders aren't completely stored yet), incomplete (no matches, and some folders aren't completely stored yet), or no_matches. Does not mark messages read. " + linkHint,
             [
                 "account_id": stringProp("Account UUID or email. Repeat as comma-separated values, or omit to search every connected account."),
                 "account_ids": arrayProp("Optional list of account UUIDs or emails. Combined with account_id."),
-                "query": stringProp("Search text. Words must all match; put alternatives in one group to match any of them, e.g. `(flight trip itinerary) Tokyo` or `invoice OR receipt`. \"quoted phrase\" matches words in order, -word excludes. Matching is by exact word, not meaning, so list synonyms yourself. Also from:, to:, subject:, after:YYYY-MM-DD, before:YYYY-MM-DD, in:spam / in:trash / in:everywhere."),
-                "mailbox": stringProp("Canonical folder: everywhere (default), spam, trash, inbox, all, or a provider folder name. Comma-separated lists are allowed."),
+                "query": stringProp("Gmail search syntax, answered from the local copy. Words must all match; put alternatives in one group to match any of them, e.g. `(flight trip itinerary) Tokyo` or `invoice OR receipt`; parentheses and braces always mean any-of, also after an operator: `from:(alice bob)`. \"quoted phrase\" matches words in order; - negates a word, phrase, operator or group (`-from:noreply -in:trash`). Matching is by exact word, not meaning, so list synonyms yourself; Chinese, Japanese and Korean words match as character sequences. Operators: from:, to: (also Cc/Bcc), cc:, bcc:, subject: (from:me / to:me mean the account itself); in:inbox / in:spam / in:trash / in:anywhere or a folder name (top-level in: picks the folders searched); label:name (a Gmail label or folder; spaces and slashes may be written as hyphens); is:unread, is:read, is:starred; has:attachment, filename:pdf, has:userlabels, has:nouserlabels; larger:5M, smaller:100K, size:; tag:name (local MailMCP tags, nested ones included; see list_tags); after:/before:/older:/newer: YYYY/MM/DD or YYYY-MM-DD; older_than:/newer_than: 3d, 2w, 6m, 1y; rfc822msgid:. Other Gmail operators (category:, list:, deliveredto:, is:important, AROUND) return an error naming the operator. has:attachment and filename: see only messages whose content is stored (freshness.bodiesSearchable)."),
+                "mailbox": stringProp("Canonical folder: everywhere (default), spam, trash, inbox, all, or a folder name. Comma-separated lists are allowed."),
                 "after": stringProp("Optional inclusive start date (YYYY-MM-DD or ISO-8601)."),
                 "before": stringProp("Optional exclusive end date (YYYY-MM-DD or ISO-8601)."),
-                "limit": numberProp("Maximum messages to return (default 20)."),
-                "cursor": stringProp("Pagination cursor from a previous nextCursor."),
-                "timeout_seconds": numberProp("Deadline for the whole search (default 20). Partial results are returned on timeout.")
+                "limit": numberProp("Messages per page (default 20, max 100)."),
+                "cursor": stringProp("nextCursor from the previous page of the same search.")
             ]
         ),
         tool(
@@ -41,11 +40,13 @@ enum MailMCPTools {
         ),
         tool(
             "list_threads",
-            "List conversation threads matching an optional query. Pass a thread id to get_thread to read the whole conversation.",
+            "List conversations with a matching message from the local copy, newest first. Never contacts a mail server; freshness.syncedAt says how current the copy is. Pass a thread id to get_thread to read the conversation. limit per page (default 20, max 100); total is how many conversations match, and nextCursor fetches the next page.",
             [
                 "account_id": stringProp("Account UUID or email."),
-                "query": stringProp("Optional search query."),
-                "limit": numberProp("Maximum threads (default 20).")
+                "query": stringProp("Optional search, same syntax as search_messages."),
+                "mailbox": stringProp("Folder to look in: inbox (default), everywhere, spam, trash, all, or a folder name."),
+                "limit": numberProp("Conversations per page (default 20, max 100)."),
+                "cursor": stringProp("nextCursor from the previous page.")
             ]
         ),
         tool(
@@ -102,10 +103,9 @@ enum MailMCPTools {
         ),
         tool(
             "list_folders",
-            "List mailbox folders. Does not fetch message counts unless include_counts=true (slow on IMAP/Gmail). Use probe_accounts for a fast connection check and Spam/Trash names.",
+            "List folders from the local copy, with message and unread counts as of the last sync. Never contacts a mail server; use probe_accounts for a live connection check.",
             [
-                "account_id": stringProp("Account UUID or email. Optional if only one account exists."),
-                "include_counts": stringProp("true to include message and unread counts. Default false.")
+                "account_id": stringProp("Account UUID or email. Optional if only one account exists.")
             ]
         ),
         tool(
@@ -118,6 +118,37 @@ enum MailMCPTools {
             ]
         ),
         tool(
+            "sync_accounts",
+            "Sync accounts with their mail servers now so later reads see new mail. Omit account_id for every account. Returns right away with what happened to each account (queued, already_syncing, already_queued) and its freshness. With wait_seconds (max 120) it waits up to that long for the syncs to finish, then reports updated freshness. A sync keeps running in MailMCP after the call returns; later results show it in freshness.syncedAt and syncState. Downloads mail; changes nothing on the server.",
+            [
+                "account_id": stringProp("Account UUID or email. Repeat as comma-separated values, or omit for every connected account."),
+                "account_ids": arrayProp("Optional list of account UUIDs or emails. Combined with account_id."),
+                "wait_seconds": numberProp("Wait up to this many seconds for the syncs to finish (default 0, max 120).")
+            ]
+        ),
+        tool(
+            "tag_messages",
+            "Add or remove local MailMCP tags. Tags are kept on this Mac only: no server or person sees them, and they don't change the mail. Target messages by message_ids (each message, every folder copy), thread_ids (the whole conversation, including replies that arrive later), or query (every local match of a search_messages query, up to 5000; an empty query is refused). Names are case-insensitive; use / to nest (tag:work also finds work/acme). Removing a tag from a message also removes it from its conversation. Find tagged mail with search_messages query tag:name or -tag:name; results carry each message's tags. list_tags shows existing tags; reuse their names rather than inventing near-duplicates.",
+            [
+                "account_id": stringProp("Account UUID or email. Required with message_ids or thread_ids. With query, comma-separated values or omitted for every account."),
+                "account_ids": arrayProp("Optional list of account UUIDs or emails for query. Combined with account_id."),
+                "message_ids": arrayProp("Message ids from search_messages or get_thread."),
+                "thread_ids": arrayProp("Conversation ids from list_threads (or any message id in the conversation)."),
+                "query": stringProp("Tag every match of this search_messages query instead of listing ids, e.g. `from:billing@example.com has:attachment`."),
+                "mailbox": stringProp("Folders the query searches: everywhere (default), inbox, spam, trash, all, or a folder name."),
+                "add": arrayProp("Tag names to add, e.g. [\"receipts\", \"travel/2026\"]. New names create the tag."),
+                "remove": arrayProp("Tag names to remove."),
+                "color": stringProp("Optional color for the tags in add: red, orange, yellow, green, mint, teal, blue, indigo, purple, pink, brown, gray, or none.")
+            ]
+        ),
+        tool(
+            "list_tags",
+            "List local MailMCP tags with how many stored messages and conversations carry each. Search with tag:name in search_messages.",
+            [
+                "account_id": stringProp("Optional account UUID or email to count for; omit to count across every account.")
+            ]
+        ),
+        tool(
             "confirm_send",
             "Confirm a pending send after the user asked you to send it. Still requires send safety mode.",
             [
@@ -127,17 +158,18 @@ enum MailMCPTools {
         ),
         tool(
             "get_thread",
-            "Read a conversation in date order. Pass a thread id from list_threads or a message id. " + linkHint,
+            "Read a conversation from the local copy, oldest first. Returns the newest limit messages (default 20, max 100); when hasOlder is true, nextCursor returns the ones before them. Pass a thread id from list_threads or any message id in the conversation. A message stored as headers only is downloaded once to read its text, as get_message does. " + linkHint,
             [
                 "account_id": stringProp("Account UUID or email."),
                 "thread_id": stringProp("Thread id or message id."),
-                "limit": numberProp("Maximum messages (default 20).")
+                "limit": numberProp("Messages per page (default 20, max 100)."),
+                "cursor": stringProp("nextCursor from the previous page, for older messages.")
             ],
             required: ["thread_id"]
         ),
         tool(
             "inbox_digest",
-            "Unread snapshot: aging mail, top senders, and snoozed items. Read only. " + linkHint,
+            "Unread snapshot of the local Inbox: aging mail, top senders, and snoozed items, with freshness.syncedAt. Read only; never contacts a mail server. " + linkHint,
             [
                 "account_id": stringProp("Account UUID or email."),
                 "limit": numberProp("How many unread items to sample (default 20).")
@@ -145,7 +177,7 @@ enum MailMCPTools {
         ),
         tool(
             "list_contacts",
-            "People you write to most, from Sent mail.",
+            "People you write to most, from the local copy of Sent mail.",
             [
                 "account_id": stringProp("Account UUID or email."),
                 "limit": numberProp("Maximum contacts (default 20).")
@@ -153,7 +185,7 @@ enum MailMCPTools {
         ),
         tool(
             "suggest_recipients",
-            "Filter frequent contacts by a name or address fragment.",
+            "Filter frequent contacts (from the local copy of Sent mail) by a name or address fragment.",
             [
                 "account_id": stringProp("Account UUID or email."),
                 "query": stringProp("Substring to match."),
@@ -284,22 +316,16 @@ enum MailMCPTools {
 
         case "list_folders":
             let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            let mail = try state.provider(for: account)
-            let includeCounts = bool(arguments["include_counts"])
-            let folders = try await MailDeadline.withTimeout(seconds: includeCounts ? 45 : MailDeadline.probeDefault) {
-                try await mail.listFolders(includeCounts: includeCounts)
-            }
-            let sorted = includeCounts
-                ? folders.sorted { ($0.messages ?? -1) > ($1.messages ?? -1) }
-                : folders.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            let folders = MailboxCacheStore.shared.cachedFolders(accountID: account.id)
+                .map { MailFolderCount(name: $0.name, messages: $0.messages, unseen: $0.unseen, selectable: $0.selectable, remoteID: $0.remoteID) }
             return try encode(FolderCensus(
                 account: account.email,
-                folderCount: sorted.count,
-                includeCounts: includeCounts,
-                note: includeCounts
-                    ? "Folder counts can overlap (Gmail All Mail includes Inbox, Sent, etc.)."
-                    : "Counts omitted. Pass include_counts=true if you need them. Use mailbox=spam/trash/everywhere on search_messages.",
-                folders: sorted
+                folderCount: folders.count,
+                note: folders.isEmpty
+                    ? "No folders are stored for this account yet. Call sync_accounts, then list again."
+                    : "From the local copy; counts are as of each folder's last sync and can overlap (Gmail All Mail includes Inbox, Sent, etc.).",
+                folders: folders,
+                freshness: MailboxFreshness.of(account, state: state)
             ))
 
         case "probe_accounts":
@@ -308,18 +334,40 @@ enum MailMCPTools {
         case "search_messages":
             return try await searchMessages(state: state, arguments: arguments)
 
+        case "sync_accounts":
+            return try await syncAccounts(state: state, arguments: arguments)
+
+        case "tag_messages":
+            return try await tagMessages(state: state, arguments: arguments)
+
+        case "list_tags":
+            let account = try string(arguments["account_id"]).flatMap { $0.isEmpty ? nil : $0 }.map { try state.resolveAccount(idOrEmail: $0) }
+            return try encode(TagListing(
+                account: account?.email,
+                tags: MailboxCacheStore.shared.tagList(accountID: account?.id),
+                note: "Counts are of stored messages and of whole conversations. Find tagged mail with search_messages query tag:name; nested tags (name/child) are included."
+            ))
+
         case "get_message":
             let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
             let mail = try state.provider(for: account)
             guard let id = string(arguments["message_id"]) else {
                 throw MailMCPError.invalidInput("message_id is required")
             }
-            return try encodeLinked(try await mail.getMessage(id: id))
+            var message = try await mail.getMessage(id: id)
+            message.tags = MailboxCacheStore.shared.tagsByMessage(accountID: account.id, ids: [message.id])[message.id]
+            return try encodeLinked(message)
 
         case "list_threads":
             let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            let mail = try state.provider(for: account)
-            let result = try await mail.listThreads(query: string(arguments["query"]), limit: int(arguments["limit"]) ?? 20)
+            let freshness = MailboxFreshness.of(account, state: state)
+            let query = string(arguments["query"]) ?? ""
+            let mailbox = string(arguments["mailbox"])?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let limit = int(arguments["limit"])
+            let cursor = try LocalCursor.threadPosition(string(arguments["cursor"]))
+            let result = try await Task.detached(priority: .userInitiated) {
+                try LocalMailSearch.threads(account: account, freshness: freshness, query: query, mailbox: mailbox, limit: limit, cursor: cursor)
+            }.value
             return try encode(result)
 
         case "modify_message":
@@ -379,55 +427,39 @@ enum MailMCPTools {
             return try encode(state.pendingSends)
 
         case "get_thread":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            let mail = try state.provider(for: account)
-            guard let threadID = string(arguments["thread_id"]) else {
-                throw MailMCPError.invalidInput("thread_id is required")
-            }
-            return try encodeLinked(try await mail.getThread(id: threadID, limit: int(arguments["limit"]) ?? 20))
+            return try await getThread(state: state, arguments: arguments)
 
         case "inbox_digest":
             let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            let mail = try state.provider(for: account)
-            let limit = int(arguments["limit"]) ?? 20
-            let inboxTotal = try? await mail.messageCount(query: "")
-            let unread = try await mail.search(query: "is:unread", limit: max(limit, 20)).filter(\.isUnread)
+            let limit = LocalMailSearch.clampLimit(int(arguments["limit"]))
+            let freshness = MailboxFreshness.of(account, state: state)
             let snoozedIDs = Set(SnoozeStore.active(accountID: account.id).map(\.messageID))
-            let visible = unread.filter { !snoozedIDs.contains($0.id) }
-            let weekAgo = Date().addingTimeInterval(-7 * 24 * 3600)
-            var senderCounts: [String: Int] = [:]
-            for item in visible {
-                senderCounts[item.from, default: 0] += 1
-            }
-            let digest = InboxDigest(
-                account: account.email,
-                inboxTotal: inboxTotal ?? unread.count,
-                inboxUnread: unread.count,
-                snoozed: snoozedIDs.count,
-                needsReply: Array(visible.prefix(limit)),
-                agingUnread: visible.filter { ($0.date ?? Date()) < weekAgo },
-                topSenders: senderCounts.map { MailContact(address: $0.key, name: $0.key, count: $0.value) }
-                    .sorted { $0.count > $1.count }
-                    .prefix(8)
-                    .map { $0 },
-                note: "Snoozed messages are omitted from needs_reply. Digest does not change mail."
-            )
+            let digest = await Task.detached(priority: .userInitiated) {
+                LocalMailSearch.digest(account: account, limit: limit, snoozed: snoozedIDs, freshness: freshness)
+            }.value
             return try encodeLinked(digest)
 
         case "list_contacts":
             let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            let mail = try state.provider(for: account)
-            return try encode(try await mail.frequentContacts(limit: int(arguments["limit"]) ?? 20))
+            let contacts = MailboxCacheStore.shared.frequentContacts(
+                accountID: account.id,
+                accountEmail: account.email,
+                limit: LocalMailSearch.clampLimit(int(arguments["limit"]))
+            )
+            return try encode(ContactList(account: account.email, contacts: contacts, freshness: MailboxFreshness.of(account, state: state)))
 
         case "suggest_recipients":
             let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            let mail = try state.provider(for: account)
             let query = (string(arguments["query"]) ?? "").lowercased()
-            let contacts = try await mail.frequentContacts(limit: 40)
+            let contacts = MailboxCacheStore.shared.frequentContacts(accountID: account.id, accountEmail: account.email, limit: 40)
             let filtered = query.isEmpty ? contacts : contacts.filter {
                 $0.address.lowercased().contains(query) || $0.name.lowercased().contains(query)
             }
-            return try encode(Array(filtered.prefix(int(arguments["limit"]) ?? 8)))
+            return try encode(ContactList(
+                account: account.email,
+                contacts: Array(filtered.prefix(int(arguments["limit"]) ?? 8)),
+                freshness: MailboxFreshness.of(account, state: state)
+            ))
 
         case "list_drafts":
             let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
@@ -664,9 +696,109 @@ enum MailMCPTools {
     private struct FolderCensus: Encodable {
         var account: String
         var folderCount: Int
-        var includeCounts: Bool
         var note: String
         var folders: [MailFolderCount]
+        var freshness: MailboxFreshness
+    }
+
+    private struct ContactList: Encodable {
+        var account: String
+        var contacts: [MailContact]
+        var freshness: MailboxFreshness
+    }
+
+    private struct TagListing: Encodable {
+        var account: String?
+        var tags: [TagSummary]
+        var note: String
+    }
+
+    private struct TagAccountResult: Encodable {
+        var account: String
+        var messages: Int
+        var conversations: Int
+        var matched: Int?
+        var notFound: [String]?
+    }
+
+    private struct TagResult: Encodable {
+        var status: String
+        var added: [String]
+        var removed: [String]
+        var accounts: [TagAccountResult]
+        var tags: [TagSummary]
+        var note: String?
+    }
+
+    private static let tagQueryCap = 5000
+
+    @MainActor
+    private static func tagMessages(state: AppState, arguments: [String: Any]) async throws -> String {
+        let add = try strings(arguments["add"]).map(TagName.validated)
+        let remove = try strings(arguments["remove"]).map(TagName.validated)
+        let color = try TagColor.parse(string(arguments["color"]))
+        guard !add.isEmpty || !remove.isEmpty else {
+            throw MailMCPError.invalidInput("Pass tag names in add or remove.")
+        }
+        let messageIDs = strings(arguments["message_ids"])
+        let threadIDs = strings(arguments["thread_ids"])
+        let query = string(arguments["query"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let store = MailboxCacheStore.shared
+        var results: [TagAccountResult] = []
+        var note: String?
+
+        if !messageIDs.isEmpty || !threadIDs.isEmpty {
+            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
+            let change = await Task.detached(priority: .userInitiated) {
+                store.applyTags(accountID: account.id, messageIDs: messageIDs, threadIDs: threadIDs, add: add, remove: remove, color: color, source: "agent")
+            }.value
+            results.append(TagAccountResult(
+                account: account.email,
+                messages: change.messages,
+                conversations: change.conversations,
+                notFound: change.notFound.isEmpty ? nil : change.notFound
+            ))
+            if !change.notFound.isEmpty {
+                note = "Ids in notFound aren't in the local copy; use ids from search_messages, list_threads or get_thread (after sync_accounts for new mail)."
+            }
+        } else if arguments["query"] != nil {
+            guard !query.isEmpty else {
+                throw MailMCPError.invalidInput("An empty query would tag every message; pass a query that selects the mail to tag.")
+            }
+            let accounts = try state.resolveAccounts(ids: accountIDs(arguments))
+            let mailbox = string(arguments["mailbox"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var capped = false
+            for account in accounts {
+                let found = try await Task.detached(priority: .userInitiated) {
+                    try LocalMailSearch.allMatches(account: account, query: query, mailbox: mailbox, cap: tagQueryCap)
+                }.value
+                guard !found.ids.isEmpty else { continue }
+                capped = capped || found.total > found.ids.count
+                let change = await Task.detached(priority: .userInitiated) {
+                    store.applyTags(accountID: account.id, messageIDs: found.ids, threadIDs: [], add: add, remove: remove, color: color, source: "agent")
+                }.value
+                results.append(TagAccountResult(account: account.email, messages: change.messages, conversations: 0, matched: found.total))
+            }
+            if capped {
+                note = "Only the newest \(tagQueryCap) matches per account were changed; narrow the query and call again for the rest."
+            } else if results.isEmpty {
+                note = "No local matches, so nothing changed."
+            }
+        } else if color != nil, remove.isEmpty {
+            for name in add { store.setTagColor(name, color: color) }
+        } else {
+            throw MailMCPError.invalidInput("Pass message_ids, thread_ids or query to say which mail to tag.")
+        }
+
+        let touched = Set((add + remove).map(TagName.key))
+        return try encode(TagResult(
+            status: "ok",
+            added: add,
+            removed: remove,
+            accounts: results,
+            tags: store.tagList().filter { touched.contains($0.id) },
+            note: note
+        ))
     }
 
     private static func accountIDs(_ arguments: [String: Any]) -> [String] {
@@ -680,21 +812,117 @@ enum MailMCPTools {
     @MainActor
     private static func searchMessages(state: AppState, arguments: [String: Any]) async throws -> String {
         let accounts = try state.resolveAccounts(ids: accountIDs(arguments))
-        let pairs: [(MailAccount, any MailProviding)] = try accounts.map { account in
-            (account, try state.provider(for: account))
-        }
-        let request = MailSearchRequest(
+        let scoped = accounts.map { (account: $0, freshness: MailboxFreshness.of($0, state: state)) }
+        let request = LocalSearchRequest(
             query: string(arguments["query"]) ?? "",
             mailbox: string(arguments["mailbox"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-            accountIDs: accounts.map(\.email),
             after: MailSearchQuery.parseDate(string(arguments["after"]) ?? ""),
             before: MailSearchQuery.parseDate(string(arguments["before"]) ?? ""),
-            limit: int(arguments["limit"]) ?? 20,
-            skip: SearchCursor.decode(string(arguments["cursor"])),
-            timeout: Double(int(arguments["timeout_seconds"]) ?? Int(MailDeadline.searchDefault))
+            limit: int(arguments["limit"]),
+            cursor: try LocalCursor.messagePosition(string(arguments["cursor"]))
         )
-        let result = await MailSearchCoordinator.run(accounts: pairs, request: request)
+        let result = try await Task.detached(priority: .userInitiated) {
+            try LocalMailSearch.search(accounts: scoped, request: request)
+        }.value
         return try encodeLinked(result)
+    }
+
+    @MainActor
+    private static func getThread(state: AppState, arguments: [String: Any]) async throws -> String {
+        let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
+        guard let threadID = string(arguments["thread_id"])?.trimmingCharacters(in: .whitespacesAndNewlines), !threadID.isEmpty else {
+            throw MailMCPError.invalidInput("thread_id is required")
+        }
+        let limit = LocalMailSearch.clampLimit(int(arguments["limit"]))
+        let skip = try LocalCursor.olderThan(string(arguments["cursor"]))
+        let freshness = MailboxFreshness.of(account, state: state)
+        let found = await Task.detached(priority: .userInitiated) {
+            LocalMailSearch.threadMembers(account: account, id: threadID)
+        }.value
+        guard !found.members.isEmpty else {
+            throw MailMCPError.invalidInput("No conversation \(threadID) in the local copy of \(account.email). Use an id from list_threads or search_messages; for mail that arrived since the last sync, call sync_accounts first.")
+        }
+        let page = LocalMailSearch.threadSlice(found.members, skipNewest: skip, limit: limit)
+        let mail = try state.provider(for: account)
+        var messages: [MailMessage] = []
+        var unavailable: [String] = []
+        for summary in page.slice {
+            if let message = try? await mail.getMessage(id: summary.id) {
+                messages.append(message)
+            } else {
+                unavailable.append(summary.id)
+            }
+        }
+        let tags = MailboxCacheStore.shared.tagsByMessage(accountID: account.id, ids: messages.map(\.id))
+        for index in messages.indices {
+            messages[index].tags = tags[messages[index].id]
+        }
+        let returned = skip + page.slice.count
+        return try encodeLinked(LocalThreadResponse(
+            account: account.email,
+            accountID: account.id.uuidString,
+            threadID: found.key,
+            total: found.members.count,
+            returned: messages.count,
+            hasOlder: page.hasOlder,
+            nextCursor: page.hasOlder ? LocalCursor.encode(olderThan: returned) : nil,
+            messages: messages,
+            unavailable: unavailable,
+            freshness: freshness,
+            note: page.hasOlder
+                ? "Oldest first. \(found.members.count - returned) earlier messages; pass nextCursor for them."
+                : "Oldest first. This is the start of the conversation."
+        ))
+    }
+
+    private static let maxSyncWait = 120.0
+
+    @MainActor
+    private static func syncAccounts(state: AppState, arguments: [String: Any]) async throws -> String {
+        let accounts = try state.resolveAccounts(ids: accountIDs(arguments))
+        let wait = min(max(Double(int(arguments["wait_seconds"]) ?? 0), 0), maxSyncWait)
+        let outcomes = state.queueMailboxSync(accounts)
+        let ids = accounts.map(\.id)
+        let started = Date()
+        while wait > 0, state.isSyncPending(ids), Date().timeIntervalSince(started) < wait {
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        let running = state.isSyncPending(ids)
+        let note: String
+        if !running {
+            note = "Finished. An account with freshness.syncIssue set stopped short; its stored mail is as of that point."
+        } else if wait > 0 {
+            note = "Still syncing after \(Int(wait)) s; it continues in MailMCP. Reads now return what is stored so far; check freshness.syncState later."
+        } else {
+            note = "Started; the syncs run in MailMCP. Pass wait_seconds to wait for them, or check freshness.syncState in later results."
+        }
+        return try encode(SyncRequestResult(
+            status: running ? "running" : "finished",
+            waitedSeconds: Int(Date().timeIntervalSince(started).rounded()),
+            accounts: accounts.map {
+                SyncRequestRow(
+                    account: $0.email,
+                    accountID: $0.id.uuidString,
+                    request: (outcomes[$0.id] ?? .alreadyQueued).rawValue,
+                    freshness: MailboxFreshness.of($0, state: state)
+                )
+            },
+            note: note
+        ))
+    }
+
+    private struct SyncRequestRow: Encodable {
+        var account: String
+        var accountID: String
+        var request: String
+        var freshness: MailboxFreshness
+    }
+
+    private struct SyncRequestResult: Encodable {
+        var status: String
+        var waitedSeconds: Int
+        var accounts: [SyncRequestRow]
+        var note: String
     }
 
     @MainActor

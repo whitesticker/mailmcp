@@ -1168,16 +1168,40 @@ final class AppState: ObservableObject {
     /// Returns how many were added; safe to call while earlier ones are still running.
     @discardableResult
     func syncAllIdleMailboxes() -> Int {
-        let added = allUnlockedAccounts.filter {
-            !syncingAccountIDs.contains($0.id) && !queuedSyncAccountIDs.contains($0.id)
+        queueMailboxSync(allUnlockedAccounts).values.filter { $0 == .queued }.count
+    }
+
+    enum SyncRequestOutcome: String, Sendable {
+        case queued
+        case alreadySyncing = "already_syncing"
+        case alreadyQueued = "already_queued"
+    }
+
+    /// Adds the mailboxes to the Sync All queue, skipping any already syncing or queued.
+    @discardableResult
+    func queueMailboxSync(_ accounts: [MailAccount]) -> [UUID: SyncRequestOutcome] {
+        var outcomes: [UUID: SyncRequestOutcome] = [:]
+        for account in accounts where outcomes[account.id] == nil {
+            if syncingAccountIDs.contains(account.id) {
+                outcomes[account.id] = .alreadySyncing
+            } else if queuedSyncAccountIDs.contains(account.id) {
+                outcomes[account.id] = .alreadyQueued
+            } else {
+                outcomes[account.id] = .queued
+                syncQueue.append(account.id)
+                queuedSyncAccountIDs.insert(account.id)
+            }
         }
-        syncQueue.append(contentsOf: added.map(\.id))
-        queuedSyncAccountIDs.formUnion(added.map(\.id))
         while syncWorkers < Self.syncAllConcurrency, !syncQueue.isEmpty {
             syncWorkers += 1
             Task { await runSyncQueue() }
         }
-        return added.count
+        return outcomes
+    }
+
+    /// Whether any of the mailboxes is syncing or waiting in the queue.
+    func isSyncPending(_ accountIDs: [UUID]) -> Bool {
+        accountIDs.contains { syncingAccountIDs.contains($0) || queuedSyncAccountIDs.contains($0) }
     }
 
     func isQueuedForSync(_ account: MailAccount) -> Bool {
@@ -1192,7 +1216,12 @@ final class AppState: ObservableObject {
             queuedSyncAccountIDs.remove(id)
             guard !syncingAccountIDs.contains(id),
                   let account = allUnlockedAccounts.first(where: { $0.id == id }) else { continue }
+            // Marked before the pass reports itself, so a caller waiting on queued-or-syncing sees no gap.
+            syncingAccountIDs.insert(id)
             await syncMailboxCacheNow(account: account)
+            if syncingAccountIDs.contains(id) {
+                setAccountSyncing(id, isSyncing: false)
+            }
         }
         syncWorkers -= 1
     }

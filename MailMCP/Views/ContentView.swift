@@ -792,6 +792,8 @@ enum ContentSelection: Hashable {
 /// The folder column for one mailbox, followed by either the reader (message list and message) or the mailbox's settings.
 enum MailboxPane: Hashable {
     case folder(String)
+    /// Mail with one local tag, from every folder.
+    case tag(String)
     case settings
 
     static func resolved(_ pane: MailboxPane?, folders: [MailFolderCount]) -> MailboxPane {
@@ -804,10 +806,15 @@ struct MailboxFolderList: View {
     @EnvironmentObject private var appState: AppState
     let account: MailAccount
     @Binding var pane: MailboxPane?
+    @State private var renaming: TagSummary?
+    @State private var newName = ""
+    @State private var deleting: TagSummary?
 
     var body: some View {
         let current = MailboxPane.resolved(pane, folders: appState.mailFolders(for: account))
         let folders = ReaderFolders.visible(appState.mailFolders(for: account))
+        let _ = appState.cacheRevision
+        let tags = MailboxCacheStore.shared.tagList(accountID: account.id).filter { $0.messages + $0.conversations > 0 }
         VStack(spacing: 0) {
             MailboxInfoCard(account: account)
                 .padding(.top, 6)
@@ -829,13 +836,70 @@ struct MailboxFolderList: View {
                             .tag(MailboxPane.folder(folder.name))
                     }
                 }
+                if !tags.isEmpty {
+                    Section("Tags") {
+                        ForEach(tags) { tag in
+                            Label {
+                                Text(tag.name).lineLimit(1)
+                            } icon: {
+                                Image(systemName: "tag.fill")
+                                    .foregroundStyle(tag.color?.color ?? .secondary)
+                            }
+                            .help("Mail tagged \(tag.name) in every folder. Tags stay on this Mac.")
+                            .tag(MailboxPane.tag(tag.name))
+                            .contextMenu {
+                                TagManageMenu(
+                                    tag: tag,
+                                    rename: {
+                                        newName = tag.name
+                                        renaming = tag
+                                    },
+                                    delete: { deleting = tag }
+                                )
+                            }
+                        }
+                    }
+                }
             }
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
         }
         .background(Color(nsColor: .controlBackgroundColor))
+        .alert(
+            "Rename Tag",
+            isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })
+        ) {
+            TextField("Name", text: $newName)
+            Button("Rename") { rename() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Tags nested under it are renamed too. A name that already exists merges the two.")
+        }
+        .confirmationDialog(
+            "Delete the tag “\(deleting?.name ?? "")”?",
+            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Delete Tag", role: .destructive) { delete() }
+        } message: {
+            Text("It is removed from every message. The mail itself is not changed.")
+        }
         .onAppear { appState.refreshFolders(for: account) }
         .onChange(of: account.id) { _, _ in appState.refreshFolders(for: account) }
+    }
+
+    private func rename() {
+        guard let tag = renaming, let name = try? TagName.validated(newName) else { return }
+        if case .tag(let shown) = pane, TagName.key(shown) == tag.id { pane = .tag(name) }
+        let old = tag.name
+        Task.detached(priority: .userInitiated) { MailboxCacheStore.shared.renameTag(old, to: name) }
+    }
+
+    private func delete() {
+        guard let tag = deleting else { return }
+        if case .tag(let shown) = pane, TagName.key(shown) == tag.id { pane = nil }
+        let name = tag.name
+        Task.detached(priority: .userInitiated) { MailboxCacheStore.shared.deleteTag(name) }
     }
 
     private func folderHelp(_ folder: ReaderFolder) -> String {
@@ -861,6 +925,9 @@ struct MailboxPaneDetail: View {
         case .folder(let name):
             MailboxReaderView(account: account, folder: name)
                 .id("\(account.id)|\(name)")
+        case .tag(let name):
+            MailboxReaderView(account: account, folder: "", tag: name)
+                .id("\(account.id)|tag|\(TagName.key(name))")
         }
     }
 }

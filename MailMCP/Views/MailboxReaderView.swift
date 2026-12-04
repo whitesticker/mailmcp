@@ -153,6 +153,8 @@ struct ConversationRow: Identifiable, Equatable {
     let isUnread: Bool
     /// Messages in the conversation, including ones filed in other folders when the cache knows them.
     let count: Int
+    /// Local tags on any listed message of the conversation.
+    var tags: [String] = []
 }
 
 @MainActor
@@ -165,6 +167,8 @@ final class MailboxReaderModel: ObservableObject {
 
     let accountID: UUID
     let folder: String
+    /// Set when the list shows one local tag across every folder instead of a server folder.
+    let tag: String?
 
     @Published private(set) var messages: [MailSummary] = [] {
         didSet {
@@ -218,6 +222,11 @@ final class MailboxReaderModel: ObservableObject {
     @Published var pendingReveal = false
     @Published var actionError: String?
     @Published var searchText = ""
+    /// Every local tag, for menus and chip colors.
+    @Published private(set) var allTags: [TagSummary] = []
+    /// Tags of listed messages by id (their own and their conversation's).
+    @Published private(set) var messageTags: [String: [String]] = [:]
+    @Published var newTagRequest: NewTagRequest?
 
     static let pageSize = 50
     private static let revealLimit = 2000
@@ -234,9 +243,10 @@ final class MailboxReaderModel: ObservableObject {
     private var started = false
     private var freshTask: Task<Void, Never>?
 
-    init(accountID: UUID, folder: String) {
+    init(accountID: UUID, folder: String, tag: String? = nil) {
         self.accountID = accountID
         self.folder = folder
+        self.tag = tag
     }
 
     var account: MailAccount? { appState?.account(id: accountID) }
@@ -298,7 +308,15 @@ final class MailboxReaderModel: ObservableObject {
     // MARK: - List
 
     private func cachedPage(limit: Int) -> [MailSummary] {
-        MailboxCacheStore.shared.search(
+        if let tag {
+            let query = MailQuery.lenient("tag:\"\(tag)\" " + activeQuery)
+            return MailboxCacheStore.shared.searchPage(
+                accountID: accountID, mailboxes: nil, query: query, after: nil, before: nil, startingAfter: nil, limit: limit
+            )
+            .hits.map(\.summary)
+            .filter { !pendingRemovals.contains($0.id) }
+        }
+        return MailboxCacheStore.shared.search(
             accountID: accountID,
             mailboxes: [folder],
             query: activeQuery,
@@ -309,7 +327,20 @@ final class MailboxReaderModel: ObservableObject {
         .filter { !pendingRemovals.contains($0.id) }
     }
 
+    /// A tag list comes only from the local copy: tags aren't on any server.
+    private func reloadTagged(limit: Int) {
+        let page = cachedPage(limit: limit)
+        if page != messages { messages = page }
+        reachedEnd = page.count < limit
+        isRefreshing = false
+        hasLoadedOnce = true
+    }
+
     private func paintFromCache() {
+        if tag != nil {
+            reloadTagged(limit: max(messages.count, Self.pageSize))
+            return
+        }
         guard cacheActive else { return }
         let cached = cachedPage(limit: max(messages.count, Self.pageSize))
         if !cached.isEmpty {
@@ -320,6 +351,10 @@ final class MailboxReaderModel: ObservableObject {
     func refresh() {
         refreshTask?.cancel()
         listError = nil
+        if tag != nil {
+            reloadTagged(limit: max(messages.count, Self.pageSize))
+            return
+        }
         isRefreshing = true
         let query = activeQuery
         refreshTask = Task { [weak self] in
@@ -358,6 +393,10 @@ final class MailboxReaderModel: ObservableObject {
 
     func loadMore() {
         // A linked message pinned below the loaded page doesn't count, or paging would skip everything above it.
+        if tag != nil {
+            if !reachedEnd { reloadTagged(limit: messages.count + Self.pageSize) }
+            return
+        }
         let paged = messages.filter { $0.id != linked?.id }
         guard !reachedEnd, !isLoadingMore, !isRefreshing, let oldest = (paged.isEmpty ? messages : paged).last?.date else { return }
         isLoadingMore = true
@@ -405,13 +444,19 @@ final class MailboxReaderModel: ObservableObject {
         }
         searchTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 250_000_000)
-            guard let self, !Task.isCancelled, self.cacheActive else { return }
+            guard let self, !Task.isCancelled, self.cacheActive || self.tag != nil else { return }
             self.messages = self.cachedPage(limit: Self.pageSize)
             self.reachedEnd = true
         }
     }
 
     func cacheDidChange() {
+        if tag != nil {
+            reloadTagged(limit: max(messages.count, Self.pageSize))
+            refreshTags()
+            return
+        }
+        refreshTags()
         guard cacheActive, activeQuery.isEmpty, !isRefreshing, account != nil else { return }
         let held = Set(incoming.map(\.id))
         let cached = cachedPage(limit: max(messages.count, Self.pageSize) + incoming.count + Self.pageSize)
@@ -483,16 +528,25 @@ final class MailboxReaderModel: ObservableObject {
             groups[key, default: []].append(message)
         }
         let counts = grouping ? store.threadMessageCounts(accountID: accountID, threadIDs: Set(order)) : [:]
+        let tagMap = store.tagsByMessage(accountID: accountID, ids: messages.map(\.id) + conversation.map(\.id))
+        if tagMap != messageTags { messageTags = tagMap }
+        let tagList = store.tagList()
+        if tagList != allTags { allTags = tagList }
         let built = order.compactMap { key -> ConversationRow? in
             guard let members = groups[key], let latest = members.first else { return nil }
             var seen = Set<String>()
             let unique = members.filter { seen.insert(MailThread.copyKey($0)).inserted }
+            var tags: [String] = []
+            for member in members {
+                for name in tagMap[member.id] ?? [] where !tags.contains(name) { tags.append(name) }
+            }
             return ConversationRow(
                 key: key,
                 latest: latest,
                 memberIDs: members.map(\.id),
                 isUnread: members.contains(where: \.isUnread),
-                count: max(unique.count, counts[key] ?? 0)
+                count: max(unique.count, counts[key] ?? 0),
+                tags: tags.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
             )
         }
         childrenCache = [:]
@@ -500,6 +554,56 @@ final class MailboxReaderModel: ObservableObject {
         if let conversationKey {
             let fresh = conversationMembers(key: conversationKey)
             if fresh != conversation { conversation = fresh }
+        }
+    }
+
+    // MARK: - Tags
+
+    func refreshTags() {
+        rebuildRows()
+    }
+
+    func tagColor(_ name: String) -> TagColor? {
+        allTags.first { $0.id == TagName.key(name) }?.color
+    }
+
+    /// Tags of one message, also for messages filed elsewhere that the list doesn't hold.
+    func tags(of id: String) -> [String] {
+        messageTags[id] ?? MailboxCacheStore.shared.tagsByMessage(accountID: accountID, ids: [id])[id] ?? []
+    }
+
+    /// Whether every message a tag action on `id` touches has the tag.
+    func hasTag(_ name: String, id: String, conversation: Bool) -> Bool {
+        let key = TagName.key(name)
+        let ids = conversation ? memberIDs(of: id) : [id]
+        return ids.allSatisfy { tags(of: $0).contains { TagName.key($0) == key } }
+    }
+
+    /// Tags a conversation (its later replies too) or one message; untagging clears both.
+    func setTag(_ name: String, _ on: Bool, id: String, conversation: Bool) {
+        guard let clean = try? TagName.validated(name) else {
+            actionError = "Tag names can't be empty or contain quotes."
+            return
+        }
+        let threadKey = conversation ? key(of: id) : nil
+        let ids = conversation ? memberIDs(of: id) : [id]
+        let accountID = accountID
+        Task { [weak self] in
+            _ = await Task.detached(priority: .userInitiated) {
+                MailboxCacheStore.shared.applyTags(
+                    accountID: accountID,
+                    messageIDs: on && threadKey != nil ? [] : ids,
+                    threadIDs: threadKey.map { [$0] } ?? [],
+                    add: on ? [clean] : [],
+                    remove: on ? [] : [clean],
+                    source: "user"
+                )
+            }.value
+            guard let self else { return }
+            if self.tag != nil {
+                self.reloadTagged(limit: max(self.messages.count, Self.pageSize))
+            }
+            self.refreshTags()
         }
     }
 
@@ -967,17 +1071,22 @@ struct MailboxReaderView: View {
     @EnvironmentObject private var appState: AppState
     let account: MailAccount
     let folder: String
+    let tag: String?
     @StateObject private var model: MailboxReaderModel
     @AppStorage("reader.listColumnWidth") private var listWidth: Double = 340
+    @State private var newTagName = ""
 
     private static let listRange: ClosedRange<Double> = 240...600
     private static let readerMinWidth: Double = 300
 
-    init(account: MailAccount, folder: String) {
+    init(account: MailAccount, folder: String, tag: String? = nil) {
         self.account = account
         self.folder = folder
-        _model = StateObject(wrappedValue: MailboxReaderModel(accountID: account.id, folder: folder))
+        self.tag = tag
+        _model = StateObject(wrappedValue: MailboxReaderModel(accountID: account.id, folder: folder, tag: tag))
     }
+
+    private var title: String { tag ?? ReaderFolders.title(for: folder) }
 
     var body: some View {
         GeometryReader { geometry in
@@ -992,8 +1101,8 @@ struct MailboxReaderView: View {
                     .clipped()
             }
         }
-        .navigationTitle(ReaderFolders.title(for: folder))
-        .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search \(ReaderFolders.title(for: folder))")
+        .navigationTitle(title)
+        .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search \(title)")
         .onSubmit(of: .search) { model.refresh() }
         .onChange(of: model.searchText) { _, _ in model.searchTextChanged() }
         .onChange(of: appState.cacheRevision) { _, _ in model.cacheDidChange() }
@@ -1011,6 +1120,21 @@ struct MailboxReaderView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(model.actionError ?? "")
+        }
+        .alert(
+            "New Tag",
+            isPresented: Binding(get: { model.newTagRequest != nil }, set: { if !$0 { model.newTagRequest = nil } })
+        ) {
+            TextField("Name", text: $newTagName)
+            Button("Add") {
+                if let request = model.newTagRequest {
+                    model.setTag(newTagName, true, id: request.messageID, conversation: request.conversation)
+                }
+                newTagName = ""
+            }
+            Button("Cancel", role: .cancel) { newTagName = "" }
+        } message: {
+            Text("Tags stay on this Mac. Use / to nest, like travel/2026.")
         }
     }
 
@@ -1076,6 +1200,16 @@ struct MailboxReaderView: View {
                 Label("Move to", systemImage: "folder")
             }
             .help("Move to folder")
+            .disabled(model.selectedSummary == nil)
+
+            Menu {
+                if let id = model.selectedID {
+                    TagMenuItems(model: model, id: id, conversation: model.showsConversation)
+                }
+            } label: {
+                Label("Tag", systemImage: "tag")
+            }
+            .help(model.showsConversation ? "Tag this conversation" : "Tag this message")
             .disabled(model.selectedSummary == nil)
         }
     }
@@ -1160,19 +1294,20 @@ private struct MessageListPane: View {
                             row: row,
                             showsRecipients: model.showsRecipients,
                             isExpanded: model.expandedKeys.contains(row.key),
+                            tagColor: model.tagColor,
                             toggle: { model.toggleExpanded(row) }
                         )
                         .tag(row.id as String?)
                         .listRowBackground(
                             model.freshIDs.contains(row.id) ? Color.accentColor.opacity(0.14) : Color.clear
                         )
-                        .contextMenu { rowMenu(row.latest, in: row, destinations: destinations) }
+                        .contextMenu { rowMenu(row.latest, in: row, destinations: destinations, conversation: true) }
                         if model.expandedKeys.contains(row.key) {
                             ForEach(model.children(of: row)) { child in
                                 ConversationChildRow(message: child, folder: model.folder, ownAddress: model.account?.email)
                                     .tag(Self.childTag(child.id) as String?)
                                     .id(Self.childTag(child.id))
-                                    .contextMenu { rowMenu(child, in: row, destinations: destinations) }
+                                    .contextMenu { rowMenu(child, in: row, destinations: destinations, conversation: false) }
                             }
                         }
                     }
@@ -1246,11 +1381,14 @@ private struct MessageListPane: View {
     }
 
     @ViewBuilder
-    private func rowMenu(_ message: MailSummary, in row: ConversationRow, destinations: [ReaderFolder]) -> some View {
+    private func rowMenu(_ message: MailSummary, in row: ConversationRow, destinations: [ReaderFolder], conversation: Bool) -> some View {
         Button(model.isUnread(message.id, in: row) ? "Mark as Read" : "Mark as Unread") {
             model.toggleRead(id: message.id)
         }
         Button("Copy Link") { model.copyLink(id: message.id) }
+        Menu(conversation && row.count > 1 ? "Tag Conversation" : "Tag") {
+            TagMenuItems(model: model, id: message.id, conversation: conversation)
+        }
         Divider()
         if model.canArchive {
             Button("Archive") { model.remove(id: message.id, .archive) }
@@ -1274,6 +1412,7 @@ private struct MessageRow: View {
     let row: ConversationRow
     let showsRecipients: Bool
     let isExpanded: Bool
+    let tagColor: (String) -> TagColor?
     let toggle: () -> Void
 
     private var message: MailSummary { row.latest }
@@ -1308,6 +1447,10 @@ private struct MessageRow: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
+                }
+                if !row.tags.isEmpty {
+                    TagChips(names: row.tags, color: tagColor)
+                        .padding(.top, 1)
                 }
             }
         }
@@ -1562,6 +1705,11 @@ private struct MessageDetail: View {
                     }
                     if !message.cc.isEmpty {
                         recipientLine("Cc", message.cc)
+                    }
+                    let tags = model.tags(of: message.id)
+                    if !tags.isEmpty {
+                        TagChips(names: tags, color: model.tagColor, limit: 8)
+                            .padding(.top, 2)
                     }
                 }
                 .textSelection(.enabled)

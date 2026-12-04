@@ -71,15 +71,6 @@ final class MailSearchTests: XCTestCase {
         XCTAssertEqual(resolved.first?.requested, "spam")
     }
 
-    func testSearchStatusDistinguishesNoMatchesFromIncomplete() {
-        XCTAssertEqual(MailSearchStatus.resolve(messages: 0, accountStatuses: ["ok", "ok"], timedOut: false, cancelled: false), MailSearchStatus.noMatches)
-        XCTAssertEqual(MailSearchStatus.resolve(messages: 0, accountStatuses: ["error"], timedOut: false, cancelled: false), MailSearchStatus.error)
-        XCTAssertEqual(MailSearchStatus.resolve(messages: 0, accountStatuses: ["ok", "error"], timedOut: false, cancelled: false), MailSearchStatus.incomplete)
-        XCTAssertEqual(MailSearchStatus.resolve(messages: 2, accountStatuses: ["ok", "error"], timedOut: false, cancelled: false), MailSearchStatus.partial)
-        XCTAssertEqual(MailSearchStatus.resolve(messages: 1, accountStatuses: ["ok"], timedOut: true, cancelled: false), MailSearchStatus.partial)
-        XCTAssertEqual(MailSearchStatus.resolve(messages: 0, accountStatuses: ["unsupported"], timedOut: false, cancelled: false), MailSearchStatus.unsupported)
-    }
-
     func testQueryParsesDatesAndMailbox() {
         let parsed = MailSearchQuery.parse("in:spam after:2026-03-01 before:2026-03-04 Example Store 12345678")
         XCTAssertEqual(parsed.mailbox, "spam")
@@ -88,98 +79,176 @@ final class MailSearchTests: XCTestCase {
         XCTAssertNotNil(parsed.before)
     }
 
-    func testCursorRoundTrip() {
-        let encoded = SearchCursor.encode(skip: 20)
-        XCTAssertEqual(SearchCursor.decode(encoded), 20)
+    func testLocalCursorsRoundTripAndRejectOtherTools() throws {
+        let message = LocalPagePosition(date: 1_796_325_441.5, rowID: 42)
+        XCTAssertEqual(try LocalCursor.messagePosition(LocalCursor.encode(message)), message)
+        let thread = LocalThreadPosition(date: 1_796_325_441, key: "<a:b@x>")
+        XCTAssertEqual(try LocalCursor.threadPosition(LocalCursor.encode(thread)), thread)
+        XCTAssertEqual(try LocalCursor.olderThan(LocalCursor.encode(olderThan: 20)), 20)
+        XCTAssertNil(try LocalCursor.messagePosition(nil))
+        XCTAssertThrowsError(try LocalCursor.threadPosition(LocalCursor.encode(message)))
+        XCTAssertThrowsError(try LocalCursor.messagePosition("skip:20"))
     }
 
-    func testSpamOnlyReceiptIsFoundAndOpenedUnread() async throws {
-        let spam = MockMailProvider()
-        let trash = MockMailProvider()
-        let dead = MockMailProvider()
-        let accountSpam = MailAccount(provider: .imap, email: "spam@example.com")
-        let accountTrash = MailAccount(provider: .imap, email: "trash@example.com")
-        let accountDead = MailAccount(provider: .imap, email: "dead@example.com")
+    private let freshness = MailboxFreshness(syncedAt: nil, syncState: "idle", syncOption: "everything", bodiesSearchable: true)
 
-        spam.folders = [
-            MailFolderCount(name: "INBOX", selectable: true),
-            MailFolderCount(name: "Spam", selectable: true),
-            MailFolderCount(name: "Trash", selectable: true)
-        ]
-        trash.folders = spam.folders
-        spam.store(
-            MailSummary(
-                id: "local-spam",
-                accountID: accountSpam.id,
-                accountEmail: accountSpam.email,
-                from: "Example Store <orders@store.example.com>",
-                to: [accountSpam.email],
-                subject: "Order 12345678",
-                date: MailSearchQuery.parseDate("2026-03-02"),
-                snippet: "Two shirts",
-                isUnread: true,
-                labels: [],
-                mailbox: "Spam",
-                mailboxKind: "spam"
-            ),
-            mailbox: "Spam",
-            body: "Thanks for buying two shirts. Order 12345678."
-        )
-        trash.store(
-            MailSummary(
-                id: "local-trash",
-                accountID: accountTrash.id,
-                accountEmail: accountTrash.email,
-                from: "Example Store <orders@store.example.com>",
-                to: [accountTrash.email],
-                subject: "Order 12345678 copy",
-                date: MailSearchQuery.parseDate("2026-03-02"),
-                snippet: "Receipt in trash",
-                isUnread: true,
-                labels: [],
-                mailbox: "Trash",
-                mailboxKind: "trash"
-            ),
-            mailbox: "Trash",
-            body: "Deleted receipt for order 12345678."
-        )
-        dead.unreachable = true
+    private func seedFolders(_ store: MailboxCacheStore, _ account: MailAccount, _ names: [String], complete: Bool = true) {
+        store.saveFolders(names.map { MailFolderCount(name: $0, selectable: true) }, accountID: account.id)
+        for name in names {
+            store.updateFolderSyncState(accountID: account.id, folderName: name, watermark: nil, syncedCount: 1, oldestSyncedAt: nil, isFullySynced: complete)
+        }
+    }
 
-        let result = await MailSearchCoordinator.run(
-            accounts: [
-                (accountSpam, spam),
-                (accountTrash, trash),
-                (accountDead, dead)
-            ],
-            request: MailSearchRequest(
-                query: "Example Store 12345678",
-                mailbox: "everywhere",
-                accountIDs: [],
+    func testLocalSearchFindsSpamAndTrashAndFlagsUnsyncedAccounts() throws {
+        let (store, dir) = makeTempStore("LocalSearch")
+        defer { store.close(); try? FileManager.default.removeItem(at: dir) }
+        let one = MailAccount(provider: .imap, email: "one@example.com")
+        let two = MailAccount(provider: .imap, email: "two@example.com")
+        let fresh = MailAccount(provider: .imap, email: "new@example.com")
+        seedFolders(store, one, ["INBOX", "Spam", "Trash"])
+        seedFolders(store, two, ["INBOX", "Spam", "Trash"])
+        var spam = makeSummary("imap|Spam|1", account: one, subject: "Order 12345678", date: "2026-03-02")
+        spam.mailbox = "Spam"
+        spam.mailboxKind = "spam"
+        var trash = makeSummary("imap|Trash|1", account: two, subject: "Order 12345678 copy", date: "2026-03-03")
+        trash.mailbox = "Trash"
+        trash.mailboxKind = "trash"
+        store.saveSummaries([spam, trash, makeSummary("imap|INBOX|5", account: one, subject: "Unrelated", date: "2026-03-02")])
+
+        let result = try LocalMailSearch.search(
+            accounts: [(one, freshness), (two, freshness), (fresh, freshness)],
+            request: LocalSearchRequest(
+                query: "Order 12345678",
+                mailbox: "",
                 after: MailSearchQuery.parseDate("2026-03-01"),
                 before: MailSearchQuery.parseDate("2026-03-04"),
                 limit: 20,
-                skip: 0,
-                timeout: 5
-            )
+                cursor: nil
+            ),
+            store: store
         )
+        XCTAssertEqual(result.status, MailSearchStatus.partial, "a match, but one account has nothing stored")
+        XCTAssertEqual(result.messages.map(\.id), ["imap|Trash|1", "imap|Spam|1"])
+        XCTAssertEqual(result.total, 2)
+        XCTAssertNil(result.nextCursor)
+        XCTAssertEqual(result.accounts.first { $0.account == fresh.email }?.status, "not_synced")
+        XCTAssertEqual(result.accounts.first { $0.account == one.email }?.complete, true)
 
-        XCTAssertEqual(result.status, MailSearchStatus.partial)
-        XCTAssertEqual(result.messages.count, 2)
-        XCTAssertTrue(result.foldersSearched.contains { $0.name == "Spam" && $0.matched == 1 })
-        XCTAssertTrue(result.foldersSearched.contains { $0.name == "Trash" && $0.matched == 1 })
-        XCTAssertTrue(result.accounts.contains { $0.account == accountDead.email && $0.status == MailSearchStatus.error })
+        let none = try LocalMailSearch.search(
+            accounts: [(one, freshness), (fresh, freshness)],
+            request: LocalSearchRequest(query: "nothing-like-this", mailbox: "", limit: nil, cursor: nil),
+            store: store
+        )
+        XCTAssertEqual(none.status, MailSearchStatus.incomplete, "no matches is not trusted while an account isn't stored")
+    }
 
-        let spamHit = try XCTUnwrap(result.messages.first { $0.mailboxKind == "spam" })
-        let openedSpam = try await spam.getMessage(id: spamHit.id)
-        XCTAssertTrue(openedSpam.body.contains("12345678"))
-        XCTAssertTrue(openedSpam.isUnread)
-        XCTAssertTrue(spam.preservedUnread.contains(spamHit.id))
+    func testLocalSearchPagesPastOneHundredWithoutRepeatsAndCountsCopiesOnce() throws {
+        let (store, dir) = makeTempStore("LocalPaging")
+        defer { store.close(); try? FileManager.default.removeItem(at: dir) }
+        let gmail = MailAccount(provider: .imap, email: "gmail@example.com")
+        let other = MailAccount(provider: .imap, email: "other@example.com")
+        seedFolders(store, gmail, ["INBOX", "[Gmail]/All Mail"])
+        seedFolders(store, other, ["INBOX"])
+        func receipt(_ id: String, _ account: MailAccount, _ minute: Int, folder: String = "INBOX", kind: String = "inbox") -> MailSummary {
+            MailSummary(
+                id: id, accountID: account.id, accountEmail: account.email, from: "Shop <shop@example.com>", to: [account.email],
+                subject: "Receipt \(minute)", date: Date(timeIntervalSince1970: 1_800_000_000 + Double(minute) * 60),
+                snippet: "", isUnread: false, labels: [], mailbox: folder, mailboxKind: kind
+            )
+        }
+        var rows: [MailSummary] = []
+        for minute in 0..<150 {
+            let account = minute.isMultiple(of: 2) ? gmail : other
+            rows.append(receipt("imap|INBOX|\(minute)", account, minute))
+            if account.id == gmail.id {
+                rows.append(receipt("imap|[Gmail]/All Mail|\(minute)", account, minute, folder: "[Gmail]/All Mail", kind: "all"))
+            }
+        }
+        store.saveSummaries(rows)
 
-        let trashHit = try XCTUnwrap(result.messages.first { $0.mailboxKind == "trash" })
-        let openedTrash = try await trash.getMessage(id: trashHit.id)
-        XCTAssertTrue(openedTrash.body.contains("12345678"))
-        XCTAssertTrue(openedTrash.isUnread)
-        XCTAssertEqual(MessageLocator.parse(trashHit.id).imapFolder, "Trash")
+        var seen: [String] = []
+        var cursor: LocalPagePosition?
+        var pages = 0
+        repeat {
+            let page = try LocalMailSearch.search(
+                accounts: [(gmail, freshness), (other, freshness)],
+                request: LocalSearchRequest(query: "receipt", mailbox: "", limit: 40, cursor: cursor),
+                store: store
+            )
+            if pages == 0 {
+                XCTAssertEqual(page.total, 150, "the All Mail copy of an Inbox message counts once")
+                XCTAssertEqual(page.messages.first?.subject, "Receipt 149")
+                // Mail arriving between pages doesn't shift the pages after the cursor.
+                store.saveSummaries([receipt("imap|INBOX|new", other, 10_000)])
+            }
+            seen += page.messages.map(\.id)
+            cursor = try LocalCursor.messagePosition(page.nextCursor)
+            pages += 1
+        } while cursor != nil && pages < 10
+        XCTAssertEqual(pages, 4)
+        XCTAssertEqual(seen.count, 150)
+        XCTAssertEqual(Set(seen).count, 150)
+        XCTAssertFalse(seen.contains { $0.contains("All Mail") })
+
+        let capped = try LocalMailSearch.search(
+            accounts: [(gmail, freshness), (other, freshness)],
+            request: LocalSearchRequest(query: "", mailbox: "", limit: 500, cursor: nil),
+            store: store
+        )
+        XCTAssertEqual(capped.limit, LocalMailSearch.maxLimit)
+        XCTAssertEqual(capped.returned, LocalMailSearch.maxLimit)
+        XCTAssertTrue(capped.hasMore)
+    }
+
+    func testLocalThreadsPageByNewestMessageAndThreadSliceStartsAtTheNewest() throws {
+        let (store, dir) = makeTempStore("LocalThreads")
+        defer { store.close(); try? FileManager.default.removeItem(at: dir) }
+        let account = MailAccount(provider: .imap, email: "threads@example.com")
+        seedFolders(store, account, ["INBOX"])
+        var rows: [MailSummary] = []
+        for thread in 0..<30 {
+            for reply in 0..<2 {
+                rows.append(MailSummary(
+                    id: "imap|INBOX|\(thread)-\(reply)", accountID: account.id, accountEmail: account.email,
+                    threadID: "<t\(thread)@x>", from: reply == 0 ? "Ann" : "Bob", to: [account.email],
+                    subject: "Topic \(thread)", date: Date(timeIntervalSince1970: 1_800_000_000 + Double(thread * 600 + reply * 60)),
+                    snippet: "", isUnread: reply == 1, labels: [], mailbox: "INBOX", mailboxKind: "inbox",
+                    rfcMessageID: "<t\(thread)\(reply == 0 ? "" : "-r")@x>"
+                ))
+            }
+        }
+        store.saveSummaries(rows)
+
+        let first = try LocalMailSearch.threads(account: account, freshness: freshness, query: "", mailbox: nil, limit: 20, cursor: nil, store: store)
+        XCTAssertEqual(first.total, 30)
+        XCTAssertEqual(first.returned, 20)
+        XCTAssertTrue(first.hasMore)
+        XCTAssertEqual(first.threads.first?.id, "<t29@x>")
+        XCTAssertEqual(first.threads.first?.messageCount, 2)
+        XCTAssertEqual(first.threads.first?.participants, ["Ann", "Bob"])
+        XCTAssertEqual(first.threads.first?.isUnread, true)
+        let second = try LocalMailSearch.threads(
+            account: account, freshness: freshness, query: "", mailbox: nil, limit: 20,
+            cursor: try LocalCursor.threadPosition(first.nextCursor), store: store
+        )
+        XCTAssertEqual(second.returned, 10)
+        XCTAssertFalse(second.hasMore)
+        XCTAssertEqual(Set(first.threads.map(\.id) + second.threads.map(\.id)).count, 30)
+
+        let byReply = LocalMailSearch.threadMembers(account: account, id: "imap|INBOX|7-1", store: store)
+        XCTAssertEqual(byReply.key, "<t7@x>")
+        XCTAssertEqual(byReply.members.map(\.id), ["imap|INBOX|7-0", "imap|INBOX|7-1"])
+
+        let members = (0..<45).map { index in
+            MailSummary(id: "\(index)", accountID: account.id, accountEmail: account.email, from: "A", to: [], subject: "S",
+                        date: Date(timeIntervalSince1970: Double(index)), snippet: "", isUnread: false, labels: [])
+        }
+        let newest = LocalMailSearch.threadSlice(members, skipNewest: 0, limit: 20)
+        XCTAssertEqual(newest.slice.map(\.id), (25..<45).map(String.init))
+        XCTAssertTrue(newest.hasOlder)
+        let oldest = LocalMailSearch.threadSlice(members, skipNewest: 40, limit: 20)
+        XCTAssertEqual(oldest.slice.map(\.id), (0..<5).map(String.init))
+        XCTAssertFalse(oldest.hasOlder)
     }
 
     func testListFoldersSkipsCountsByDefault() async throws {

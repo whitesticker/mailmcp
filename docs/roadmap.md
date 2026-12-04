@@ -78,7 +78,7 @@ The socket accepts many agents, and each agent can have many tool calls in fligh
 - [ ] **One mail client per account**, shared by the reader, sync, and every agent. One token refresh at a time; other callers wait for that result instead of refreshing again.
 - [ ] **Lanes per account.** A short read (`get_message`, a small search) is not stuck behind a long search, a body sync, or another agent's `file_matching`. Cap in-flight server calls per account (IMAP connections and Gmail requests) and queue the rest. The reader and a single-message read go first.
 - [ ] **Say when an account is busy.** A tool that is waiting returns quickly with a clear "account busy, retry" or waits with a bounded timeout, instead of hanging until the server drops the connection. Tool history keeps which agent was waiting.
-- [ ] **Cache stays shared**, with one rule: a call that only reads does not reset another caller's cooldown or start a sync. Sync starts from the scheduler and from an explicit miss, not from every overlapping search.
+- [x] **Cache stays shared**, with one rule: a call that only reads does not reset another caller's cooldown or start a sync. (Done: MCP reads are local only, and agents call `sync_accounts`.) Sync starts from the scheduler and from an explicit miss, not from every overlapping search.
 - [ ] **Order writes per account** so two agents filing or trashing the same mailbox cannot interleave a move with a read of that message. The second write sees the first write's result.
 
 ## SMTP EHLO hostname

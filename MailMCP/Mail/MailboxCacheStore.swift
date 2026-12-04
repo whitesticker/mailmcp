@@ -87,6 +87,48 @@ struct CachedAttachmentRecord: Sendable, Identifiable, Hashable {
     var id: String { "\(accountID.uuidString)|\(messageID)|\(partID)" }
 }
 
+/// Where a page of local results ends, newest first with ties broken by index row; the next page starts after it.
+struct LocalPagePosition: Hashable, Sendable {
+    var date: Double
+    var rowID: Int64
+
+    /// Whether `self` sorts before `other` in newest-first order.
+    func precedes(_ other: LocalPagePosition) -> Bool {
+        date != other.date ? date > other.date : rowID > other.rowID
+    }
+}
+
+struct LocalSearchHit: Sendable {
+    var summary: MailSummary
+    var position: LocalPagePosition
+}
+
+struct LocalSearchPage: Sendable {
+    var hits: [LocalSearchHit] = []
+    /// Matching messages in the whole result, counting copies in several folders once.
+    var total = 0
+}
+
+/// A conversation's newest matching message, keyed by its canonical thread id (the message id when it has none).
+struct LocalThreadHit: Sendable {
+    var key: String
+    var newest: MailSummary
+    var matched: Int
+    var hasUnread: Bool
+    var lastDate: Double
+}
+
+struct LocalThreadPage: Sendable {
+    var threads: [LocalThreadHit] = []
+    var total = 0
+}
+
+/// Where a page of conversations ends: newest message date, ties broken by thread key.
+struct LocalThreadPosition: Hashable, Sendable {
+    var date: Double
+    var key: String
+}
+
 /// A listing row as the mirror writes it: one message in one folder.
 struct MirrorRow: Sendable {
     var summary: MailSummary
@@ -132,6 +174,7 @@ final class MailboxCacheStore: @unchecked Sendable {
 
     let directoryURL: URL
     let databaseURL: URL
+    var tagsURL: URL { directoryURL.appendingPathComponent("tags.sqlite") }
     let emlStore: EMLStore
     /// Kept copies of removed mail. Outside the cache folder so wiping or clearing the cache leaves them alone.
     let removedStore: EMLStore
@@ -152,6 +195,69 @@ final class MailboxCacheStore: @unchecked Sendable {
         Self.removeLegacyCache(in: directoryURL)
         openAndMigrate()
         openReader()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.segmentSearchIndexIfNeeded()
+        }
+    }
+
+    private static let segmentedIndexKey = "fts_cjk_segmented"
+
+    /// Search-index rows written before CJK characters were spaced out (see `SearchSegmenter`) are rewritten once.
+    /// The scan runs on its own read connection so app reads don't wait; only matching rows take the write lock.
+    func segmentSearchIndexIfNeeded() {
+        let done = write(true) { db in
+            scalarInt("SELECT COUNT(*) FROM index_meta WHERE key = ?1;", [.text(Self.segmentedIndexKey)], on: db) > 0
+        }
+        guard !done else { return }
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let handle else {
+            if let handle { sqlite3_close(handle) }
+            return
+        }
+        defer { sqlite3_close(handle) }
+        let pattern = "*[\u{3040}-\u{30FF}\u{3400}-\u{4DBF}\u{4E00}-\u{9FFF}\u{AC00}-\u{D7AF}\u{F900}-\u{FAFF}]*"
+        let sql = """
+        SELECT m.account_id, m.message_id
+        FROM messages_fts_content f
+        JOIN messages m ON m.rowid = f.id
+        WHERE f.id > ?1 AND f.id <= ?2
+            AND (IFNULL(f.c0, '') || IFNULL(f.c1, '') || IFNULL(f.c2, '') || IFNULL(f.c3, '') || IFNULL(f.c4, '')) GLOB ?3;
+        """
+        let last = Int64(scalarInt("SELECT IFNULL(MAX(id), 0) FROM messages_fts_content;", [], on: handle))
+        var lower: Int64 = 0
+        while lower < last {
+            let upper = lower + 5000
+            var rows: [(account: String, id: String)] = []
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                sqlite3_finalize(stmt)
+                return
+            }
+            sqlite3_bind_int64(stmt, 1, lower)
+            sqlite3_bind_int64(stmt, 2, upper)
+            bindText(stmt, index: 3, pattern)
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let account = columnText(stmt, 0), let id = columnText(stmt, 1) {
+                    rows.append((account, id))
+                }
+            }
+            sqlite3_finalize(stmt)
+            if !rows.isEmpty {
+                let written = write(false) { db in
+                    exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+                    for row in rows {
+                        refreshFTSLocked(accountID: row.account, messageID: row.id, on: db)
+                    }
+                    exec("COMMIT;", on: db)
+                    return true
+                }
+                guard written else { return }
+            }
+            lower = upper
+        }
+        write(()) { db in
+            run("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, '1');", [.text(Self.segmentedIndexKey)], on: db)
+        }
     }
 
     deinit {
@@ -196,6 +302,7 @@ final class MailboxCacheStore: @unchecked Sendable {
             if let handle { sqlite3_close(handle) }
             return
         }
+        exec("ATTACH DATABASE '\(tagsURL.path.replacingOccurrences(of: "'", with: "''"))' AS tagdb;", on: handle)
         readLock.lock()
         readDB = handle
         readLock.unlock()
@@ -1340,6 +1447,293 @@ final class MailboxCacheStore: @unchecked Sendable {
         }
     }
 
+    // MARK: - Tags
+
+    /// A message's conversation: a reply's thread id can name a message mid-conversation, whose own thread id wins.
+    private static let canonicalThreadSQL = """
+    COALESCE((SELECT r.thread_id FROM messages r
+              WHERE r.account_id = m.account_id AND r.rfc_message_id = m.thread_id AND r.thread_id IS NOT NULL
+              LIMIT 1), m.thread_id, m.message_id)
+    """
+
+    /// Tag names on each listed message, from its own tags and its conversation's, sorted.
+    func tagsByMessage(accountID: UUID, ids: [String]) -> [String: [String]] {
+        guard !ids.isEmpty else { return [:] }
+        return read([:]) { db in
+            guard scalarInt("SELECT EXISTS (SELECT 1 FROM tagdb.message_tags) OR EXISTS (SELECT 1 FROM tagdb.thread_tags);", [], on: db) > 0 else {
+                return [:]
+            }
+            var found: [String: Set<String>] = [:]
+            let unique = Array(Set(ids))
+            for start in stride(from: 0, to: unique.count, by: 400) {
+                let slice = Array(unique[start..<min(start + 400, unique.count)])
+                let marks = slice.map { _ in "?" }.joined(separator: ", ")
+                let sql = """
+                SELECT m.message_id, t.name FROM messages m
+                JOIN tagdb.message_tags mt ON mt.account_id = m.account_id AND mt.content_key = m.content_key
+                JOIN tagdb.tags t ON t.key = mt.tag_key
+                WHERE m.account_id = ? AND m.message_id IN (\(marks))
+                UNION
+                SELECT m.message_id, t.name FROM messages m
+                JOIN tagdb.thread_tags tt ON tt.account_id = m.account_id
+                JOIN tagdb.tags t ON t.key = tt.tag_key
+                WHERE m.account_id = ? AND m.message_id IN (\(marks)) AND tt.thread_key = \(Self.canonicalThreadSQL);
+                """
+                let account = SQLBindValue.text(accountID.uuidString)
+                let idValues = slice.map { SQLBindValue.text($0) }
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                    sqlite3_finalize(stmt)
+                    return [:]
+                }
+                bind([account] + idValues + [account] + idValues, to: stmt)
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let id = columnText(stmt, 0), let name = columnText(stmt, 1) {
+                        found[id, default: []].insert(name)
+                    }
+                }
+                sqlite3_finalize(stmt)
+            }
+            return found.mapValues { $0.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending } }
+        }
+    }
+
+    /// Fills in `tags` on each summary (nil stays for untagged messages, so results don't grow).
+    func attachTags(_ summaries: [MailSummary]) -> [MailSummary] {
+        var result = summaries
+        let byAccount = Dictionary(grouping: summaries.indices, by: { summaries[$0].accountID })
+        for (accountID, indices) in byAccount {
+            let tags = tagsByMessage(accountID: accountID, ids: indices.map { summaries[$0].id })
+            guard !tags.isEmpty else { continue }
+            for index in indices {
+                result[index].tags = tags[summaries[index].id]
+            }
+        }
+        return result
+    }
+
+    /// Tags or untags messages (every stored copy) and conversations (later replies included). Removing a tag from
+    /// a message also removes it from the message's conversation, since the conversation's tag would still show.
+    @discardableResult
+    func applyTags(
+        accountID: UUID,
+        messageIDs: [String],
+        threadIDs: [String],
+        add: [String],
+        remove: [String],
+        color: TagColor? = nil,
+        source: String
+    ) -> TagChange {
+        let account = accountID.uuidString
+        let now = Date().timeIntervalSince1970
+        let change: TagChange = write(TagChange()) { db in
+            var change = TagChange()
+            var contentKeys: [String] = []
+            var messageThreads: [String] = []
+            for id in messageIDs {
+                let sql = """
+                SELECT m.content_key, \(Self.canonicalThreadSQL) FROM messages m
+                WHERE m.account_id = ?1 AND (m.message_id = ?2 OR m.native_id = ?3) LIMIT 1;
+                """
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { continue }
+                bindText(stmt, index: 1, account)
+                bindText(stmt, index: 2, id)
+                bindOptionalText(stmt, index: 3, MessageLocator.parse(id).cacheFallbackID)
+                if sqlite3_step(stmt) == SQLITE_ROW, let key = columnText(stmt, 0) {
+                    if !contentKeys.contains(key) { contentKeys.append(key) }
+                    if let thread = columnText(stmt, 1), !messageThreads.contains(thread) { messageThreads.append(thread) }
+                } else {
+                    change.notFound.append(id)
+                }
+                sqlite3_finalize(stmt)
+            }
+            var threadKeys: [String] = []
+            for id in threadIDs {
+                let sql = """
+                SELECT \(Self.canonicalThreadSQL) FROM messages m
+                WHERE m.account_id = ?1 AND (m.thread_id = ?2 OR m.message_id = ?2 OR m.rfc_message_id = ?2 OR m.native_id = ?3)
+                LIMIT 1;
+                """
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { continue }
+                bindText(stmt, index: 1, account)
+                bindText(stmt, index: 2, id)
+                bindOptionalText(stmt, index: 3, MessageLocator.parse(id).cacheFallbackID)
+                if sqlite3_step(stmt) == SQLITE_ROW, let key = columnText(stmt, 0) {
+                    if !threadKeys.contains(key) { threadKeys.append(key) }
+                } else {
+                    change.notFound.append(id)
+                }
+                sqlite3_finalize(stmt)
+            }
+
+            exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+            for name in add {
+                let key = TagName.key(name)
+                run(
+                    """
+                    INSERT INTO tagdb.tags (key, name, color, created_at) VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(key) DO UPDATE SET color = COALESCE(excluded.color, color);
+                    """,
+                    [.text(key), .text(name), color.map { .text($0.rawValue) } ?? .null, .double(now)],
+                    on: db
+                )
+                for contentKey in contentKeys {
+                    run(
+                        "INSERT OR IGNORE INTO tagdb.message_tags (account_id, content_key, tag_key, source, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+                        [.text(account), .text(contentKey), .text(key), .text(source), .double(now)],
+                        on: db
+                    )
+                }
+                for thread in threadKeys {
+                    run(
+                        "INSERT OR IGNORE INTO tagdb.thread_tags (account_id, thread_key, tag_key, source, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+                        [.text(account), .text(thread), .text(key), .text(source), .double(now)],
+                        on: db
+                    )
+                }
+            }
+            for name in remove {
+                let key = TagName.key(name)
+                var keys = contentKeys
+                for thread in threadKeys {
+                    keys += threadContentKeysLocked(account: account, threadKey: thread, on: db)
+                }
+                for contentKey in Set(keys) {
+                    run("DELETE FROM tagdb.message_tags WHERE account_id = ?1 AND content_key = ?2 AND tag_key = ?3;", [.text(account), .text(contentKey), .text(key)], on: db)
+                }
+                for thread in Set(threadKeys + messageThreads) {
+                    run("DELETE FROM tagdb.thread_tags WHERE account_id = ?1 AND thread_key = ?2 AND tag_key = ?3;", [.text(account), .text(thread), .text(key)], on: db)
+                }
+            }
+            exec("COMMIT;", on: db)
+            change.messages = contentKeys.count
+            change.conversations = threadKeys.count
+            return change
+        }
+        notifyChange()
+        return change
+    }
+
+    private func threadContentKeysLocked(account: String, threadKey: String, on db: OpaquePointer) -> [String] {
+        let sql = """
+        SELECT DISTINCT m.content_key FROM messages m
+        WHERE m.account_id = ?1 AND (m.thread_id = ?2 OR m.message_id = ?2 OR m.thread_id IN (
+            SELECT p.rfc_message_id FROM messages p
+            WHERE p.account_id = ?1 AND p.thread_id = ?2 AND p.rfc_message_id IS NOT NULL));
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, account)
+        bindText(stmt, index: 2, threadKey)
+        var keys: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let key = columnText(stmt, 0) { keys.append(key) }
+        }
+        return keys
+    }
+
+    /// Every tag, with counts for one account (or all). Tags of messages no longer stored are kept but not counted.
+    func tagList(accountID: UUID? = nil) -> [TagSummary] {
+        read([]) { db in
+            let accountFilter = accountID == nil ? "" : " AND mt.account_id = ?1"
+            let threadFilter = accountID == nil ? "" : " AND tt.account_id = ?1"
+            let sql = """
+            SELECT t.name, t.color,
+                (SELECT COUNT(*) FROM tagdb.message_tags mt
+                 WHERE mt.tag_key = t.key\(accountFilter)
+                   AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id = mt.account_id AND m.content_key = mt.content_key)),
+                (SELECT COUNT(*) FROM tagdb.thread_tags tt WHERE tt.tag_key = t.key\(threadFilter))
+            FROM tagdb.tags t
+            ORDER BY t.key;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            if let accountID { bindText(stmt, index: 1, accountID.uuidString) }
+            var tags: [TagSummary] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                tags.append(TagSummary(
+                    name: columnText(stmt, 0) ?? "",
+                    color: columnText(stmt, 1).flatMap(TagColor.init(rawValue:)),
+                    messages: Int(sqlite3_column_int64(stmt, 2)),
+                    conversations: Int(sqlite3_column_int64(stmt, 3))
+                ))
+            }
+            return tags
+        }
+    }
+
+    /// Creates the tag if needed and sets its color (nil clears it).
+    func setTagColor(_ name: String, color: TagColor?) {
+        write(()) { db in
+            run(
+                """
+                INSERT INTO tagdb.tags (key, name, color, created_at) VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(key) DO UPDATE SET color = excluded.color;
+                """,
+                [.text(TagName.key(name)), .text(name), color.map { .text($0.rawValue) } ?? .null, .double(Date().timeIntervalSince1970)],
+                on: db
+            )
+        }
+        notifyChange()
+    }
+
+    /// Renames a tag and the tags nested under it, merging into a tag that already has the new name.
+    func renameTag(_ old: String, to newName: String) {
+        let oldKey = TagName.key(old)
+        let newKey = TagName.key(newName)
+        write(()) { db in
+            exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+            if oldKey == newKey {
+                run("UPDATE tagdb.tags SET name = ?2 WHERE key = ?1;", [.text(oldKey), .text(newName)], on: db)
+            } else {
+                var rows: [(key: String, name: String, color: String?)] = []
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, "SELECT key, name, color FROM tagdb.tags WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || '/';", -1, &stmt, nil) == SQLITE_OK, let stmt {
+                    bindText(stmt, index: 1, oldKey)
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        rows.append((columnText(stmt, 0) ?? "", columnText(stmt, 1) ?? "", columnText(stmt, 2)))
+                    }
+                    sqlite3_finalize(stmt)
+                }
+                for row in rows {
+                    let suffix = String(row.name.dropFirst(min(row.name.count, TagName.clean(old)?.count ?? row.name.count)))
+                    let name = newName + suffix
+                    let key = TagName.key(name)
+                    run(
+                        "INSERT OR IGNORE INTO tagdb.tags (key, name, color, created_at) VALUES (?1, ?2, ?3, ?4);",
+                        [.text(key), .text(name), row.color.map { .text($0) } ?? .null, .double(Date().timeIntervalSince1970)],
+                        on: db
+                    )
+                    for table in ["message_tags", "thread_tags"] {
+                        run("UPDATE OR IGNORE tagdb.\(table) SET tag_key = ?2 WHERE tag_key = ?1;", [.text(row.key), .text(key)], on: db)
+                        run("DELETE FROM tagdb.\(table) WHERE tag_key = ?1;", [.text(row.key)], on: db)
+                    }
+                    run("DELETE FROM tagdb.tags WHERE key = ?1;", [.text(row.key)], on: db)
+                }
+            }
+            exec("COMMIT;", on: db)
+        }
+        notifyChange()
+    }
+
+    /// Deletes one tag everywhere; tags nested under it stay.
+    func deleteTag(_ name: String) {
+        let key = TagName.key(name)
+        write(()) { db in
+            exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+            for table in ["message_tags", "thread_tags"] {
+                run("DELETE FROM tagdb.\(table) WHERE tag_key = ?1;", [.text(key)], on: db)
+            }
+            run("DELETE FROM tagdb.tags WHERE key = ?1;", [.text(key)], on: db)
+            exec("COMMIT;", on: db)
+        }
+        notifyChange()
+    }
+
     // MARK: - Local Search
 
     func search(
@@ -1350,102 +1744,437 @@ final class MailboxCacheStore: @unchecked Sendable {
         before: Date?,
         limit: Int
     ) -> [MailSummary] {
-        read([]) { db in
-            let parsed = ParsedCacheQuery.parse(query)
-            var clauses: [String] = ["m.account_id = ?"]
-            var bindings: [SQLBindValue] = [.text(accountID.uuidString)]
-
-            if let mailboxes, !mailboxes.isEmpty {
-                let nonAnywhere = mailboxes.filter { $0.lowercased() != "anywhere" && $0.lowercased() != "everywhere" }
-                if !nonAnywhere.isEmpty {
-                    var subClauses: [String] = []
-                    for box in nonAnywhere {
-                        let kind = MailboxMatcher.kind(ofName: box).rawValue
-                        if kind != MailboxKind.other.rawValue {
-                            subClauses.append("(LOWER(m.mailbox) = LOWER(?) OR LOWER(m.mailbox_kind) = LOWER(?))")
-                            bindings.append(.text(box))
-                            bindings.append(.text(kind))
-                        } else {
-                            subClauses.append("LOWER(m.mailbox) = LOWER(?)")
-                            bindings.append(.text(box))
-                        }
-                    }
-                    clauses.append("(" + subClauses.joined(separator: " OR ") + ")")
+        let parsed = MailQuery.lenient(query)
+        return read([]) { db in
+            for useFTS in Self.ftsAttempts(parsed) {
+                let filter = searchFilter(accountID: accountID, mailboxes: mailboxes, parsed: parsed, after: after, before: before, useFTS: useFTS)
+                let sql = """
+                SELECT m.message_id, m.account_email, m.thread_id, m.from_addr, m.to_json,
+                       m.subject, m.date_ts, m.snippet, m.is_unread, m.labels_json,
+                       m.mailbox, m.mailbox_kind, m.rfc_message_id
+                FROM messages m
+                \(filter.join)
+                WHERE \(filter.clauses.joined(separator: " AND "))
+                ORDER BY COALESCE(m.date_ts, 0) DESC
+                LIMIT \(max(limit, 1));
+                """
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                    sqlite3_finalize(stmt)
+                    continue
                 }
+                defer { sqlite3_finalize(stmt) }
+                bind(filter.bindings, to: stmt)
+                return collectSummariesLocked(stmt: stmt, accountID: accountID)
             }
+            return []
+        }
+    }
 
-            if let unreadOnly = parsed.unreadOnly {
-                clauses.append("m.is_unread = ?")
-                bindings.append(.int(unreadOnly ? 1 : 0))
-            }
-
-            for fromFilter in parsed.fromTokens {
-                clauses.append("LOWER(m.from_addr) LIKE ?")
-                bindings.append(.text("%\(fromFilter.lowercased())%"))
-            }
-
-            for toFilter in parsed.toTokens {
-                clauses.append("LOWER(m.to_json) LIKE ?")
-                bindings.append(.text("%\(toFilter.lowercased())%"))
-            }
-
-            for subjectFilter in parsed.subjectTokens {
-                clauses.append("LOWER(m.subject) LIKE ?")
-                bindings.append(.text("%\(subjectFilter.lowercased())%"))
-            }
-
-            if let after {
-                clauses.append("m.date_ts >= ?")
-                bindings.append(.double(after.timeIntervalSince1970))
-            }
-            if let before {
-                clauses.append("m.date_ts < ?")
-                bindings.append(.double(before.timeIntervalSince1970))
-            }
-
-            var joinFTS = ""
-            if !parsed.text.isEmpty {
-                if let ftsExpr = parsed.text.ftsExpression {
-                    joinFTS = "INNER JOIN messages_fts fts ON fts.rowid = m.rowid"
-                    clauses.append("messages_fts MATCH ?")
-                    bindings.append(.text(ftsExpr))
-                } else {
-                    let like = parsed.text.likeClause(columns: ["m.subject", "m.snippet", "m.from_addr"])
-                    clauses.append(contentsOf: like.clauses)
-                    bindings.append(contentsOf: like.bindings.map { .text($0) })
+    /// One page of local results, newest first, starting after `position`. A message filed in several folders
+    /// (Gmail labels over IMAP) appears once, preferring a copy outside All Mail, Trash and Spam.
+    func searchPage(
+        accountID: UUID,
+        mailboxes: [String]?,
+        query parsed: MailQuery,
+        after: Date?,
+        before: Date?,
+        startingAfter position: LocalPagePosition?,
+        limit: Int
+    ) -> LocalSearchPage {
+        read(LocalSearchPage()) { db in
+            for useFTS in Self.ftsAttempts(parsed) {
+                let filter = searchFilter(accountID: accountID, mailboxes: mailboxes, parsed: parsed, after: after, before: before, useFTS: useFTS)
+                var bindings = filter.bindings
+                var cursor = ""
+                if let position {
+                    cursor = "WHERE COALESCE(date_ts, 0) < ? OR (COALESCE(date_ts, 0) = ? AND rid < ?)"
+                    bindings += [.double(position.date), .double(position.date), .int(Int(position.rowID))]
                 }
+                let sql = """
+                WITH hits AS (
+                    SELECT m.rowid AS rid, m.message_id, m.account_email, m.thread_id, m.from_addr, m.to_json,
+                           m.subject, m.date_ts, m.snippet, m.is_unread, m.labels_json,
+                           m.mailbox, m.mailbox_kind, m.rfc_message_id,
+                           \(Self.copyKeySQL) AS copy_key, \(Self.copyRankSQL) AS copy_rank
+                    FROM messages m
+                    \(filter.join)
+                    WHERE \(filter.clauses.joined(separator: " AND "))
+                ),
+                distinct_hits AS (
+                    SELECT *, COUNT(*) OVER () AS total FROM (
+                        SELECT *, ROW_NUMBER() OVER (PARTITION BY copy_key ORDER BY copy_rank, rid) AS copy_number FROM hits
+                    ) WHERE copy_number = 1
+                )
+                SELECT message_id, account_email, thread_id, from_addr, to_json, subject, date_ts, snippet,
+                       is_unread, labels_json, mailbox, mailbox_kind, rfc_message_id, rid, total
+                FROM distinct_hits
+                \(cursor)
+                ORDER BY COALESCE(date_ts, 0) DESC, rid DESC
+                LIMIT \(max(limit, 1));
+                """
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                    sqlite3_finalize(stmt)
+                    continue
+                }
+                bind(bindings, to: stmt)
+                var page = LocalSearchPage()
+                var status = sqlite3_step(stmt)
+                while status == SQLITE_ROW {
+                    page.hits.append(LocalSearchHit(
+                        summary: summaryLocked(stmt, accountID: accountID),
+                        position: LocalPagePosition(date: sqlite3_column_double(stmt, 6), rowID: sqlite3_column_int64(stmt, 13))
+                    ))
+                    page.total = Int(sqlite3_column_int64(stmt, 14))
+                    status = sqlite3_step(stmt)
+                }
+                sqlite3_finalize(stmt)
+                // FTS reports a query it can't parse when stepping, not when preparing.
+                if status != SQLITE_DONE, useFTS { continue }
+                if page.hits.isEmpty {
+                    page.total = scalarInt(
+                        "SELECT COUNT(DISTINCT \(Self.copyKeySQL)) FROM messages m \(filter.join) WHERE \(filter.clauses.joined(separator: " AND "));",
+                        filter.bindings,
+                        on: db
+                    )
+                }
+                return page
             }
+            return LocalSearchPage()
+        }
+    }
 
-            let cap = max(limit, 1)
+    /// One page of conversations with a matching message, newest first, starting after `position`. Each thread
+    /// is keyed by its canonical thread id (a reply's thread id can name a message mid-conversation).
+    func threadPage(
+        accountID: UUID,
+        mailboxes: [String]?,
+        query parsed: MailQuery,
+        after: Date?,
+        before: Date?,
+        startingAfter position: LocalThreadPosition?,
+        limit: Int
+    ) -> LocalThreadPage {
+        read(LocalThreadPage()) { db in
+            for useFTS in Self.ftsAttempts(parsed) {
+                let filter = searchFilter(accountID: accountID, mailboxes: mailboxes, parsed: parsed, after: after, before: before, useFTS: useFTS)
+                var bindings = filter.bindings
+                var cursor = ""
+                if let position {
+                    cursor = "WHERE last_date < ? OR (last_date = ? AND thread_key < ?)"
+                    bindings += [.double(position.date), .double(position.date), .text(position.key)]
+                }
+                let sql = """
+                WITH hits AS (
+                    SELECT m.message_id, m.account_email, m.thread_id, m.from_addr, m.to_json,
+                           m.subject, COALESCE(m.date_ts, 0) AS date_ts, m.snippet, m.is_unread, m.labels_json,
+                           m.mailbox, m.mailbox_kind, m.rfc_message_id,
+                           COALESCE(
+                               (SELECT r.thread_id FROM messages r
+                                WHERE r.account_id = m.account_id AND r.rfc_message_id = m.thread_id AND r.thread_id IS NOT NULL
+                                LIMIT 1),
+                               m.thread_id, m.message_id
+                           ) AS thread_key,
+                           \(Self.copyKeySQL) AS copy_key
+                    FROM messages m
+                    \(filter.join)
+                    WHERE \(filter.clauses.joined(separator: " AND "))
+                ),
+                threads AS (
+                    SELECT message_id, account_email, thread_key, from_addr, to_json, subject, MAX(date_ts) AS last_date,
+                           snippet, labels_json, mailbox, mailbox_kind, rfc_message_id,
+                           COUNT(DISTINCT copy_key) AS matched, SUM(is_unread) > 0 AS has_unread
+                    FROM hits
+                    GROUP BY thread_key
+                ),
+                counted AS (SELECT *, COUNT(*) OVER () AS total FROM threads)
+                SELECT message_id, account_email, thread_key, from_addr, to_json, subject, NULLIF(last_date, 0), snippet,
+                       has_unread, labels_json, mailbox, mailbox_kind, rfc_message_id, matched, total
+                FROM counted
+                \(cursor)
+                ORDER BY last_date DESC, thread_key DESC
+                LIMIT \(max(limit, 1));
+                """
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                    sqlite3_finalize(stmt)
+                    continue
+                }
+                bind(bindings, to: stmt)
+                var page = LocalThreadPage()
+                var status = sqlite3_step(stmt)
+                while status == SQLITE_ROW {
+                    let newest = summaryLocked(stmt, accountID: accountID)
+                    page.threads.append(LocalThreadHit(
+                        key: newest.threadID ?? newest.id,
+                        newest: newest,
+                        matched: Int(sqlite3_column_int64(stmt, 13)),
+                        hasUnread: newest.isUnread,
+                        lastDate: newest.date?.timeIntervalSince1970 ?? 0
+                    ))
+                    page.total = Int(sqlite3_column_int64(stmt, 14))
+                    status = sqlite3_step(stmt)
+                }
+                sqlite3_finalize(stmt)
+                if status != SQLITE_DONE, useFTS { continue }
+                if page.threads.isEmpty, position != nil {
+                    page.total = scalarInt(
+                        """
+                        SELECT COUNT(DISTINCT COALESCE(
+                            (SELECT r.thread_id FROM messages r
+                             WHERE r.account_id = m.account_id AND r.rfc_message_id = m.thread_id AND r.thread_id IS NOT NULL
+                             LIMIT 1),
+                            m.thread_id, m.message_id))
+                        FROM messages m \(filter.join) WHERE \(filter.clauses.joined(separator: " AND "));
+                        """,
+                        filter.bindings,
+                        on: db
+                    )
+                }
+                return page
+            }
+            return LocalThreadPage()
+        }
+    }
+
+    /// The canonical thread of a cached message, or nil when the id isn't cached.
+    func threadKey(accountID: UUID, messageID: String) -> String? {
+        read(nil) { db in
+            let sql = """
+            SELECT COALESCE(
+                (SELECT r.thread_id FROM messages r
+                 WHERE r.account_id = m.account_id AND r.rfc_message_id = m.thread_id AND r.thread_id IS NOT NULL
+                 LIMIT 1),
+                m.thread_id, m.message_id)
+            FROM messages m
+            WHERE m.account_id = ?1 AND (m.message_id = ?2 OR m.native_id = ?3)
+            LIMIT 1;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, messageID)
+            bindOptionalText(stmt, index: 3, MessageLocator.parse(messageID).cacheFallbackID)
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            return columnText(stmt, 0)
+        }
+    }
+
+    /// One cached listing row by id.
+    func summary(accountID: UUID, id: String) -> MailSummary? {
+        read(nil) { db in
             let sql = """
             SELECT m.message_id, m.account_email, m.thread_id, m.from_addr, m.to_json,
                    m.subject, m.date_ts, m.snippet, m.is_unread, m.labels_json,
                    m.mailbox, m.mailbox_kind, m.rfc_message_id
             FROM messages m
-            \(joinFTS)
-            WHERE \(clauses.joined(separator: " AND "))
-            ORDER BY COALESCE(m.date_ts, 0) DESC
-            LIMIT \(cap);
+            WHERE m.account_id = ?1 AND (m.message_id = ?2 OR m.native_id = ?3)
+            LIMIT 1;
             """
-
             var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) != SQLITE_OK || stmt == nil {
-                // Fallback to LIKE if FTS syntax rejected a query token
-                return searchWithLikeFallbackLocked(
-                    accountID: accountID,
-                    mailboxes: mailboxes,
-                    parsed: parsed,
-                    after: after,
-                    before: before,
-                    limit: cap,
-                    on: db
-                )
-            }
-            guard let stmt else { return [] }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
             defer { sqlite3_finalize(stmt) }
-            bind(bindings, to: stmt)
-            return collectSummariesLocked(stmt: stmt, accountID: accountID)
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, id)
+            bindOptionalText(stmt, index: 3, MessageLocator.parse(id).cacheFallbackID)
+            return collectSummariesLocked(stmt: stmt, accountID: accountID).first
         }
+    }
+
+    /// Copies of one message in several folders share sender, date and subject (as `MailThread.copyKey`).
+    private static let copyKeySQL = "m.from_addr || '|' || IFNULL(m.date_ts, 0) || '|' || m.subject"
+    /// Which copy of a message to show: one outside All Mail, Trash and Spam first.
+    private static let copyRankSQL = "CASE WHEN LOWER(IFNULL(m.mailbox_kind, '')) IN ('all', 'trash', 'spam') THEN 1 ELSE 0 END"
+
+    /// FTS first when the text has searchable terms, then LIKE in case FTS rejects them.
+    private static func ftsAttempts(_ parsed: MailQuery) -> [Bool] {
+        parsed.hasText ? [true, false] : [false]
+    }
+
+    /// A query word as an FTS phrase, or nil when it has nothing the index keeps (letters or digits).
+    static func ftsPhrase(_ word: String) -> String? {
+        let safe = SearchSegmenter.segmented(word.replacingOccurrences(of: "\"", with: " "))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard safe.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else { return nil }
+        return "\"\(safe)\""
+    }
+
+    private func searchFilter(
+        accountID: UUID,
+        mailboxes: [String]?,
+        parsed: MailQuery,
+        after: Date?,
+        before: Date?,
+        useFTS: Bool
+    ) -> (join: String, clauses: [String], bindings: [SQLBindValue]) {
+        var clauses: [String] = ["m.account_id = ?"]
+        var bindings: [SQLBindValue] = [.text(accountID.uuidString)]
+
+        if let mailboxes, !mailboxes.isEmpty {
+            let nonAnywhere = mailboxes.filter { $0.lowercased() != "anywhere" && $0.lowercased() != "everywhere" }
+            if !nonAnywhere.isEmpty {
+                // Rows in a folder whose name has a known kind (Inbox, Spam, All Mail…) carry that kind, so those are
+                // matched by kind alone, which the (account, kind, date) index serves; other folders need the name.
+                var kinds: [String] = []
+                var names: [String] = []
+                for box in nonAnywhere {
+                    let kind = MailboxMatcher.kind(ofName: box).rawValue
+                    if kind != MailboxKind.other.rawValue {
+                        if !kinds.contains(kind) { kinds.append(kind) }
+                    } else {
+                        names.append(box)
+                    }
+                }
+                var subClauses: [String] = []
+                if !kinds.isEmpty {
+                    subClauses.append("m.mailbox_kind IN (" + kinds.map { _ in "?" }.joined(separator: ", ") + ")")
+                    bindings.append(contentsOf: kinds.map { .text($0) })
+                }
+                for name in names {
+                    subClauses.append("LOWER(m.mailbox) = LOWER(?)")
+                    bindings.append(.text(name))
+                }
+                clauses.append("(" + subClauses.joined(separator: " OR ") + ")")
+            }
+        }
+
+        if let after {
+            clauses.append("m.date_ts >= ?")
+            bindings.append(.double(after.timeIntervalSince1970))
+        }
+        if let before {
+            clauses.append("m.date_ts < ?")
+            bindings.append(.double(before.timeIntervalSince1970))
+        }
+
+        // Clauses of plain words go into one MATCH over the joined index; words mixed with operators (or only
+        // excluded words) are matched one by one.
+        var join = ""
+        var combined = Set<Int>()
+        if useFTS {
+            var positive: [String] = []
+            var excluded: [String] = []
+            for (index, clause) in parsed.clauses.enumerated() {
+                let phrases = clause.compactMap { term -> (phrase: String, negated: Bool)? in
+                    guard case .text(let word) = term.atom, let phrase = Self.ftsPhrase(word) else { return nil }
+                    return (phrase, term.negated)
+                }
+                guard phrases.count == clause.count else { continue }
+                if phrases.allSatisfy({ !$0.negated }) {
+                    positive.append(phrases.count == 1 ? phrases[0].phrase : "(" + phrases.map(\.phrase).joined(separator: " OR ") + ")")
+                    combined.insert(index)
+                } else if phrases.count == 1 {
+                    excluded.append(phrases[0].phrase)
+                    combined.insert(index)
+                }
+            }
+            if positive.isEmpty {
+                combined = []
+            } else {
+                join = "INNER JOIN messages_fts fts ON fts.rowid = m.rowid"
+                clauses.append("messages_fts MATCH ?")
+                bindings.append(.text(positive.joined(separator: " AND ") + excluded.map { " NOT \($0)" }.joined()))
+            }
+        }
+        for (index, clause) in parsed.clauses.enumerated() where !combined.contains(index) {
+            var alternatives: [String] = []
+            for term in clause {
+                guard let condition = condition(for: term.atom, useFTS: useFTS) else { continue }
+                alternatives.append(term.negated ? "NOT (\(condition.sql))" : condition.sql)
+                bindings.append(contentsOf: condition.bindings)
+            }
+            if !alternatives.isEmpty {
+                clauses.append("(" + alternatives.joined(separator: " OR ") + ")")
+            }
+        }
+        return (join, clauses, bindings)
+    }
+
+    /// SQL for one search term over `messages m`. Attachments, sizes and folder copies are found by content key,
+    /// so they hold for every copy of a message.
+    private func condition(for atom: MailQuery.Atom, useFTS: Bool) -> (sql: String, bindings: [SQLBindValue])? {
+        func like(_ columns: [String], _ value: String) -> (sql: String, bindings: [SQLBindValue]) {
+            (
+                "(" + columns.map { "LOWER(\($0)) LIKE ?" }.joined(separator: " OR ") + ")",
+                Array(repeating: .text("%\(value.lowercased())%"), count: columns.count)
+            )
+        }
+        func address(_ columns: [String], _ value: String) -> (sql: String, bindings: [SQLBindValue]) {
+            guard value.lowercased() == "me" else { return like(columns, value) }
+            return ("(" + columns.map { "INSTR(LOWER(\($0)), LOWER(m.account_email)) > 0" }.joined(separator: " OR ") + ")", [])
+        }
+        let copies = "SELECT 1 FROM messages l WHERE l.account_id = m.account_id AND l.content_key = m.content_key"
+        let parts = "SELECT 1 FROM attachments a WHERE a.account_id = m.account_id AND a.content_key = m.content_key"
+        let stored = "SELECT 1 FROM contents c WHERE c.account_id = m.account_id AND c.content_key = m.content_key"
+        switch atom {
+        case .text(let word):
+            if useFTS {
+                guard let phrase = Self.ftsPhrase(word) else { return nil }
+                return ("m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)", [.text(phrase)])
+            }
+            return like(["m.subject", "m.snippet", "m.from_addr", "m.to_json"], word)
+        case .from(let value):
+            return address(["m.from_addr"], value)
+        case .to(let value):
+            return address(["m.to_json", "m.cc_json", "m.bcc_json"], value)
+        case .cc(let value):
+            return address(["m.cc_json"], value)
+        case .bcc(let value):
+            return address(["m.bcc_json"], value)
+        case .subject(let value):
+            return like(["m.subject"], value)
+        case .unread:
+            return ("m.is_unread = 1", [])
+        case .starred:
+            return ("(INSTR(m.labels_json, ?) > 0 OR INSTR(m.labels_json, ?) > 0)", [.text(jsonElement("\\Flagged")), .text(jsonElement("STARRED"))])
+        case .attachment:
+            return ("EXISTS (\(parts))", [])
+        case .filename(let value):
+            return ("EXISTS (\(parts) AND LOWER(a.filename) LIKE ?)", [.text("%\(value.lowercased())%")])
+        case .userLabels:
+            return ("EXISTS (\(copies) AND l.mailbox_kind = ? AND l.mailbox != ?)", [.text(MailboxKind.other.rawValue), .text(Self.removedFolder)])
+        case .label(let value):
+            if let kind = MailQuery.labelKind(value) {
+                return ("EXISTS (\(copies) AND l.mailbox_kind = ?)", [.text(kind.rawValue)])
+            }
+            let form = MailQuery.labelForm(value)
+            let name = MailQuery.labelFormSQL("l.mailbox")
+            return (
+                "(EXISTS (\(copies) AND (\(name) = ? OR \(name) LIKE ?)) OR INSTR(LOWER(m.labels_json), ?) > 0)",
+                [.text(form), .text("%-\(form)"), .text(jsonElement(value).lowercased())]
+            )
+        case .larger(let bytes):
+            return ("EXISTS (\(stored) AND c.raw_size > ?)", [.int(Int(bytes))])
+        case .smaller(let bytes):
+            return ("EXISTS (\(stored) AND c.raw_size < ?)", [.int(Int(bytes))])
+        case .after(let date):
+            return ("m.date_ts >= ?", [.double(date.timeIntervalSince1970)])
+        case .before(let date):
+            return ("m.date_ts < ?", [.double(date.timeIntervalSince1970)])
+        case .messageID(let value):
+            let bare = value.trimmingCharacters(in: CharacterSet(charactersIn: "<> "))
+            return ("m.rfc_message_id IN (?, ?)", [.text("<\(bare)>"), .text(bare)])
+        case .tag(let value):
+            let key = TagName.key(value)
+            let nested = key.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "%", with: "\\%")
+                .replacingOccurrences(of: "_", with: "\\_") + "/%"
+            let named = "(tag_key = ? OR tag_key LIKE ? ESCAPE '\\')"
+            return (
+                """
+                (EXISTS (SELECT 1 FROM tagdb.message_tags WHERE account_id = m.account_id AND content_key = m.content_key AND \(named))
+                 OR EXISTS (SELECT 1 FROM tagdb.thread_tags WHERE account_id = m.account_id AND \(named) AND thread_key = \(Self.canonicalThreadSQL)))
+                """,
+                [.text(key), .text(nested), .text(key), .text(nested)]
+            )
+        }
+    }
+
+    /// `value` as it appears inside a stored JSON array, quotes included.
+    private func jsonElement(_ value: String) -> String {
+        String(encodeStringArray([value]).dropFirst().dropLast())
     }
 
     func messageCount(accountID: UUID, mailbox: String = "INBOX", unreadOnly: Bool = false) -> Int? {
@@ -2224,12 +2953,52 @@ final class MailboxCacheStore: @unchecked Sendable {
             body_text,
             tokenize = 'unicode61 remove_diacritics 2'
         );
+
+        CREATE TABLE IF NOT EXISTS index_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         """
         exec(schema, on: handle)
         exec("PRAGMA user_version = \(Self.schemaVersion);", on: handle)
         if version != 10 && version != Self.schemaVersion {
+            run("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, '1');", [.text(Self.segmentedIndexKey)], on: handle)
             reindexRemovedLocked(accountID: nil, on: handle)
         }
+
+        // Tags live in their own file so wiping the index for a schema change never takes them.
+        exec("ATTACH DATABASE '\(tagsURL.path.replacingOccurrences(of: "'", with: "''"))' AS tagdb;", on: handle)
+        chmod(tagsURL.path, 0o600)
+        exec("PRAGMA tagdb.journal_mode = WAL;", on: handle)
+        exec(
+            """
+            CREATE TABLE IF NOT EXISTS tagdb.tags (
+                key TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                color TEXT,
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tagdb.message_tags (
+                account_id TEXT NOT NULL,
+                content_key TEXT NOT NULL,
+                tag_key TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY (account_id, content_key, tag_key)
+            );
+            CREATE INDEX IF NOT EXISTS tagdb.idx_message_tags_tag ON message_tags (tag_key, account_id);
+            CREATE TABLE IF NOT EXISTS tagdb.thread_tags (
+                account_id TEXT NOT NULL,
+                thread_key TEXT NOT NULL,
+                tag_key TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY (account_id, thread_key, tag_key)
+            );
+            CREATE INDEX IF NOT EXISTS tagdb.idx_thread_tags_tag ON thread_tags (tag_key, account_id);
+            """,
+            on: handle
+        )
     }
 
     private func upsertRowLocked(
@@ -2422,11 +3191,11 @@ final class MailboxCacheStore: @unchecked Sendable {
         var insStmt: OpaquePointer?
         if sqlite3_prepare_v2(db, insertSQL, -1, &insStmt, nil) == SQLITE_OK, let insStmt {
             sqlite3_bind_int64(insStmt, 1, rowid)
-            bindText(insStmt, index: 2, fromAddr)
-            bindText(insStmt, index: 3, toAddrs)
-            bindText(insStmt, index: 4, subject)
-            bindText(insStmt, index: 5, snippet)
-            bindText(insStmt, index: 6, body)
+            bindText(insStmt, index: 2, SearchSegmenter.segmented(fromAddr))
+            bindText(insStmt, index: 3, SearchSegmenter.segmented(toAddrs))
+            bindText(insStmt, index: 4, SearchSegmenter.segmented(subject))
+            bindText(insStmt, index: 5, SearchSegmenter.segmented(snippet))
+            bindText(insStmt, index: 6, SearchSegmenter.segmented(body))
             _ = sqlite3_step(insStmt)
             sqlite3_finalize(insStmt)
         }
@@ -2481,87 +3250,39 @@ final class MailboxCacheStore: @unchecked Sendable {
         }
     }
 
-    private func searchWithLikeFallbackLocked(
-        accountID: UUID,
-        mailboxes: [String]?,
-        parsed: ParsedCacheQuery,
-        after: Date?,
-        before: Date?,
-        limit: Int,
-        on db: OpaquePointer
-    ) -> [MailSummary] {
-        var clauses: [String] = ["m.account_id = ?"]
-        var bindings: [SQLBindValue] = [.text(accountID.uuidString)]
-
-        if let mailboxes, !mailboxes.isEmpty {
-            let nonAnywhere = mailboxes.filter { $0.lowercased() != "anywhere" && $0.lowercased() != "everywhere" }
-            if !nonAnywhere.isEmpty {
-                var subClauses: [String] = []
-                for box in nonAnywhere {
-                    let kind = MailboxMatcher.kind(ofName: box).rawValue
-                    subClauses.append("(LOWER(m.mailbox) = LOWER(?) OR LOWER(m.mailbox_kind) = LOWER(?))")
-                    bindings.append(.text(box))
-                    bindings.append(.text(kind))
-                }
-                clauses.append("(" + subClauses.joined(separator: " OR ") + ")")
-            }
-        }
-        let like = parsed.text.likeClause(columns: ["m.subject", "m.snippet", "m.from_addr"])
-        clauses.append(contentsOf: like.clauses)
-        bindings.append(contentsOf: like.bindings.map { .text($0) })
-        if let after {
-            clauses.append("m.date_ts >= ?")
-            bindings.append(.double(after.timeIntervalSince1970))
-        }
-        if let before {
-            clauses.append("m.date_ts < ?")
-            bindings.append(.double(before.timeIntervalSince1970))
-        }
-        let sql = """
-        SELECT m.message_id, m.account_email, m.thread_id, m.from_addr, m.to_json,
-               m.subject, m.date_ts, m.snippet, m.is_unread, m.labels_json,
-               m.mailbox, m.mailbox_kind, m.rfc_message_id
-        FROM messages m
-        WHERE \(clauses.joined(separator: " AND "))
-        ORDER BY COALESCE(m.date_ts, 0) DESC
-        LIMIT \(limit);
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        bind(bindings, to: stmt)
-        return collectSummariesLocked(stmt: stmt, accountID: accountID)
-    }
-
     private func collectSummariesLocked(stmt: OpaquePointer, accountID: UUID) -> [MailSummary] {
         var hits: [MailSummary] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            hits.append(
-                MailSummary(
-                    id: columnText(stmt, 0) ?? "",
-                    accountID: accountID,
-                    accountEmail: columnText(stmt, 1) ?? "",
-                    threadID: columnText(stmt, 2),
-                    from: columnText(stmt, 3) ?? "",
-                    to: decodeStringArray(columnText(stmt, 4)),
-                    subject: columnText(stmt, 5) ?? "(no subject)",
-                    date: columnOptionalDate(stmt, 6),
-                    snippet: columnText(stmt, 7) ?? "",
-                    isUnread: sqlite3_column_int(stmt, 8) != 0,
-                    labels: decodeStringArray(columnText(stmt, 9)),
-                    mailbox: columnText(stmt, 10),
-                    mailboxKind: columnText(stmt, 11),
-                    rfcMessageID: sqlite3_column_count(stmt) > 12 ? columnText(stmt, 12) : nil
-                )
-            )
+            hits.append(summaryLocked(stmt, accountID: accountID))
         }
         return hits
+    }
+
+    /// The current row's first 13 columns, in the order the summary queries select them.
+    private func summaryLocked(_ stmt: OpaquePointer, accountID: UUID) -> MailSummary {
+        MailSummary(
+            id: columnText(stmt, 0) ?? "",
+            accountID: accountID,
+            accountEmail: columnText(stmt, 1) ?? "",
+            threadID: columnText(stmt, 2),
+            from: columnText(stmt, 3) ?? "",
+            to: decodeStringArray(columnText(stmt, 4)),
+            subject: columnText(stmt, 5) ?? "(no subject)",
+            date: columnOptionalDate(stmt, 6),
+            snippet: columnText(stmt, 7) ?? "",
+            isUnread: sqlite3_column_int(stmt, 8) != 0,
+            labels: decodeStringArray(columnText(stmt, 9)),
+            mailbox: columnText(stmt, 10),
+            mailboxKind: columnText(stmt, 11),
+            rfcMessageID: sqlite3_column_count(stmt) > 12 ? columnText(stmt, 12) : nil
+        )
     }
 
     private enum SQLBindValue {
         case text(String)
         case int(Int)
         case double(Double)
+        case null
     }
 
     private func bind(_ values: [SQLBindValue], to stmt: OpaquePointer) {
@@ -2571,6 +3292,7 @@ final class MailboxCacheStore: @unchecked Sendable {
             case .text(let s): bindText(stmt, index: pos, s)
             case .int(let i): sqlite3_bind_int64(stmt, pos, Int64(i))
             case .double(let d): sqlite3_bind_double(stmt, pos, d)
+            case .null: sqlite3_bind_null(stmt, pos)
             }
         }
     }
