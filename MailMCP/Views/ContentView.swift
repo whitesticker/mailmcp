@@ -307,7 +307,7 @@ struct ColumnTitle: View {
 
 /// Sync/cache state of a mailbox, shared by the sidebar dot and the mailbox card.
 struct MailboxStatus {
-    enum Kind { case syncing, error, cached, lazy, notSynced }
+    enum Kind { case syncing, error, cached, notSynced }
 
     let kind: Kind
     /// One entry per stat, shown on its own line in the mailbox card.
@@ -318,10 +318,9 @@ struct MailboxStatus {
 
     var badgeHelp: String? {
         switch badge?.title {
-        case "LAZY": return "Lazy: nothing syncs in the background. Messages you or an agent open are kept on this Mac."
-        case "AUTO": return "Auto: recent Inbox mail syncs to this Mac on a schedule."
-        case "SYNC": return "Manual: recent Inbox mail syncs to this Mac when you press Sync now."
-        case "FULL": return "Full: every folder syncs to this Mac in the background."
+        case "HEADERS": return "Headers only: every folder’s headers sync to this Mac. Messages you open are kept complete."
+        case "TEXT": return "Everything except attachments: every message’s text syncs to this Mac."
+        case "FULL": return "Everything: every message syncs to this Mac, attachments included."
         default: return nil
         }
     }
@@ -330,18 +329,20 @@ struct MailboxStatus {
         switch kind {
         case .syncing: return "Syncing now"
         case .error: return "Red: the last connection to the server failed"
-        case .cached: return "Green: cached on this Mac"
-        case .lazy: return "Blue: lazy cache, nothing synced in the background"
+        case .cached: return "Green: mirrored on this Mac"
         case .notSynced: return "Orange: not synced yet"
         }
     }
 
     static func help(forLine line: String) -> String? {
-        if line.hasSuffix("header") || line.hasSuffix("headers") {
-            return "Headers: messages whose sender, subject and date are stored on this Mac"
+        if line.hasSuffix("message") || line.hasSuffix("messages") {
+            return "Messages stored on this Mac, counting a message filed in several folders once"
         }
-        if line.hasSuffix("body") || line.hasSuffix("bodies") {
-            return "Bodies: messages whose full text is stored too, so they open and search without the server"
+        if line.hasSuffix("with text") {
+            return "Messages whose text is stored too, so they open and search without the server"
+        }
+        if line.hasSuffix("complete") || line.hasSuffix("opened") {
+            return "Messages stored exactly as the server holds them, attachments included"
         }
         return nil
     }
@@ -349,10 +350,9 @@ struct MailboxStatus {
     @MainActor
     init(account: MailAccount, appState: AppState) {
         let stats = appState.cacheStats(for: account)
-        let policy = appState.settings(for: account).cachePolicy.effective(for: account)
         switch account.syncScope {
-        case .off: badge = ("LAZY", false)
-        case .recent, .days: badge = (account.syncSchedule == .manual ? "SYNC" : "AUTO", true)
+        case .headers: badge = ("HEADERS", false)
+        case .noAttachments: badge = ("TEXT", true)
         case .everything: badge = ("FULL", true)
         }
         if appState.isSyncingCache(for: account) {
@@ -361,19 +361,22 @@ struct MailboxStatus {
         } else if let error = account.lastError, !error.isEmpty {
             kind = .error
             lines = [error]
-        } else if stats.envelopeCount > 0 || stats.lastSyncedAt != nil {
+        } else if stats.contentCount > 0 || stats.lastSyncedAt != nil {
             kind = .cached
-            var parts = ["\(stats.envelopeCount.formatted()) header\(stats.envelopeCount == 1 ? "" : "s")"]
-            if stats.bodyCount > 0 {
-                parts.append("\(stats.bodyCount.formatted()) bod\(stats.bodyCount == 1 ? "y" : "ies")")
+            var parts = ["\(stats.contentCount.formatted()) message\(stats.contentCount == 1 ? "" : "s")"]
+            switch account.syncScope {
+            case .headers:
+                if stats.fullCount > 0 { parts.append("\(stats.fullCount.formatted()) opened") }
+            case .noAttachments:
+                parts.append("\(stats.bodyCount.formatted()) with text")
+            case .everything:
+                parts.append("\(stats.fullCount.formatted()) complete")
             }
+            parts.append(ByteCountFormatter.string(fromByteCount: stats.storageBytes, countStyle: .file))
             if let synced = stats.lastSyncedAt {
                 parts.append("Synced \(synced.formatted(date: .omitted, time: .shortened))")
             }
             lines = parts
-        } else if policy.mode == .lazy {
-            kind = .lazy
-            lines = ["Lazy · caches what you or agents open"]
         } else {
             kind = .notSynced
             lines = ["Not synced yet"]
@@ -385,7 +388,6 @@ struct MailboxStatus {
         case .syncing: return .accentColor
         case .error: return .red
         case .cached: return .green
-        case .lazy: return .blue.opacity(0.75)
         case .notSynced: return .orange.opacity(0.8)
         }
     }
@@ -431,6 +433,28 @@ private struct MailboxInfoCard: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+            }
+            if status.kind == .syncing {
+                let fraction = appState.syncFraction(for: account)
+                HStack(spacing: 6) {
+                    Group {
+                        if let fraction {
+                            ProgressView(value: fraction)
+                        } else {
+                            ProgressView()
+                        }
+                    }
+                    .progressViewStyle(.linear)
+                    .controlSize(.small)
+                    .animation(.easeOut(duration: 0.3), value: fraction)
+                    if let fraction {
+                        Text(fraction.formatted(.percent.precision(.fractionLength(0))))
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 2)
             }
             ForEach(status.lines, id: \.self) { line in
                 Text(line)
@@ -510,6 +534,12 @@ struct AccountDetailView: View {
                     Button("Modify account credentials…") {
                         showEditAccount = true
                     }
+                    if account.imap != nil {
+                        Button("Copy App Password") {
+                            Task { await copyAppPassword() }
+                        }
+                        .help("Copies this mailbox’s app password after Touch ID or your Mac password")
+                    }
                     Menu("Copy to Vault") {
                         ForEach(otherVaults) { vault in
                             Button(vault.name) {
@@ -546,7 +576,7 @@ struct AccountDetailView: View {
                         appState.clearMailboxCache(account: account)
                         cacheNotice = "Cleared cached messages and bodies for \(account.email)."
                     }
-                    .disabled(isSyncing || (stats.envelopeCount == 0 && stats.bodyCount == 0 && stats.folderCount == 0))
+                    .disabled(isSyncing || (stats.envelopeCount == 0 && stats.contentCount == 0 && stats.folderCount == 0))
                     Button("Sync Settings for All Mailboxes…") {
                         appState.openSettings(.sync)
                     }
@@ -583,12 +613,6 @@ struct AccountDetailView: View {
                             TimelineView(.periodic(from: .now, by: 30)) { context in
                                 Text(syncedStatusText(stats: stats, now: context.date))
                             }
-                        } else if effectivePolicy.mode == .lazy {
-                            Circle()
-                                .fill(Color.blue)
-                                .frame(width: 8, height: 8)
-                            Text("Lazy · caches what you or agents open")
-                                .foregroundStyle(.secondary)
                         } else {
                             Circle()
                                 .fill(Color.orange)
@@ -598,23 +622,31 @@ struct AccountDetailView: View {
                         }
                     }
                 }
-                if effectivePolicy.mode == .fullSync && effectivePolicy.fullSyncBodies && stats.envelopeCount > 0 {
-                    LabeledContent("Body mirror progress") {
+                if account.syncScope != .headers && stats.contentCount > 0 {
+                    let done = min(account.syncScope == .everything ? stats.fullCount : stats.bodyCount, stats.contentCount)
+                    let total = max(stats.contentCount, 1)
+                    LabeledContent(account.syncScope == .everything ? "Download progress" : "Text download progress") {
                         HStack(spacing: 8) {
-                            ProgressView(
-                                value: Double(min(stats.bodyCount, stats.envelopeCount)),
-                                total: Double(max(stats.envelopeCount, 1))
-                            )
-                            .frame(width: 120)
-                            Text("\(stats.bodyCount) / \(stats.envelopeCount) (\(Int((Double(min(stats.bodyCount, stats.envelopeCount)) / Double(max(stats.envelopeCount, 1))) * 100))%)")
+                            ProgressView(value: Double(done), total: Double(total))
+                                .frame(width: 120)
+                            Text("\(done.formatted()) / \(stats.contentCount.formatted()) (\(done * 100 / total)%)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
                 }
-                LabeledContent("Cached titles / headers", value: "\(stats.envelopeCount)")
-                LabeledContent("Cached full bodies", value: "\(stats.bodyCount)")
-                LabeledContent("Cached folders", value: "\(stats.folderCount)")
+                LabeledContent("Messages", value: stats.contentCount.formatted())
+                LabeledContent("With text", value: stats.bodyCount.formatted())
+                LabeledContent("Complete (with attachments)", value: stats.fullCount.formatted())
+                LabeledContent("Folders", value: stats.folderCount.formatted())
+                LabeledContent("Storage on this Mac") {
+                    Text("\(Self.bytes(stats.storageBytes)) (\(Self.bytes(stats.emlBytes)) messages, \(Self.bytes(stats.indexBytes)) search index)")
+                        .foregroundStyle(.secondary)
+                }
+                LabeledContent("Attachments") {
+                    Text("\(stats.attachmentCount.formatted()) · \(Self.bytes(stats.attachmentBytes)) total, \(Self.bytes(stats.storedAttachmentBytes)) stored here")
+                        .foregroundStyle(.secondary)
+                }
                 LabeledContent("Today’s download usage") {
                     Text("\(ByteCountFormatter.string(fromByteCount: stats.dailyBandwidthBytes, countStyle: .file)) / \(effectivePolicy.dailyBandwidthCapMB) MB daily safety cap")
                         .foregroundStyle(.secondary)
@@ -654,8 +686,8 @@ struct AccountDetailView: View {
                 } label: {
                     Label("Sync Now", systemImage: "arrow.clockwise")
                 }
-                .help(account.syncScope == .off ? "Background sync is off for this mailbox" : "Sync this mailbox now")
-                .disabled(isSyncing || account.syncScope == .off)
+                .help("Sync this mailbox now")
+                .disabled(isSyncing)
             }
         }
         .onChange(of: account.id) { _, _ in
@@ -694,12 +726,35 @@ struct AccountDetailView: View {
         }
     }
 
+    private static func bytes(_ count: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+    }
+
     private func syncedStatusText(stats: AccountCacheStats, now: Date) -> String {
         guard let checked = stats.lastCheckedAt ?? stats.lastSyncedAt else { return "Synced" }
         if now.timeIntervalSince(checked) < 60 {
             return "Synced · checked just now"
         }
         return "Synced · checked \(RelativeDateTimeFormatter().localizedString(for: checked, relativeTo: now))"
+    }
+
+    private func copyAppPassword() async {
+        guard await KeychainWrap.confirmOwner(reason: "copy the app password for \(account.email)"),
+              let password = (appState.account(id: account.id) ?? account).imap?.password else {
+            result = "App password not copied."
+            return
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(password, forType: .string)
+        // Tells clipboard managers not to record it.
+        pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        let copiedChange = pasteboard.changeCount
+        result = "App password copied. It’s cleared from the clipboard in 90 seconds."
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(90))
+            if pasteboard.changeCount == copiedChange { pasteboard.clearContents() }
+        }
     }
 
     private func saveNickname() {

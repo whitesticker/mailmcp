@@ -19,10 +19,13 @@ final class IMAPClient {
     private var reader: ProtocolReader?
     private var tagCounter = 0
     private let settings: IMAPSettings
+    private let responseTimeout: TimeInterval
     private(set) var selectedExists = 0
 
-    init(settings: IMAPSettings) {
+    /// `responseTimeout` applies after login: how long a command may go without the server sending anything.
+    init(settings: IMAPSettings, responseTimeout: TimeInterval = 30) {
         self.settings = settings
+        self.responseTimeout = responseTimeout
     }
 
     func connect() throws {
@@ -36,6 +39,7 @@ final class IMAPClient {
             reader = ProtocolReader(socket: socket)
         }
         try login()
+        socket.setIOTimeout(responseTimeout)
     }
 
     func disconnect() {
@@ -44,6 +48,119 @@ final class IMAPClient {
         }
         socket.close()
         reader = nil
+    }
+
+    struct SelectInfo: Sendable {
+        var exists = 0
+        var uidValidity: UInt32 = 0
+        var uidNext: UInt32 = 0
+        var highestModSeq: UInt64?
+    }
+
+    func capabilities() throws -> Set<String> {
+        var caps = Set<String>()
+        for line in try command("CAPABILITY") where line.uppercased().hasPrefix("* CAPABILITY") {
+            for token in line.split(separator: " ").dropFirst(2) {
+                caps.insert(token.uppercased())
+            }
+        }
+        return caps
+    }
+
+    /// SELECT (or EXAMINE, which never changes flags) with CONDSTORE when the server supports it.
+    func selectInfo(_ mailbox: String, condStore: Bool, readOnly: Bool = true) throws -> SelectInfo {
+        let verb = readOnly ? "EXAMINE" : "SELECT"
+        let lines = try command("\(verb) \(Self.quote(mailbox))\(condStore ? " (CONDSTORE)" : "")")
+        var info = SelectInfo()
+        for line in lines {
+            let parts = line.split(separator: " ")
+            if parts.count >= 3, parts[0] == "*", parts[2].uppercased() == "EXISTS", let count = Int(parts[1]) {
+                info.exists = count
+            }
+            if let value = Self.bracketValue("UIDVALIDITY", in: line) { info.uidValidity = UInt32(value) ?? 0 }
+            if let value = Self.bracketValue("UIDNEXT", in: line) { info.uidNext = UInt32(value) ?? 0 }
+            if let value = Self.bracketValue("HIGHESTMODSEQ", in: line) { info.highestModSeq = UInt64(value) }
+        }
+        selectedExists = info.exists
+        return info
+    }
+
+    /// Like `selectInfo`, but nil when the server answers NO: some servers list folders they then refuse to
+    /// open (Gmail, for labels with unusual characters). The connection stays usable afterwards.
+    func selectInfoIfOpenable(_ mailbox: String, condStore: Bool) throws -> SelectInfo? {
+        do {
+            return try selectInfo(mailbox, condStore: condStore)
+        } catch MailMCPError.provider(let line) where Self.isNo(line) {
+            selectedExists = 0
+            return nil
+        }
+    }
+
+    private static func isNo(_ taggedLine: String) -> Bool {
+        let parts = taggedLine.split(separator: " ", maxSplits: 2)
+        return parts.count >= 2 && parts[1].uppercased() == "NO"
+    }
+
+    func uidSearchAll() throws -> [UInt32] {
+        guard selectedExists > 0 else { return [] }
+        var uids: [UInt32] = []
+        for line in try command("UID SEARCH ALL") where line.uppercased().hasPrefix("* SEARCH") {
+            uids.append(contentsOf: line.split(separator: " ").dropFirst(2).compactMap { UInt32($0) })
+        }
+        return uids
+    }
+
+    /// UIDs in the selected folder matching `criteria`, or nil when the server answers NO or BAD.
+    func uidSearchIfAccepted(_ criteria: String) throws -> [UInt32]? {
+        do {
+            var uids: [UInt32] = []
+            for line in try command("UID SEARCH \(criteria)") where line.uppercased().hasPrefix("* SEARCH") {
+                uids.append(contentsOf: line.split(separator: " ").dropFirst(2).compactMap { UInt32($0) })
+            }
+            return uids
+        } catch MailMCPError.provider(let line) where Self.isNo(line) || Self.isBad(line) {
+            return nil
+        }
+    }
+
+    private static func isBad(_ taggedLine: String) -> Bool {
+        let parts = taggedLine.split(separator: " ", maxSplits: 2)
+        return parts.count >= 2 && parts[1].uppercased() == "BAD"
+    }
+
+    /// `UID FETCH` returning parsed records with section payloads intact.
+    func uidFetchRecords(_ set: String, items: String, changedSince: UInt64? = nil) throws -> [IMAPFetchRecord] {
+        let modifier = changedSince.map { " (CHANGEDSINCE \($0))" } ?? ""
+        return try responses("UID FETCH \(set) (\(items))\(modifier)").compactMap(IMAPFetchRecord.parse)
+    }
+
+    /// Untagged responses of one command, keeping each literal next to the text that introduced it.
+    func responses(_ text: String) throws -> [IMAPResponseLine] {
+        guard let reader else { throw MailMCPError.network("IMAP not connected") }
+        let tag = nextTag()
+        try socket.writeLine("\(tag) \(text)")
+        var collected: [IMAPResponseLine] = []
+        var current: [IMAPResponseLine.Segment] = []
+        while true {
+            let line = try readLine()
+            if current.isEmpty, line.hasPrefix(tag + " ") {
+                if line.uppercased().contains(" OK") { return collected }
+                throw MailMCPError.provider(line)
+            }
+            current.append(.text(line))
+            if let literalSize = Self.trailingLiteralSize(line) {
+                current.append(.literal(try reader.readExact(literalSize)))
+                continue
+            }
+            collected.append(IMAPResponseLine(segments: current))
+            current = []
+        }
+    }
+
+    private static func bracketValue(_ key: String, in line: String) -> String? {
+        guard let range = line.range(of: "[\(key) ", options: .caseInsensitive) else { return nil }
+        let rest = line[range.upperBound...]
+        return rest.split(whereSeparator: { $0 == "]" || $0 == " " }).first.map(String.init)
     }
 
     func listFolders() throws -> [IMAPFolder] {
@@ -299,7 +416,7 @@ final class IMAPClient {
         return String(format: "A%04d", tagCounter)
     }
 
-    private static func quote(_ value: String) -> String {
+    static func quote(_ value: String) -> String {
         let escaped = value.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         return "\"\(escaped)\""
@@ -446,11 +563,20 @@ enum IMAPSearchQuery {
                 }
             }
         }
-        remaining = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !remaining.isEmpty {
-            parts.append("TEXT \(quote(remaining))")
+        let text = TextQuery.parse(remaining)
+        for group in text.groups where !group.isEmpty {
+            parts.append(anyOf(group.map { "TEXT \(quote($0))" }))
+        }
+        for term in text.excluded {
+            parts.append("NOT TEXT \(quote(term))")
         }
         return parts.isEmpty ? "ALL" : parts.joined(separator: " ")
+    }
+
+    /// IMAP's OR takes exactly two keys, so longer alternatives nest.
+    private static func anyOf(_ keys: [String]) -> String {
+        guard keys.count > 1 else { return keys.first ?? "ALL" }
+        return "OR \(keys[0]) \(anyOf(Array(keys.dropFirst())))"
     }
 
     private static func quote(_ value: String) -> String {

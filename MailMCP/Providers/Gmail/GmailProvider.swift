@@ -521,6 +521,108 @@ final class GmailProvider: MailProviding, @unchecked Sendable {
     }
 }
 
+extension GmailProvider: MailMirrorSource {
+    /// Lists every message id (Spam and Trash included), drops rows the server no longer has, adds new ones from
+    /// their full header block, refreshes labels of the newest mail, then stores content up to the account's level.
+    func mirror(_ context: MirrorContext) async throws -> Bool {
+        let store = context.store
+        context.progress("Checking folders…")
+        if let folders = try? await listFolders(includeCounts: false), !folders.isEmpty {
+            store.saveFolders(folders, accountID: account.id)
+        }
+
+        var remote: [String] = []
+        var pageToken: String?
+        repeat {
+            if context.shouldStop || Task.isCancelled { return false }
+            var path = "users/me/messages?maxResults=500&includeSpamTrash=true"
+            if let pageToken { path += "&pageToken=\(pageToken)" }
+            let json = try await getJSON(path: path)
+            let ids = (json["messages"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+            remote.append(contentsOf: ids)
+            context.countBytes(ids.count * 60)
+            pageToken = json["nextPageToken"] as? String
+            context.progress("Listing messages (\(remote.count.formatted()))…")
+        } while pageToken != nil
+
+        let remoteSet = Set(remote)
+        let local = store.accountRowIDs(accountID: account.id)
+        store.deleteRows(accountID: account.id, ids: local.keys.filter { !$0.hasPrefix("draft:") && !remoteSet.contains($0) })
+
+        let fresh = remote.filter { local[$0] == nil }
+        var rows: [MirrorRow] = []
+        var contents: [(key: String, header: Data, rawSize: Int?)] = []
+        func flush() {
+            MailMirror.saveHeaderContent(contents, context: context)
+            store.saveMirrorRows(rows)
+            rows = []
+            contents = []
+        }
+        for (index, id) in fresh.enumerated() {
+            if context.shouldStop || Task.isCancelled {
+                flush()
+                return false
+            }
+            if index % 50 == 0 {
+                context.progress("Listing messages (\(index.formatted()) of \(fresh.count.formatted()))…")
+            }
+            guard let json = try? await getJSON(path: "users/me/messages/\(id)?format=metadata") else { continue }
+            let payload = json["payload"] as? [String: Any] ?? [:]
+            let headerLines = (payload["headers"] as? [[String: Any]] ?? []).compactMap { header -> String? in
+                guard let name = header["name"] as? String, let value = header["value"] as? String else { return nil }
+                return "\(name): \(value)"
+            }
+            let header = Data((headerLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+            context.countBytes(header.count + 200)
+            let labels = json["labelIds"] as? [String] ?? []
+            let row = MailMirror.row(
+                account: account,
+                id: id,
+                mailbox: mailboxName(from: labels),
+                uid: nil,
+                header: header,
+                flags: labels,
+                isUnread: labels.contains("UNREAD"),
+                snippet: json["snippet"] as? String ?? "",
+                fallbackDate: epochMillis(json["internalDate"]),
+                threadID: json["threadId"] as? String
+            )
+            rows.append(row)
+            contents.append((row.contentKey, header, json["sizeEstimate"] as? Int))
+            if rows.count >= 50 { flush() }
+        }
+        flush()
+
+        // Labels and read state of the newest mail already listed (older mail rarely changes).
+        var updates: [(id: String, isUnread: Bool, labels: [String], mailbox: String?)] = []
+        for id in remote.prefix(200) where local[id] != nil {
+            if context.shouldStop || Task.isCancelled { break }
+            guard let json = try? await getJSON(path: "users/me/messages/\(id)?format=minimal") else { continue }
+            let labels = json["labelIds"] as? [String] ?? []
+            updates.append((id, labels.contains("UNREAD"), labels, mailboxName(from: labels)))
+        }
+        store.updateRowState(accountID: account.id, updates)
+
+        if context.level > .headers {
+            return try await MailMirror.upgradeByRaw(context, source: self)
+        }
+        return true
+    }
+
+    func fetchRaw(id: String) async throws -> Data {
+        let json = try await getJSON(path: "users/me/messages/\(id)?format=raw")
+        guard let encoded = json["raw"] as? String else {
+            throw MailMCPError.provider("Gmail returned no message source for \(id)")
+        }
+        var base64 = encoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        base64 += String(repeating: "=", count: (4 - base64.count % 4) % 4)
+        guard let data = Data(base64Encoded: base64) else {
+            throw MailMCPError.provider("Gmail message source for \(id) is not valid base64")
+        }
+        return data
+    }
+}
+
 enum GmailUserInfo {
     static func email(tokens: OAuthTokens) async throws -> String {
         guard let url = URL(string: "https://www.googleapis.com/oauth2/v2/userinfo") else {

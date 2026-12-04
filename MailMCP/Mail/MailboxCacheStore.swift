@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import SQLite3
@@ -25,53 +26,130 @@ struct CachedFolderRecord: Codable, Hashable, Sendable {
 
 struct AccountCacheStats: Sendable, Equatable {
     var accountID: UUID
+    /// Listing rows (one per folder copy).
     var envelopeCount: Int = 0
+    /// Distinct messages stored as `.eml`, and how many of them hold text or everything.
+    var contentCount: Int = 0
     var bodyCount: Int = 0
+    var fullCount: Int = 0
     var folderCount: Int = 0
     var attachmentCount: Int = 0
+    var attachmentBytes: Int64 = 0
+    var storedAttachmentBytes: Int64 = 0
+    var emlBytes: Int64 = 0
+    var indexBytes: Int64 = 0
     var oldestMessageAt: Date?
     var newestMessageAt: Date?
     var lastSyncedAt: Date?
     var lastCheckedAt: Date?
     var watermark: String?
     var dailyBandwidthBytes: Int64 = 0
+    /// Kept copies of mail removed from the server (included in the counts and bytes above).
+    var removedCount: Int = 0
+    var removedBytes: Int64 = 0
+
+    var storageBytes: Int64 { emlBytes + indexBytes }
 }
 
 struct MailboxCacheStats: Sendable {
     var messageCount: Int = 0
+    var contentCount: Int = 0
     var bodyCount: Int = 0
     var folderCount: Int = 0
     var attachmentCount: Int = 0
-    var sizeBytes: Int64 = 0
+    var emlBytes: Int64 = 0
+    /// Kept copies of mail removed from the server (included in the counts and bytes above).
+    var removedCount: Int = 0
+    var removedBytes: Int64 = 0
+    /// Attachment bytes inside stored files, not counting kept copies of removed mail.
+    var storedAttachmentBytes: Int64 = 0
+    var indexBytes: Int64 = 0
+    var sizeBytes: Int64 { emlBytes + indexBytes }
     var lastSyncAt: Date?
 }
 
-struct CacheFreeSpaceResult: Sendable {
-    var messagesRemoved: Int = 0
-    var bytesFreed: Int64 = 0
-    var accountIDs: Set<UUID> = []
+/// One attachment of a stored message, for the "largest attachments" list.
+struct CachedAttachmentRecord: Sendable, Identifiable, Hashable {
+    var accountID: UUID
+    var messageID: String
+    var partID: String
+    var filename: String
+    var mimeType: String
+    var size: Int64
+    /// The attachment's bytes are inside the local `.eml` (the message is stored at Everything or was opened).
+    var isStored: Bool
+    var subject: String
+    var from: String
+    var date: Date?
+    /// A kept copy of mail removed from the server: its bytes can't be downloaded again.
+    var isRemoved = false
+
+    var id: String { "\(accountID.uuidString)|\(messageID)|\(partID)" }
+}
+
+/// A listing row as the mirror writes it: one message in one folder.
+struct MirrorRow: Sendable {
+    var summary: MailSummary
+    var cc: [String] = []
+    var bcc: [String] = []
+    var contentKey: String
+    var uid: UInt32?
+}
+
+/// A folder copy whose content may already be stored under `contentKey` (found through another folder).
+struct MirrorMembership: Sendable {
+    var id: String
+    var mailbox: String
+    var uid: UInt32?
+    var contentKey: String
+    var flags: [String]
+    var isUnread: Bool
+}
+
+/// A message the mirror should bring up to a higher stored level.
+struct ContentCandidate: Sendable, Hashable {
+    var contentKey: String
+    var messageID: String
+    var mailbox: String?
+    var uid: UInt32?
+    var level: EMLLevel
+    var rawSize: Int?
 }
 
 final class MailboxCacheStore: @unchecked Sendable {
-    static let shared = MailboxCacheStore(directoryURL: Paths.mailboxCacheDirectory)
+    static let shared = MailboxCacheStore(directoryURL: Paths.mailboxCacheDirectory, removedDirectoryURL: Paths.removedMailDirectory)
+    /// Bump to wipe and rebuild the index; the cached `.eml` files go with it (kept copies of removed mail don't).
+    private static let schemaVersion = 11
+    /// Body text kept for the search index per message.
+    private static let indexedBodyLimit = 200_000
+    /// Local folder listing the kept copies of mail the server no longer has. It never exists on the server.
+    static let removedFolder = "Removed from Server"
+    static let removedIDPrefix = "removed|"
+
+    static func isRemovedID(_ id: String) -> Bool {
+        id.hasPrefix(removedIDPrefix)
+    }
 
     let directoryURL: URL
     let databaseURL: URL
-    let attachmentsDirectoryURL: URL
+    let emlStore: EMLStore
+    /// Kept copies of removed mail. Outside the cache folder so wiping or clearing the cache leaves them alone.
+    let removedStore: EMLStore
 
     private let lock = NSLock()
     private var db: OpaquePointer?
     /// Separate read-only connection so the UI never waits behind a sync write transaction (WAL lets readers run alongside the writer).
     private let readLock = NSLock()
     private var readDB: OpaquePointer?
-    private let touchQueue = DispatchQueue(label: "MailMCP.cache.touch", qos: .utility)
     private let notifyLock = NSLock()
     private var notifyPending = false
 
-    init(directoryURL: URL) {
+    init(directoryURL: URL, removedDirectoryURL: URL? = nil) {
         self.directoryURL = directoryURL
-        self.databaseURL = directoryURL.appendingPathComponent("envelope-index.sqlite")
-        self.attachmentsDirectoryURL = directoryURL.appendingPathComponent("attachments", isDirectory: true)
+        self.databaseURL = directoryURL.appendingPathComponent("mail-index.sqlite")
+        self.emlStore = EMLStore(root: directoryURL.appendingPathComponent("mail.noindex", isDirectory: true))
+        self.removedStore = EMLStore(root: removedDirectoryURL ?? directoryURL.appendingPathComponent("removed.noindex", isDirectory: true))
+        Self.removeLegacyCache(in: directoryURL)
         openAndMigrate()
         openReader()
     }
@@ -93,6 +171,18 @@ final class MailboxCacheStore: @unchecked Sendable {
             db = nil
         }
         lock.unlock()
+    }
+
+    /// The content key for a message: its Message-ID when it has one, so copies in several folders share one `.eml`.
+    static func contentKey(rfcMessageID: String?, fallback: String) -> String {
+        if let rfcMessageID, !rfcMessageID.isEmpty {
+            return "m:" + hashHex(rfcMessageID.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return "id:" + fallback
+    }
+
+    static func hashHex(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
     private func openReader() {
@@ -125,14 +215,11 @@ final class MailboxCacheStore: @unchecked Sendable {
         return body(db)
     }
 
-    private func touchMessage(accountID: String, messageID: String) {
-        touchQueue.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            guard let db = self.db else { return }
-            self.touchMessageLocked(accountID: accountID, messageID: messageID, on: db)
-        }
+    private func write<T>(_ fallback: T, _ body: (OpaquePointer) -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return fallback }
+        return body(db)
     }
 
     // MARK: - Folders & Watermarks
@@ -192,31 +279,20 @@ final class MailboxCacheStore: @unchecked Sendable {
 
             var rows: [CachedFolderRecord] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
-                let name = columnText(stmt, 0) ?? ""
-                let remoteID = columnText(stmt, 1)
-                let kind = columnText(stmt, 2) ?? MailboxKind.other.rawValue
-                let selectable = sqlite3_column_int(stmt, 3) != 0
-                let messages = columnOptionalInt(stmt, 4)
-                let unseen = columnOptionalInt(stmt, 5)
-                let watermark = columnText(stmt, 6)
-                let syncedCount = Int(sqlite3_column_int(stmt, 7))
-                let oldestSyncedAt = columnOptionalDate(stmt, 8)
-                let isFullySynced = sqlite3_column_int(stmt, 9) != 0
-                let lastSyncedAt = columnOptionalDate(stmt, 10)
                 rows.append(
                     CachedFolderRecord(
                         accountID: accountID,
-                        name: name,
-                        remoteID: remoteID,
-                        kind: kind,
-                        selectable: selectable,
-                        messages: messages,
-                        unseen: unseen,
-                        watermark: watermark,
-                        syncedCount: syncedCount,
-                        oldestSyncedAt: oldestSyncedAt,
-                        isFullySynced: isFullySynced,
-                        lastSyncedAt: lastSyncedAt
+                        name: columnText(stmt, 0) ?? "",
+                        remoteID: columnText(stmt, 1),
+                        kind: columnText(stmt, 2) ?? MailboxKind.other.rawValue,
+                        selectable: sqlite3_column_int(stmt, 3) != 0,
+                        messages: columnOptionalInt(stmt, 4),
+                        unseen: columnOptionalInt(stmt, 5),
+                        watermark: columnText(stmt, 6),
+                        syncedCount: Int(sqlite3_column_int(stmt, 7)),
+                        oldestSyncedAt: columnOptionalDate(stmt, 8),
+                        isFullySynced: sqlite3_column_int(stmt, 9) != 0,
+                        lastSyncedAt: columnOptionalDate(stmt, 10)
                     )
                 )
             }
@@ -246,7 +322,7 @@ final class MailboxCacheStore: @unchecked Sendable {
         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?8)
         ON CONFLICT(account_id, name) DO UPDATE SET
             watermark = COALESCE(excluded.watermark, folders.watermark),
-            synced_count = MAX(excluded.synced_count, folders.synced_count),
+            synced_count = excluded.synced_count,
             oldest_synced_at = CASE
                 WHEN folders.oldest_synced_at IS NULL THEN excluded.oldest_synced_at
                 WHEN excluded.oldest_synced_at IS NULL THEN folders.oldest_synced_at
@@ -268,6 +344,45 @@ final class MailboxCacheStore: @unchecked Sendable {
         sqlite3_bind_int(stmt, 7, isFullySynced ? 1 : 0)
         sqlite3_bind_double(stmt, 8, now)
         _ = sqlite3_step(stmt)
+    }
+
+    /// The UIDVALIDITY and HIGHESTMODSEQ recorded after the folder's last complete IMAP pass.
+    func folderMirrorState(accountID: UUID, folder: String) -> (uidValidity: UInt32?, highestModSeq: UInt64?) {
+        read((nil, nil)) { db in
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT uid_validity, highest_modseq FROM folders WHERE account_id = ?1 AND name = ?2;", -1, &stmt, nil) == SQLITE_OK,
+                  let stmt else { return (nil, nil) }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, folder)
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return (nil, nil) }
+            let validity = sqlite3_column_type(stmt, 0) == SQLITE_NULL ? nil : UInt32(truncatingIfNeeded: sqlite3_column_int64(stmt, 0))
+            let modSeq = sqlite3_column_type(stmt, 1) == SQLITE_NULL ? nil : UInt64(bitPattern: sqlite3_column_int64(stmt, 1))
+            return (validity, modSeq)
+        }
+    }
+
+    func saveFolderMirrorState(accountID: UUID, folder: String, uidValidity: UInt32?, highestModSeq: UInt64?) {
+        write(()) { db in
+            let sql = """
+            INSERT INTO folders (account_id, name, kind, selectable, uid_validity, highest_modseq, updated_at)
+            VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)
+            ON CONFLICT(account_id, name) DO UPDATE SET
+                uid_validity = excluded.uid_validity,
+                highest_modseq = excluded.highest_modseq,
+                updated_at = excluded.updated_at;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, folder)
+            bindText(stmt, index: 3, MailboxMatcher.kind(ofName: folder).rawValue)
+            if let uidValidity { sqlite3_bind_int64(stmt, 4, Int64(uidValidity)) } else { sqlite3_bind_null(stmt, 4) }
+            if let highestModSeq { sqlite3_bind_int64(stmt, 5, Int64(bitPattern: highestModSeq)) } else { sqlite3_bind_null(stmt, 5) }
+            sqlite3_bind_double(stmt, 6, Date().timeIntervalSince1970)
+            _ = sqlite3_step(stmt)
+        }
     }
 
     func accountWatermark(accountID: UUID) -> (watermark: String?, lastCheckedAt: Date?, lastSyncedAt: Date?) {
@@ -310,8 +425,9 @@ final class MailboxCacheStore: @unchecked Sendable {
         notifyChange()
     }
 
-    // MARK: - Summaries & Messages
+    // MARK: - Listing rows
 
+    /// Rows from a server search or listing that didn't come through the mirror.
     func saveSummaries(_ summaries: [MailSummary]) {
         guard !summaries.isEmpty else { return }
         lock.lock()
@@ -319,139 +435,779 @@ final class MailboxCacheStore: @unchecked Sendable {
             lock.unlock()
             return
         }
-
         exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
         let now = Date().timeIntervalSince1970
         for summary in summaries {
-            upsertSummaryLocked(summary, now: now, on: db)
+            let key = Self.contentKey(rfcMessageID: summary.rfcMessageID, fallback: summary.id)
+            upsertRowLocked(summary, contentKey: key, uid: nil, now: now, on: db)
         }
         exec("COMMIT;", on: db)
         lock.unlock()
         notifyChange()
     }
 
+    /// Rows the mirror built from header blocks.
+    func saveMirrorRows(_ rows: [MirrorRow]) {
+        guard !rows.isEmpty else { return }
+        lock.lock()
+        guard let db else {
+            lock.unlock()
+            return
+        }
+        exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+        let now = Date().timeIntervalSince1970
+        for row in rows {
+            upsertRowLocked(row.summary, cc: row.cc, bcc: row.bcc, contentKey: row.contentKey, uid: row.uid, now: now, on: db)
+        }
+        exec("COMMIT;", on: db)
+        lock.unlock()
+        notifyChange()
+    }
+
+    /// Adds folder copies of messages already listed elsewhere by copying their envelope. Returns the copies whose
+    /// content isn't known yet, so the caller fetches their headers.
+    func saveMemberships(accountID: UUID, accountEmail: String, _ items: [MirrorMembership]) -> [MirrorMembership] {
+        guard !items.isEmpty else { return [] }
+        lock.lock()
+        guard let db else {
+            lock.unlock()
+            return items
+        }
+        let sql = """
+        INSERT INTO messages (
+            account_id, message_id, native_id, account_email, thread_id, from_addr, to_json, cc_json, bcc_json,
+            subject, date_ts, snippet, is_unread, labels_json, mailbox, mailbox_kind, updated_at, rfc_message_id,
+            content_key, uid
+        )
+        SELECT account_id, ?2, ?3, account_email, thread_id, from_addr, to_json, cc_json, bcc_json,
+               subject, date_ts, snippet, ?4, ?5, ?6, ?7, ?8, rfc_message_id, content_key, ?9
+        FROM messages WHERE account_id = ?1 AND content_key = ?10 LIMIT 1
+        ON CONFLICT(account_id, message_id) DO UPDATE SET
+            is_unread = excluded.is_unread,
+            labels_json = excluded.labels_json,
+            content_key = excluded.content_key,
+            uid = excluded.uid,
+            updated_at = excluded.updated_at;
+        """
+        var missing: [MirrorMembership] = []
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            lock.unlock()
+            return items
+        }
+        exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+        let now = Date().timeIntervalSince1970
+        for item in items {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, item.id)
+            bindText(stmt, index: 3, MessageLocator.parse(item.id).nativeID)
+            sqlite3_bind_int(stmt, 4, item.isUnread ? 1 : 0)
+            bindText(stmt, index: 5, encodeStringArray(item.flags))
+            bindText(stmt, index: 6, item.mailbox)
+            bindText(stmt, index: 7, MailboxMatcher.kind(ofName: item.mailbox).rawValue)
+            sqlite3_bind_double(stmt, 8, now)
+            if let uid = item.uid { sqlite3_bind_int64(stmt, 9, Int64(uid)) } else { sqlite3_bind_null(stmt, 9) }
+            bindText(stmt, index: 10, item.contentKey)
+            _ = sqlite3_step(stmt)
+            if sqlite3_changes(db) > 0 {
+                refreshFTSLocked(accountID: accountID.uuidString, messageID: item.id, on: db)
+            } else {
+                missing.append(item)
+            }
+        }
+        sqlite3_finalize(stmt)
+        exec("COMMIT;", on: db)
+        lock.unlock()
+        if missing.count < items.count { notifyChange() }
+        return missing
+    }
+
+    /// UID → content key for every row of an IMAP folder.
+    func folderUIDs(accountID: UUID, folder: String) -> [UInt32: String] {
+        read([:]) { db in
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT uid, content_key FROM messages WHERE account_id = ?1 AND mailbox = ?2 AND uid IS NOT NULL;", -1, &stmt, nil) == SQLITE_OK,
+                  let stmt else { return [:] }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, folder)
+            var map: [UInt32: String] = [:]
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                map[UInt32(truncatingIfNeeded: sqlite3_column_int64(stmt, 0))] = columnText(stmt, 1) ?? ""
+            }
+            return map
+        }
+    }
+
+    /// Every server row id of an account with its content key, for providers that list a whole account at once.
+    /// Rows in the local removed-mail folder aren't included, so a listing never deletes them.
+    func accountRowIDs(accountID: UUID) -> [String: String] {
+        read([:]) { db in
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT message_id, content_key FROM messages WHERE account_id = ?1 AND mailbox IS NOT ?2;", -1, &stmt, nil) == SQLITE_OK,
+                  let stmt else { return [:] }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, Self.removedFolder)
+            var map: [String: String] = [:]
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let id = columnText(stmt, 0) { map[id] = columnText(stmt, 1) ?? "" }
+            }
+            return map
+        }
+    }
+
+    func updateFlags(accountID: UUID, folder: String, _ changes: [(uid: UInt32, flags: [String])]) {
+        guard !changes.isEmpty else { return }
+        write(()) { db in
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "UPDATE messages SET is_unread = ?1, labels_json = ?2 WHERE account_id = ?3 AND mailbox = ?4 AND uid = ?5;", -1, &stmt, nil) == SQLITE_OK,
+                  let stmt else { return }
+            exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+            for change in changes {
+                sqlite3_reset(stmt)
+                let unread = !change.flags.contains { $0.caseInsensitiveCompare("\\Seen") == .orderedSame }
+                sqlite3_bind_int(stmt, 1, unread ? 1 : 0)
+                bindText(stmt, index: 2, encodeStringArray(change.flags))
+                bindText(stmt, index: 3, accountID.uuidString)
+                bindText(stmt, index: 4, folder)
+                sqlite3_bind_int64(stmt, 5, Int64(change.uid))
+                _ = sqlite3_step(stmt)
+            }
+            sqlite3_finalize(stmt)
+            exec("COMMIT;", on: db)
+        }
+        notifyChange()
+    }
+
+    /// Read state, labels and folder of rows listed by id (providers without IMAP UIDs).
+    func updateRowState(accountID: UUID, _ updates: [(id: String, isUnread: Bool, labels: [String], mailbox: String?)]) {
+        guard !updates.isEmpty else { return }
+        write(()) { db in
+            let sql = """
+            UPDATE messages SET is_unread = ?1, labels_json = ?2,
+                mailbox = COALESCE(?3, mailbox), mailbox_kind = COALESCE(?4, mailbox_kind)
+            WHERE account_id = ?5 AND message_id = ?6;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+            exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+            for update in updates {
+                sqlite3_reset(stmt)
+                sqlite3_bind_int(stmt, 1, update.isUnread ? 1 : 0)
+                bindText(stmt, index: 2, encodeStringArray(update.labels))
+                bindOptionalText(stmt, index: 3, update.mailbox)
+                bindOptionalText(stmt, index: 4, update.mailbox.map { MailboxMatcher.kind(ofName: $0).rawValue })
+                bindText(stmt, index: 5, accountID.uuidString)
+                bindText(stmt, index: 6, update.id)
+                _ = sqlite3_step(stmt)
+            }
+            sqlite3_finalize(stmt)
+            exec("COMMIT;", on: db)
+        }
+        notifyChange()
+    }
+
+    /// Rows whose message left the folder on the server. Their content stays until `removeOrphanContents`, so a
+    /// message moved to another folder keeps its `.eml`.
+    func deleteRows(accountID: UUID, folder: String, uids: [UInt32]) {
+        guard !uids.isEmpty else { return }
+        write(()) { db in
+            exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+            for sql in [
+                "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3);",
+                "DELETE FROM messages WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3;"
+            ] {
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { continue }
+                for uid in uids {
+                    sqlite3_reset(stmt)
+                    bindText(stmt, index: 1, accountID.uuidString)
+                    bindText(stmt, index: 2, folder)
+                    sqlite3_bind_int64(stmt, 3, Int64(uid))
+                    _ = sqlite3_step(stmt)
+                }
+                sqlite3_finalize(stmt)
+            }
+            exec("COMMIT;", on: db)
+        }
+        notifyChange()
+    }
+
+    func deleteRows(accountID: UUID, ids: [String]) {
+        guard !ids.isEmpty else { return }
+        write(()) { db in
+            exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+            for id in ids {
+                deleteRowLocked(accountID: accountID, id: id, on: db)
+            }
+            exec("COMMIT;", on: db)
+        }
+        notifyChange()
+    }
+
+    /// Forgets a folder's rows after its UIDVALIDITY changed (every UID in it is now meaningless).
+    /// Rows of one folder whose id does (`matching`) or doesn't contain `fragment`.
+    func folderRowCount(accountID: UUID, folder: String, idContaining fragment: String, matching: Bool) -> Int {
+        read(0) { db in
+            scalarInt(
+                "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND mailbox = ?2 AND (instr(message_id, ?3) > 0) = ?4;",
+                [.text(accountID.uuidString), .text(folder), .text(fragment), .int(matching ? 1 : 0)],
+                on: db
+            )
+        }
+    }
+
+    func deleteFolderRows(accountID: UUID, folder: String) {
+        write(()) { db in
+            exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+            for sql in [
+                "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE account_id = ?1 AND mailbox = ?2);",
+                "DELETE FROM messages WHERE account_id = ?1 AND mailbox = ?2;",
+                "UPDATE folders SET uid_validity = NULL, highest_modseq = NULL WHERE account_id = ?1 AND name = ?2;"
+            ] {
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { continue }
+                bindText(stmt, index: 1, accountID.uuidString)
+                bindText(stmt, index: 2, folder)
+                _ = sqlite3_step(stmt)
+                sqlite3_finalize(stmt)
+            }
+            exec("COMMIT;", on: db)
+        }
+        notifyChange()
+    }
+
+    // MARK: - Stored content (.eml)
+
+    func contentKey(accountID: UUID, id: String) -> String? {
+        read(nil) { db in
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT content_key FROM messages WHERE account_id = ?1 AND (message_id = ?2 OR native_id = ?3) LIMIT 1;", -1, &stmt, nil) == SQLITE_OK,
+                  let stmt else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, id)
+            bindOptionalText(stmt, index: 3, MessageLocator.parse(id).cacheFallbackID)
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            return columnText(stmt, 0)
+        }
+    }
+
+    func storedLevel(accountID: UUID, contentKey: String) -> EMLLevel? {
+        read(nil) { db in
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT level FROM contents WHERE account_id = ?1 AND content_key = ?2;", -1, &stmt, nil) == SQLITE_OK,
+                  let stmt else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, contentKey)
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            return EMLLevel(rawValue: Int(sqlite3_column_int(stmt, 0)))
+        }
+    }
+
+    /// The stored `.eml` of a listed message and the level it holds.
+    func storedEML(accountID: UUID, id: String) -> (data: Data, level: EMLLevel)? {
+        let located: (String, EMLLevel, Bool)? = read(nil) { db in
+            let sql = """
+            SELECT c.eml_path, c.level, c.removed_at IS NOT NULL FROM messages m
+            JOIN contents c ON c.account_id = m.account_id AND c.content_key = m.content_key
+            WHERE m.account_id = ?1 AND (m.message_id = ?2 OR m.native_id = ?3) LIMIT 1;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, id)
+            bindOptionalText(stmt, index: 3, MessageLocator.parse(id).cacheFallbackID)
+            guard sqlite3_step(stmt) == SQLITE_ROW, let path = columnText(stmt, 0),
+                  let level = EMLLevel(rawValue: Int(sqlite3_column_int(stmt, 1))) else { return nil }
+            return (path, level, sqlite3_column_int(stmt, 2) != 0)
+        }
+        guard let (path, level, removed) = located, let data = (removed ? removedStore : emlStore).read(path) else { return nil }
+        return (data, level)
+    }
+
+    /// Writes a message's `.eml` and indexes its text. `attachments` replaces the attachment list when given;
+    /// otherwise a full `.eml` lists what it contains and lower levels keep the list they had.
+    @discardableResult
+    func saveContent(
+        accountID: UUID,
+        contentKey: String,
+        eml: Data,
+        level: EMLLevel,
+        rawSize: Int? = nil,
+        attachments: [MailAttachmentMeta]? = nil,
+        pinned: Bool = false
+    ) -> Bool {
+        var bodyText = ""
+        var html: String?
+        var listed = attachments
+        var omitted: Set<String> = []
+        if level >= .text {
+            let parsed = MIMEParser.parse(raw: eml)
+            bodyText = String(parsed.text.prefix(Self.indexedBodyLimit))
+            html = parsed.html
+            if level == .full {
+                if listed == nil { listed = parsed.attachments }
+                omitted = MIMEParser.omittedAttachmentIDs(raw: eml)
+            }
+        }
+        guard let written = try? emlStore.write(eml, accountID: accountID, contentKey: contentKey) else { return false }
+
+        lock.lock()
+        guard let db else {
+            lock.unlock()
+            return false
+        }
+        exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+        var previousPath: String?
+        var previousWasRemoved = false
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT eml_path, removed_at IS NOT NULL FROM contents WHERE account_id = ?1 AND content_key = ?2;", -1, &stmt, nil) == SQLITE_OK, let stmt {
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, contentKey)
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                previousPath = columnText(stmt, 0)
+                previousWasRemoved = sqlite3_column_int(stmt, 1) != 0
+            }
+            sqlite3_finalize(stmt)
+        }
+        let upsert = """
+        INSERT INTO contents (account_id, content_key, level, eml_path, eml_bytes, raw_size, body_text, pinned, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        ON CONFLICT(account_id, content_key) DO UPDATE SET
+            level = excluded.level,
+            eml_path = excluded.eml_path,
+            eml_bytes = excluded.eml_bytes,
+            raw_size = COALESCE(excluded.raw_size, contents.raw_size),
+            body_text = excluded.body_text,
+            pinned = MAX(contents.pinned, excluded.pinned),
+            removed_at = NULL,
+            updated_at = excluded.updated_at;
+        """
+        var upStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, upsert, -1, &upStmt, nil) == SQLITE_OK, let upStmt {
+            bindText(upStmt, index: 1, accountID.uuidString)
+            bindText(upStmt, index: 2, contentKey)
+            sqlite3_bind_int(upStmt, 3, Int32(level.rawValue))
+            bindText(upStmt, index: 4, written.path)
+            sqlite3_bind_int64(upStmt, 5, Int64(written.bytes))
+            bindOptionalInt(upStmt, index: 6, rawSize ?? (level == .full ? eml.count : nil))
+            bindText(upStmt, index: 7, bodyText)
+            sqlite3_bind_int(upStmt, 8, pinned ? 1 : 0)
+            sqlite3_bind_double(upStmt, 9, Date().timeIntervalSince1970)
+            _ = sqlite3_step(upStmt)
+            sqlite3_finalize(upStmt)
+        }
+        if let listed {
+            replaceAttachmentsLocked(accountID: accountID, contentKey: contentKey, listed, stored: level == .full, on: db)
+        } else {
+            run("UPDATE attachments SET stored = ?3 WHERE account_id = ?1 AND content_key = ?2;", [.text(accountID.uuidString), .text(contentKey), .int(level == .full ? 1 : 0)], on: db)
+        }
+        for partID in omitted {
+            run("UPDATE attachments SET stored = 0 WHERE account_id = ?1 AND content_key = ?2 AND part_id = ?3;", [.text(accountID.uuidString), .text(contentKey), .text(partID)], on: db)
+        }
+        if level >= .text {
+            let subject = scalarText("SELECT subject FROM messages WHERE account_id = ?1 AND content_key = ?2 LIMIT 1;", [.text(accountID.uuidString), .text(contentKey)], on: db) ?? ""
+            let preview = MailText.preview(body: bodyText, html: html, subject: subject)
+            run("UPDATE messages SET snippet = ?3 WHERE account_id = ?1 AND content_key = ?2 AND snippet = '';", [.text(accountID.uuidString), .text(contentKey), .text(preview)], on: db)
+        }
+        for messageID in rowIDsLocked(accountID: accountID.uuidString, contentKey: contentKey, on: db) {
+            refreshFTSLocked(accountID: accountID.uuidString, messageID: messageID, on: db)
+        }
+        exec("COMMIT;", on: db)
+        lock.unlock()
+        if let previousPath {
+            if previousWasRemoved {
+                removedStore.delete(previousPath)
+            } else if previousPath != written.path {
+                emlStore.delete(previousPath)
+            }
+        }
+        notifyChange()
+        return true
+    }
+
+    /// Replaces the bytes of a stored message's attachments with placeholders. The message keeps its level, so sync
+    /// doesn't fetch them again; opening one downloads the message again. Returns the bytes freed.
+    @discardableResult
+    func omitAttachments(accountID: UUID, contentKey: String, partIDs: Set<String>) -> Int64 {
+        let located: (path: String, level: Int, removed: Bool, rawSize: Int?)? = read(nil) { db in
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT eml_path, level, removed_at IS NOT NULL, raw_size FROM contents WHERE account_id = ?1 AND content_key = ?2;", -1, &stmt, nil) == SQLITE_OK,
+                  let stmt else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, contentKey)
+            guard sqlite3_step(stmt) == SQLITE_ROW, let path = columnText(stmt, 0) else { return nil }
+            return (path, Int(sqlite3_column_int(stmt, 1)), sqlite3_column_int(stmt, 2) != 0, columnOptionalInt(stmt, 3))
+        }
+        // Kept copies of removed mail are the only copy left.
+        guard let located, located.level == EMLLevel.full.rawValue, !located.removed,
+              let data = emlStore.read(located.path) else { return 0 }
+        let sections = Set(partIDs.map { $0.hasPrefix("imap:") ? String($0.dropFirst("imap:".count)) : $0 })
+        guard let slim = MIMEParser.omitting(raw: data, sections: sections),
+              saveContent(accountID: accountID, contentKey: contentKey, eml: slim, level: .full, rawSize: located.rawSize ?? data.count) else { return 0 }
+        return Int64(data.count - slim.count)
+    }
+
+    /// Messages whose stored file holds attachment bytes, with those attachments; kept copies of removed mail are left out.
+    func contentsWithStoredAttachments(accountID: UUID? = nil) -> [(accountID: UUID, contentKey: String, partIDs: Set<String>)] {
+        read([]) { db in
+            let sql = """
+            SELECT a.account_id, a.content_key, a.part_id FROM attachments a
+            JOIN contents c ON c.account_id = a.account_id AND c.content_key = a.content_key
+            WHERE a.stored = 1 AND c.level = 3 AND c.removed_at IS NULL AND (?1 IS NULL OR a.account_id = ?1);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            bindOptionalText(stmt, index: 1, accountID?.uuidString)
+            var grouped: [String: (accountID: UUID, contentKey: String, partIDs: Set<String>)] = [:]
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let account = columnText(stmt, 0).flatMap(UUID.init(uuidString:)),
+                      let key = columnText(stmt, 1), let part = columnText(stmt, 2) else { continue }
+                grouped["\(account.uuidString)|\(key)", default: (account, key, [])].partIDs.insert(part)
+            }
+            return Array(grouped.values)
+        }
+    }
+
+    /// Stored messages below `level`, newest first, with one folder copy each to fetch them through.
+    func contentCandidates(accountID: UUID, below level: EMLLevel, excluding: Set<String> = [], limit: Int) -> [ContentCandidate] {
+        read([]) { db in
+            let sql = """
+            SELECT c.content_key, c.level, c.raw_size, m.message_id, m.mailbox, m.uid, MAX(COALESCE(m.date_ts, 0))
+            FROM contents c
+            JOIN messages m ON m.account_id = c.account_id AND m.content_key = c.content_key
+            WHERE c.account_id = ?1 AND c.level < ?2 AND c.removed_at IS NULL
+            GROUP BY c.content_key
+            ORDER BY MAX(COALESCE(m.date_ts, 0)) DESC
+            LIMIT ?3;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            sqlite3_bind_int(stmt, 2, Int32(level.rawValue))
+            sqlite3_bind_int(stmt, 3, Int32(max(limit, 1) + excluding.count))
+            var rows: [ContentCandidate] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let key = columnText(stmt, 0) ?? ""
+                if excluding.contains(key) { continue }
+                rows.append(ContentCandidate(
+                    contentKey: key,
+                    messageID: columnText(stmt, 3) ?? "",
+                    mailbox: columnText(stmt, 4),
+                    uid: sqlite3_column_type(stmt, 5) == SQLITE_NULL ? nil : UInt32(truncatingIfNeeded: sqlite3_column_int64(stmt, 5)),
+                    level: EMLLevel(rawValue: Int(sqlite3_column_int(stmt, 1))) ?? .headers,
+                    rawSize: columnOptionalInt(stmt, 2)
+                ))
+                if rows.count >= limit { break }
+            }
+            return rows
+        }
+    }
+
+    /// Stored messages above `level` that weren't opened, for re-storing at the lower level.
+    func contentsAbove(accountID: UUID, level: EMLLevel, limit: Int) -> [(contentKey: String, path: String)] {
+        read([]) { db in
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT content_key, eml_path FROM contents WHERE account_id = ?1 AND level > ?2 AND pinned = 0 AND removed_at IS NULL LIMIT ?3;", -1, &stmt, nil) == SQLITE_OK,
+                  let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            sqlite3_bind_int(stmt, 2, Int32(level.rawValue))
+            sqlite3_bind_int(stmt, 3, Int32(max(limit, 1)))
+            var rows: [(String, String)] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                rows.append((columnText(stmt, 0) ?? "", columnText(stmt, 1) ?? ""))
+            }
+            return rows
+        }
+    }
+
+    /// How many listed messages are stored below `level`, for progress.
+    func pendingContentCount(accountID: UUID, below level: EMLLevel) -> Int {
+        read(0) { db in
+            scalarInt(
+                """
+                SELECT COUNT(*) FROM contents c WHERE c.account_id = ?1 AND c.level < ?2 AND c.removed_at IS NULL
+                AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id = c.account_id AND m.content_key = c.content_key);
+                """,
+                [.text(accountID.uuidString), .int(level.rawValue)],
+                on: db
+            )
+        }
+    }
+
+    /// Whether the account has messages stored below or (unopened) above `level`.
+    func hasPendingContent(accountID: UUID, level: EMLLevel) -> Bool {
+        read(false) { db in
+            let sql = "SELECT EXISTS(SELECT 1 FROM contents WHERE account_id = ?1 AND removed_at IS NULL AND (level < ?2 OR (level > ?2 AND pinned = 0)));"
+            return scalarInt(sql, [.text(accountID.uuidString), .int(level.rawValue)], on: db) != 0
+        }
+    }
+
+    /// Settles stored content after a complete mirror pass. Content no folder lists any more is gone from the
+    /// server: it's deleted, or with `keepRemoved` its file moves to `removedStore` and a row in `removedFolder`
+    /// lists it. A kept copy whose message is listed on the server again moves back. Returns how many were deleted or kept.
+    @discardableResult
+    func removeOrphanContents(accountID: UUID, keepRemoved: Bool = false) -> Int {
+        let account = accountID.uuidString
+        var deletedPaths: [String] = []
+        let settled: Int = write(0) { db in
+            var restored = 0
+            let returning = rows(
+                """
+                SELECT c.content_key, c.eml_path FROM contents c
+                WHERE c.account_id = ?1 AND c.removed_at IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM messages m WHERE m.account_id = c.account_id AND m.content_key = c.content_key AND m.mailbox IS NOT ?2
+                );
+                """,
+                [.text(account), .text(Self.removedFolder)],
+                on: db
+            )
+            let orphans = rows(
+                """
+                SELECT c.content_key, c.eml_path FROM contents c
+                WHERE c.account_id = ?1 AND c.removed_at IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM messages m WHERE m.account_id = c.account_id AND m.content_key = c.content_key
+                );
+                """,
+                [.text(account)],
+                on: db
+            )
+            exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+            for (key, path) in returning {
+                removedStore.move(path, to: emlStore)
+                run("UPDATE contents SET removed_at = NULL WHERE account_id = ?1 AND content_key = ?2;", [.text(account), .text(key)], on: db)
+                restored += 1
+            }
+            let staleRemovedRows = """
+            SELECT m.rowid FROM messages m JOIN contents c ON c.account_id = m.account_id AND c.content_key = m.content_key
+            WHERE m.account_id = ?1 AND m.mailbox = ?2 AND c.removed_at IS NULL
+            """
+            run("DELETE FROM messages_fts WHERE rowid IN (\(staleRemovedRows));", [.text(account), .text(Self.removedFolder)], on: db)
+            run("DELETE FROM messages WHERE rowid IN (\(staleRemovedRows));", [.text(account), .text(Self.removedFolder)], on: db)
+
+            let now = Date().timeIntervalSince1970
+            let accountEmail = scalarText("SELECT account_email FROM messages WHERE account_id = ?1 AND account_email != '' LIMIT 1;", [.text(account)], on: db) ?? ""
+            for (key, path) in orphans {
+                if keepRemoved, let eml = emlStore.read(path), emlStore.move(path, to: removedStore) {
+                    run("UPDATE contents SET removed_at = ?3 WHERE account_id = ?1 AND content_key = ?2;", [.text(account), .text(key), .double(now)], on: db)
+                    let body = scalarText("SELECT body_text FROM contents WHERE account_id = ?1 AND content_key = ?2;", [.text(account), .text(key)], on: db) ?? ""
+                    insertRemovedRowLocked(accountID: accountID, accountEmail: accountEmail, contentKey: key, eml: eml, bodyText: body, now: now, on: db)
+                } else {
+                    run("DELETE FROM contents WHERE account_id = ?1 AND content_key = ?2;", [.text(account), .text(key)], on: db)
+                    run("DELETE FROM attachments WHERE account_id = ?1 AND content_key = ?2;", [.text(account), .text(key)], on: db)
+                    deletedPaths.append(path)
+                }
+            }
+            refreshRemovedFolderLocked(accountID: account, now: now, on: db)
+            exec("COMMIT;", on: db)
+            return orphans.count + restored
+        }
+        for path in deletedPaths {
+            emlStore.delete(path)
+        }
+        if settled > 0 { notifyChange() }
+        return settled
+    }
+
+    /// Deletes kept copies of removed mail: one message, one account's, or every account's.
+    func deleteRemoved(accountID: UUID? = nil, id: String? = nil) {
+        var paths: [String] = []
+        write(()) { db in
+            var sql = """
+            SELECT DISTINCT c.account_id, c.content_key, c.eml_path FROM contents c
+            WHERE c.removed_at IS NOT NULL
+            """
+            var bindings: [SQLBindValue] = []
+            if let accountID {
+                bindings.append(.text(accountID.uuidString))
+                sql += " AND c.account_id = ?\(bindings.count)"
+            }
+            if let id {
+                bindings.append(.text(id))
+                sql += " AND c.content_key IN (SELECT content_key FROM messages m WHERE m.account_id = c.account_id AND m.message_id = ?\(bindings.count))"
+            }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql + ";", -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+            bind(bindings, to: stmt)
+            var found: [(account: String, key: String, path: String)] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                found.append((columnText(stmt, 0) ?? "", columnText(stmt, 1) ?? "", columnText(stmt, 2) ?? ""))
+            }
+            sqlite3_finalize(stmt)
+            guard !found.isEmpty else { return }
+            exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+            var accounts = Set<String>()
+            for item in found {
+                let keyed: [SQLBindValue] = [.text(item.account), .text(item.key)]
+                run("DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE account_id = ?1 AND content_key = ?2);", keyed, on: db)
+                run("DELETE FROM messages WHERE account_id = ?1 AND content_key = ?2;", keyed, on: db)
+                run("DELETE FROM contents WHERE account_id = ?1 AND content_key = ?2;", keyed, on: db)
+                run("DELETE FROM attachments WHERE account_id = ?1 AND content_key = ?2;", keyed, on: db)
+                paths.append(item.path)
+                accounts.insert(item.account)
+            }
+            let now = Date().timeIntervalSince1970
+            for account in accounts {
+                refreshRemovedFolderLocked(accountID: account, now: now, on: db)
+            }
+            exec("COMMIT;", on: db)
+        }
+        for path in paths {
+            removedStore.delete(path)
+        }
+        if !paths.isEmpty { notifyChange() }
+    }
+
+    private func insertRemovedRowLocked(accountID: UUID, accountEmail: String, contentKey: String, eml: Data, bodyText: String, now: Double, on db: OpaquePointer) {
+        let envelope = EML.envelope(of: eml)
+        let subject = envelope.subject.isEmpty ? "(no subject)" : envelope.subject
+        let summary = MailSummary(
+            id: Self.removedIDPrefix + contentKey,
+            accountID: accountID,
+            accountEmail: accountEmail,
+            threadID: envelope.threadKey,
+            from: envelope.from,
+            to: envelope.to,
+            subject: subject,
+            date: envelope.date,
+            snippet: bodyText.isEmpty ? "" : MailText.preview(body: bodyText, html: nil, subject: subject),
+            isUnread: false,
+            labels: [],
+            mailbox: Self.removedFolder,
+            mailboxKind: MailboxKind.other.rawValue,
+            rfcMessageID: envelope.messageID
+        )
+        upsertRowLocked(summary, cc: envelope.cc, bcc: envelope.bcc, contentKey: contentKey, uid: nil, now: now, on: db)
+    }
+
+    /// Keeps the local removed-mail folder listed while it holds messages, with its count.
+    private func refreshRemovedFolderLocked(accountID: String, now: Double, on db: OpaquePointer) {
+        let count = scalarInt("SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND mailbox = ?2;", [.text(accountID), .text(Self.removedFolder)], on: db)
+        if count == 0 {
+            run("DELETE FROM folders WHERE account_id = ?1 AND name = ?2;", [.text(accountID), .text(Self.removedFolder)], on: db)
+            return
+        }
+        run(
+            """
+            INSERT INTO folders (account_id, name, kind, selectable, messages, unseen, synced_count, is_fully_synced, last_synced_at, updated_at)
+            VALUES (?1, ?2, ?3, 1, ?4, 0, ?4, 1, ?5, ?5)
+            ON CONFLICT(account_id, name) DO UPDATE SET
+                messages = excluded.messages, synced_count = excluded.synced_count, is_fully_synced = 1,
+                last_synced_at = excluded.last_synced_at, updated_at = excluded.updated_at;
+            """,
+            [.text(accountID), .text(Self.removedFolder), .text(MailboxKind.other.rawValue), .int(count), .double(now)],
+            on: db
+        )
+    }
+
+    /// Lists kept copies again from their files, after the index was wiped or cleared.
+    private func reindexRemovedLocked(accountID: UUID?, on db: OpaquePointer) {
+        let files = removedStore.allFiles(accountID: accountID)
+        guard !files.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        var accounts = Set<UUID>()
+        exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+        for file in files {
+            guard let eml = removedStore.read(file.path) else { continue }
+            let account = file.accountID.uuidString
+            let known = scalarInt("SELECT COUNT(*) FROM contents WHERE account_id = ?1 AND eml_path = ?2 AND removed_at IS NOT NULL;", [.text(account), .text(file.path)], on: db)
+            if known > 0 { continue }
+            let envelope = EML.envelope(of: eml)
+            let fileName = (file.path as NSString).lastPathComponent
+            let key = Self.contentKey(rfcMessageID: envelope.messageID, fallback: "file:" + fileName)
+            if scalarInt("SELECT COUNT(*) FROM contents WHERE account_id = ?1 AND content_key = ?2;", [.text(account), .text(key)], on: db) > 0 { continue }
+            let level = EML.storedLevel(eml)
+            var bodyText = ""
+            var attachments: [MailAttachmentMeta] = []
+            if level >= .text {
+                let parsed = MIMEParser.parse(raw: eml)
+                bodyText = String(parsed.text.prefix(Self.indexedBodyLimit))
+                if level == .full { attachments = parsed.attachments }
+            }
+            run(
+                """
+                INSERT INTO contents (account_id, content_key, level, eml_path, eml_bytes, raw_size, body_text, pinned, removed_at, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 0, ?7, ?7);
+                """,
+                [.text(account), .text(key), .int(level.rawValue), .text(file.path), .int(eml.count), .text(bodyText), .double(now)],
+                on: db
+            )
+            if !attachments.isEmpty {
+                replaceAttachmentsLocked(accountID: file.accountID, contentKey: key, attachments, stored: true, on: db)
+            }
+            insertRemovedRowLocked(accountID: file.accountID, accountEmail: "", contentKey: key, eml: eml, bodyText: bodyText, now: now, on: db)
+            accounts.insert(file.accountID)
+        }
+        for account in accounts {
+            refreshRemovedFolderLocked(accountID: account.uuidString, now: now, on: db)
+        }
+        exec("COMMIT;", on: db)
+    }
+
+    /// Rows from a provider that returned parsed messages rather than their source (thread fetches, drafts).
+    /// They're stored as text-level `.eml` with a rebuilt header block, unless a fuller copy is already stored.
     func saveMessage(_ message: MailMessage) {
         saveMessages([message])
     }
 
     func saveMessages(_ messages: [MailMessage]) {
         guard !messages.isEmpty else { return }
-        lock.lock()
-        guard let db else {
-            lock.unlock()
-            return
+        var pending: [(MailMessage, String)] = []
+        write(()) { db in
+            exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+            let now = Date().timeIntervalSince1970
+            for message in messages {
+                let summary = MailSummary(
+                    id: message.id,
+                    accountID: message.accountID,
+                    accountEmail: message.accountEmail,
+                    threadID: message.threadID,
+                    from: message.from,
+                    to: message.to,
+                    subject: message.subject,
+                    date: message.date,
+                    snippet: "",
+                    isUnread: message.isUnread,
+                    labels: message.labels,
+                    mailbox: message.mailbox,
+                    mailboxKind: message.mailboxKind,
+                    rfcMessageID: message.rfcMessageID
+                )
+                let existingKey = scalarText(
+                    "SELECT content_key FROM messages WHERE account_id = ?1 AND message_id = ?2;",
+                    [.text(message.accountID.uuidString), .text(message.id)],
+                    on: db
+                )
+                let key = existingKey ?? Self.contentKey(rfcMessageID: message.rfcMessageID, fallback: message.id)
+                upsertRowLocked(summary, cc: message.cc, bcc: message.bcc, contentKey: key, uid: nil, now: now, on: db)
+                let level = scalarInt(
+                    "SELECT level FROM contents WHERE account_id = ?1 AND content_key = ?2;",
+                    [.text(message.accountID.uuidString), .text(key)],
+                    on: db
+                )
+                if level < EMLLevel.text.rawValue { pending.append((message, key)) }
+            }
+            exec("COMMIT;", on: db)
         }
-
-        exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
-        let now = Date().timeIntervalSince1970
-        let bodySQL = """
-        INSERT INTO message_bodies (account_id, message_id, body_text, body_html, attachments_json, updated_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-        ON CONFLICT(account_id, message_id) DO UPDATE SET
-            body_text = excluded.body_text,
-            body_html = excluded.body_html,
-            attachments_json = excluded.attachments_json,
-            updated_at = excluded.updated_at;
-        """
-        var stmt: OpaquePointer?
-        let prepared = sqlite3_prepare_v2(db, bodySQL, -1, &stmt, nil) == SQLITE_OK
-
-        for message in messages {
-            let summary = MailSummary(
-                id: message.id,
-                accountID: message.accountID,
-                accountEmail: message.accountEmail,
-                threadID: message.threadID,
-                from: message.from,
-                to: message.to,
-                subject: message.subject,
-                date: message.date,
-                snippet: MailText.preview(body: message.body, html: message.bodyHTML, subject: message.subject),
-                isUnread: message.isUnread,
-                labels: message.labels,
-                mailbox: message.mailbox,
-                mailboxKind: message.mailboxKind,
-                rfcMessageID: message.rfcMessageID
+        for (message, key) in pending {
+            let header = EML.synthesizedHeaderBlock(
+                from: message.from, to: message.to, cc: message.cc, subject: message.subject,
+                date: message.date, messageID: message.rfcMessageID
             )
-            // Gmail and Graph list results carry the server's own snippet, which reads better than ours.
-            let keepsStoredSnippet = !MessageLocator.parse(message.id).isIMAP && !message.id.hasPrefix("draft:")
-            upsertSummaryLocked(summary, cc: message.cc, bcc: message.bcc, hasBody: true, keepsStoredSnippet: keepsStoredSnippet, now: now, on: db)
-
-            let attachmentsJSON = (try? String(decoding: JSONCoders.encoder.encode(message.attachments), as: UTF8.self)) ?? "[]"
-            if prepared, let stmt {
-                sqlite3_reset(stmt)
-                sqlite3_clear_bindings(stmt)
-                bindText(stmt, index: 1, message.accountID.uuidString)
-                bindText(stmt, index: 2, message.id)
-                bindText(stmt, index: 3, message.body)
-                bindOptionalText(stmt, index: 4, message.bodyHTML)
-                bindText(stmt, index: 5, attachmentsJSON)
-                sqlite3_bind_double(stmt, 6, now)
-                _ = sqlite3_step(stmt)
-            }
-            refreshFTSLocked(accountID: message.accountID.uuidString, messageID: message.id, bodyText: message.body, on: db)
+            let eml = EML.textOnly(headerBlock: header, text: message.body, html: message.bodyHTML, omitted: message.attachments)
+            saveContent(accountID: message.accountID, contentKey: key, eml: eml, level: .text, attachments: message.attachments)
         }
-        if let stmt {
-            sqlite3_finalize(stmt)
-        }
-        exec("COMMIT;", on: db)
-        lock.unlock()
         notifyChange()
-    }
-
-    /// Newest messages without a cached body. With `mailbox`, only the newest `window` messages of that
-    /// folder (on or after `since`) are considered, so recent/days policies never backfill older mail.
-    func missingBodyMessageIDs(
-        accountID: UUID,
-        limit: Int,
-        mailbox: String? = nil,
-        since: Date? = nil,
-        window: Int? = nil
-    ) -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let db else { return [] }
-
-        var clauses = ["account_id = ?1"]
-        if mailbox != nil {
-            clauses.append("(LOWER(mailbox) = LOWER(?3) OR LOWER(mailbox_kind) = LOWER(?4))")
-        }
-        if since != nil {
-            clauses.append("date_ts >= ?5")
-        }
-        let windowClause = window.map { "LIMIT \(max($0, 1))" } ?? ""
-        let sql = """
-        SELECT message_id FROM (
-            SELECT message_id, has_body, date_ts
-            FROM messages
-            WHERE \(clauses.joined(separator: " AND "))
-            ORDER BY COALESCE(date_ts, 0) DESC
-            \(windowClause)
-        )
-        WHERE has_body = 0
-        ORDER BY COALESCE(date_ts, 0) DESC
-        LIMIT ?2;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        bindText(stmt, index: 1, accountID.uuidString)
-        sqlite3_bind_int(stmt, 2, Int32(max(limit, 1)))
-        if let mailbox {
-            bindText(stmt, index: 3, mailbox)
-            bindText(stmt, index: 4, MailboxMatcher.kind(ofName: mailbox).rawValue)
-        }
-        if let since {
-            sqlite3_bind_double(stmt, 5, since.timeIntervalSince1970)
-        }
-
-        var ids: [String] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            if let id = columnText(stmt, 0), !id.isEmpty {
-                ids.append(id)
-            }
-        }
-        return ids
     }
 
     func addBandwidthUsage(accountID: UUID, bytes: Int64) {
@@ -505,65 +1261,82 @@ final class MailboxCacheStore: @unchecked Sendable {
         return formatter.string(from: Date())
     }
 
+    /// The message with its body, when its stored `.eml` holds at least the text. A kept copy of removed mail is
+    /// returned whatever it holds, since the server can't fill in the rest.
     func getMessage(accountID: UUID, id: String) -> MailMessage? {
-        read(nil) { db in
+        typealias Row = (message: MailMessage, path: String, key: String, removed: Bool, level: Int)
+        let row: Row? = read(nil) { db in
             let sql = """
             SELECT m.message_id, m.account_email, m.thread_id, m.from_addr, m.to_json,
                    m.cc_json, m.bcc_json, m.subject, m.date_ts, m.is_unread, m.labels_json,
-                   m.mailbox, m.mailbox_kind, b.body_text, b.body_html, b.attachments_json
+                   m.mailbox, m.mailbox_kind, c.eml_path, c.content_key, m.rfc_message_id,
+                   c.removed_at IS NOT NULL, c.level
             FROM messages m
-            INNER JOIN message_bodies b
-                ON m.account_id = b.account_id AND m.message_id = b.message_id
-            WHERE m.account_id = ?1 AND (m.message_id = ?2 OR m.native_id = ?3)
+            INNER JOIN contents c
+                ON m.account_id = c.account_id AND m.content_key = c.content_key
+            WHERE m.account_id = ?1 AND (m.message_id = ?2 OR m.native_id = ?3) AND (c.level >= 2 OR m.mailbox = ?4)
             LIMIT 1;
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
             defer { sqlite3_finalize(stmt) }
-            let nativeID = MessageLocator.parse(id).cacheFallbackID
             bindText(stmt, index: 1, accountID.uuidString)
             bindText(stmt, index: 2, id)
-            bindOptionalText(stmt, index: 3, nativeID)
-
+            bindOptionalText(stmt, index: 3, MessageLocator.parse(id).cacheFallbackID)
+            bindText(stmt, index: 4, Self.removedFolder)
             guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-            let messageID = columnText(stmt, 0) ?? id
-            touchMessage(accountID: accountID.uuidString, messageID: messageID)
-            let accountEmail = columnText(stmt, 1) ?? ""
-            let threadID = columnText(stmt, 2)
-            let from = columnText(stmt, 3) ?? ""
-            let to = decodeStringArray(columnText(stmt, 4))
-            let cc = decodeStringArray(columnText(stmt, 5))
-            let bcc = decodeStringArray(columnText(stmt, 6))
-            let subject = columnText(stmt, 7) ?? "(no subject)"
-            let date = columnOptionalDate(stmt, 8)
-            let isUnread = sqlite3_column_int(stmt, 9) != 0
-            let labels = decodeStringArray(columnText(stmt, 10))
-            let mailbox = columnText(stmt, 11)
-            let mailboxKind = columnText(stmt, 12)
-            let bodyText = columnText(stmt, 13) ?? ""
-            let bodyHTML = columnText(stmt, 14)
-            let attachmentsJSON = columnText(stmt, 15) ?? "[]"
-            let attachments = (try? JSONCoders.decoder.decode([MailAttachmentMeta].self, from: Data(attachmentsJSON.utf8))) ?? []
-
-            return MailMessage(
-                id: messageID,
+            let message = MailMessage(
+                id: columnText(stmt, 0) ?? id,
                 accountID: accountID,
-                accountEmail: accountEmail,
-                threadID: threadID,
-                from: from,
-                to: to,
-                cc: cc,
-                bcc: bcc,
-                subject: subject,
-                date: date,
-                body: bodyText,
-                bodyHTML: bodyHTML,
-                isUnread: isUnread,
-                labels: labels,
-                attachments: attachments,
-                mailbox: mailbox,
-                mailboxKind: mailboxKind
+                accountEmail: columnText(stmt, 1) ?? "",
+                threadID: columnText(stmt, 2),
+                from: columnText(stmt, 3) ?? "",
+                to: decodeStringArray(columnText(stmt, 4)),
+                cc: decodeStringArray(columnText(stmt, 5)),
+                bcc: decodeStringArray(columnText(stmt, 6)),
+                subject: columnText(stmt, 7) ?? "(no subject)",
+                date: columnOptionalDate(stmt, 8),
+                body: "",
+                bodyHTML: nil,
+                isUnread: sqlite3_column_int(stmt, 9) != 0,
+                labels: decodeStringArray(columnText(stmt, 10)),
+                attachments: [],
+                mailbox: columnText(stmt, 11),
+                mailboxKind: columnText(stmt, 12),
+                rfcMessageID: columnText(stmt, 15)
             )
+            return (message, columnText(stmt, 13) ?? "", columnText(stmt, 14) ?? "", sqlite3_column_int(stmt, 16) != 0, Int(sqlite3_column_int(stmt, 17)))
+        }
+        guard var found = row, let eml = (found.removed ? removedStore : emlStore).read(found.path) else { return nil }
+        if found.level < EMLLevel.text.rawValue {
+            found.message.body = "Only the headers of this message were stored before it was removed from the server."
+            return found.message
+        }
+        let parsed = MIMEParser.parse(raw: eml)
+        found.message.body = parsed.text
+        found.message.bodyHTML = parsed.html
+        found.message.attachments = attachmentMetas(accountID: accountID, contentKey: found.key)
+        return found.message
+    }
+
+    func attachmentMetas(accountID: UUID, contentKey: String) -> [MailAttachmentMeta] {
+        read([]) { db in
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT part_id, filename, mime_type, size FROM attachments WHERE account_id = ?1 AND content_key = ?2 ORDER BY rowid;", -1, &stmt, nil) == SQLITE_OK,
+                  let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, contentKey)
+            var metas: [MailAttachmentMeta] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                metas.append(MailAttachmentMeta(
+                    id: columnText(stmt, 0) ?? "",
+                    filename: columnText(stmt, 1) ?? "attachment",
+                    mimeType: columnText(stmt, 2) ?? "application/octet-stream",
+                    size: Int(sqlite3_column_int64(stmt, 3))
+                ))
+            }
+            return metas
         }
     }
 
@@ -631,19 +1404,15 @@ final class MailboxCacheStore: @unchecked Sendable {
             }
 
             var joinFTS = ""
-            if !parsed.textTokens.isEmpty {
-                if let ftsExpr = Self.makeFTSExpression(parsed.textTokens) {
+            if !parsed.text.isEmpty {
+                if let ftsExpr = parsed.text.ftsExpression {
                     joinFTS = "INNER JOIN messages_fts fts ON fts.rowid = m.rowid"
                     clauses.append("messages_fts MATCH ?")
                     bindings.append(.text(ftsExpr))
                 } else {
-                    for token in parsed.textTokens {
-                        clauses.append("(LOWER(m.subject) LIKE ? OR LOWER(m.snippet) LIKE ? OR LOWER(m.from_addr) LIKE ?)")
-                        let pat = "%\(token.lowercased())%"
-                        bindings.append(.text(pat))
-                        bindings.append(.text(pat))
-                        bindings.append(.text(pat))
-                    }
+                    let like = parsed.text.likeClause(columns: ["m.subject", "m.snippet", "m.from_addr"])
+                    clauses.append(contentsOf: like.clauses)
+                    bindings.append(contentsOf: like.bindings.map { .text($0) })
                 }
             }
 
@@ -651,7 +1420,7 @@ final class MailboxCacheStore: @unchecked Sendable {
             let sql = """
             SELECT m.message_id, m.account_email, m.thread_id, m.from_addr, m.to_json,
                    m.subject, m.date_ts, m.snippet, m.is_unread, m.labels_json,
-                   m.mailbox, m.mailbox_kind
+                   m.mailbox, m.mailbox_kind, m.rfc_message_id
             FROM messages m
             \(joinFTS)
             WHERE \(clauses.joined(separator: " AND "))
@@ -674,16 +1443,7 @@ final class MailboxCacheStore: @unchecked Sendable {
             }
             guard let stmt else { return [] }
             defer { sqlite3_finalize(stmt) }
-
-            for (idx, value) in bindings.enumerated() {
-                let pos = Int32(idx + 1)
-                switch value {
-                case .text(let s): bindText(stmt, index: pos, s)
-                case .int(let i): sqlite3_bind_int(stmt, pos, Int32(i))
-                case .double(let d): sqlite3_bind_double(stmt, pos, d)
-                }
-            }
-
+            bind(bindings, to: stmt)
             return collectSummariesLocked(stmt: stmt, accountID: accountID)
         }
     }
@@ -716,7 +1476,7 @@ final class MailboxCacheStore: @unchecked Sendable {
             let sql = """
             SELECT m.message_id, m.account_email, m.thread_id, m.from_addr, m.to_json,
                    m.subject, m.date_ts, m.snippet, m.is_unread, m.labels_json,
-                   m.mailbox, m.mailbox_kind
+                   m.mailbox, m.mailbox_kind, m.rfc_message_id
             FROM messages m
             WHERE m.account_id = ?1 AND m.thread_id = ?2
             ORDER BY COALESCE(m.date_ts, 0) ASC
@@ -802,53 +1562,44 @@ final class MailboxCacheStore: @unchecked Sendable {
         }
     }
 
+    /// Whether every requested folder has finished a complete mirror pass (or covers the requested dates).
     func canSatisfyFromCache(
         accountID: UUID,
         mailboxes: [String],
         query: String,
         after: Date?,
-        before: Date? = nil,
-        policy: CacheSyncPolicy
+        before: Date? = nil
     ) -> Bool {
         if IMAPSearchQuery.looksLikeGmailRaw(query) {
             return false
         }
         let cached = cachedFolders(accountID: accountID)
-        if !cached.isEmpty {
-            let targetBoxes = mailboxes.isEmpty ? ["INBOX"] : mailboxes
-            var allBoxesSynced = true
-            for box in targetBoxes {
-                if box.lowercased() == "anywhere" || box.lowercased() == "everywhere" {
-                    if !cached.contains(where: { $0.kind == MailboxKind.inbox.rawValue && $0.lastSyncedAt != nil }) {
-                        allBoxesSynced = false
-                        break
-                    }
-                    continue
+        guard !cached.isEmpty else { return false }
+        let targetBoxes = mailboxes.isEmpty ? ["INBOX"] : mailboxes
+        for box in targetBoxes {
+            if box.lowercased() == "anywhere" || box.lowercased() == "everywhere" {
+                if !cached.contains(where: { $0.kind == MailboxKind.inbox.rawValue && $0.lastSyncedAt != nil }) {
+                    return false
                 }
-                let kind = MailboxMatcher.kind(ofName: box).rawValue
-                guard let folder = cached.first(where: {
-                    $0.name.caseInsensitiveCompare(box) == .orderedSame
-                        || ($0.kind == kind && kind != MailboxKind.other.rawValue)
-                }), folder.lastSyncedAt != nil else {
-                    allBoxesSynced = false
-                    break
-                }
-                if folder.isFullySynced { continue }
-                if let after, let oldest = folder.oldestSyncedAt, after < oldest {
-                    allBoxesSynced = false
-                    break
-                }
-                // Paging past the synced window (within a day, since server date filters are day-granular) needs the server.
-                if let before, let oldest = folder.oldestSyncedAt, before <= oldest.addingTimeInterval(86_400) {
-                    allBoxesSynced = false
-                    break
-                }
+                continue
             }
-            if allBoxesSynced {
-                return true
+            let kind = MailboxMatcher.kind(ofName: box).rawValue
+            guard let folder = cached.first(where: {
+                $0.name.caseInsensitiveCompare(box) == .orderedSame
+                    || ($0.kind == kind && kind != MailboxKind.other.rawValue)
+            }), folder.lastSyncedAt != nil else {
+                return false
+            }
+            if folder.isFullySynced { continue }
+            if let after, let oldest = folder.oldestSyncedAt, after < oldest {
+                return false
+            }
+            // Paging past the synced window (within a day, since server date filters are day-granular) needs the server.
+            if let before, let oldest = folder.oldestSyncedAt, before <= oldest.addingTimeInterval(86_400) {
+                return false
             }
         }
-        return false
+        return true
     }
 
     func recordLazyQuery(
@@ -1003,6 +1754,8 @@ final class MailboxCacheStore: @unchecked Sendable {
         _ = sqlite3_step(stmt)
     }
 
+    /// Removes the listing row. Its content stays until the next mirror pass collects orphans, so a moved message
+    /// that reappears in its new folder keeps its `.eml`.
     func deleteMessage(accountID: UUID, id: String) {
         lock.lock()
         defer { lock.unlock() }
@@ -1011,24 +1764,17 @@ final class MailboxCacheStore: @unchecked Sendable {
     }
 
     private func deleteMessageLocked(accountID: UUID, id: String, on db: OpaquePointer) {
-        let nativeID = MessageLocator.parse(id).cacheFallbackID
         exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
-        let ftsDel = """
-        DELETE FROM messages_fts WHERE rowid IN (
-            SELECT rowid FROM messages WHERE account_id = ?1 AND (message_id = ?2 OR native_id = ?3)
-        );
-        """
-        var stmt1: OpaquePointer?
-        if sqlite3_prepare_v2(db, ftsDel, -1, &stmt1, nil) == SQLITE_OK, let stmt1 {
-            bindText(stmt1, index: 1, accountID.uuidString)
-            bindText(stmt1, index: 2, id)
-            bindOptionalText(stmt1, index: 3, nativeID)
-            _ = sqlite3_step(stmt1)
-            sqlite3_finalize(stmt1)
-        }
+        deleteRowLocked(accountID: accountID, id: id, on: db)
+        exec("COMMIT;", on: db)
+    }
 
-        for table in ["message_bodies", "messages"] {
-            let sql = "DELETE FROM \(table) WHERE account_id = ?1 AND (message_id = ?2 OR native_id = ?3);"
+    private func deleteRowLocked(accountID: UUID, id: String, on db: OpaquePointer) {
+        let nativeID = MessageLocator.parse(id).cacheFallbackID
+        for sql in [
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE account_id = ?1 AND (message_id = ?2 OR native_id = ?3));",
+            "DELETE FROM messages WHERE account_id = ?1 AND (message_id = ?2 OR native_id = ?3);"
+        ] {
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
                 bindText(stmt, index: 1, accountID.uuidString)
@@ -1038,143 +1784,63 @@ final class MailboxCacheStore: @unchecked Sendable {
                 sqlite3_finalize(stmt)
             }
         }
-        exec("COMMIT;", on: db)
     }
 
-    // MARK: - Global Size Limit
+    // MARK: - Storage
 
-    /// Bytes held in live database pages (messages, bodies and the search index). Unlike the file size,
-    /// this drops as soon as rows are deleted.
-    func usedBytes() -> Int64 {
-        read(0) { db in
-            return usedBytesLocked(on: db)
+    /// Bytes of the index database files (database plus write-ahead log).
+    func indexBytes() -> Int64 {
+        var total: Int64 = 0
+        for suffix in ["", "-wal", "-shm"] {
+            let path = databaseURL.path + suffix
+            if let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber {
+                total += size.int64Value
+            }
         }
+        return total
     }
 
-    private func usedBytesLocked(on db: OpaquePointer) -> Int64 {
-        let pageSize = Int64(scalarInt("PRAGMA page_size;", on: db))
-        let pages = Int64(scalarInt("PRAGMA page_count;", on: db))
-        let free = Int64(scalarInt("PRAGMA freelist_count;", on: db))
-        return max(pages - free, 0) * pageSize
-    }
-
-    /// Deletes least-recently-used messages (last opened, else last synced) until roughly `bytes` are freed.
-    /// Only ever called on the user's request. Affected accounts lose their sync coverage so reads go to the
-    /// server until the next sync.
-    @discardableResult
-    func freeSpace(bytes target: Int64) -> CacheFreeSpaceResult {
-        // Pending "last opened" updates must land first so recently read mail is kept.
-        touchQueue.sync {}
-        lock.lock()
-        guard let db, target > 0 else {
-            lock.unlock()
-            return CacheFreeSpaceResult()
-        }
-        let startBytes = usedBytesLocked(on: db)
-        var estimated: Int64 = 0
-        var result = CacheFreeSpaceResult()
-        var affectedAccounts = Set<String>()
-
-        exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
-        while estimated < target {
+    /// Attachments of stored messages, largest first.
+    func largestAttachments(accountID: UUID? = nil, limit: Int = 100) -> [CachedAttachmentRecord] {
+        read([]) { db in
             let sql = """
-            SELECT m.rowid, m.account_id, m.message_id,
-                   LENGTH(m.subject) * 2 + LENGTH(m.snippet) * 2 + LENGTH(m.to_json) + LENGTH(m.from_addr) * 2
-                   + LENGTH(m.cc_json) + LENGTH(m.labels_json) + 300
-                   + COALESCE((SELECT LENGTH(b.body_text) * 2 + COALESCE(LENGTH(b.body_html), 0)
-                                      + LENGTH(b.attachments_json)
-                               FROM message_bodies b
-                               WHERE b.account_id = m.account_id AND b.message_id = m.message_id), 0)
-            FROM messages m
-            ORDER BY COALESCE(m.date_ts, 0) ASC, COALESCE(m.last_accessed_at, m.updated_at) ASC
-            LIMIT 500;
+            SELECT a.account_id, a.part_id, a.filename, a.mime_type, a.size, a.stored,
+                   m.message_id, m.subject, m.from_addr, m.date_ts, c.removed_at IS NOT NULL
+            FROM attachments a
+            JOIN messages m ON m.account_id = a.account_id AND m.content_key = a.content_key
+            LEFT JOIN contents c ON c.account_id = a.account_id AND c.content_key = a.content_key
+            WHERE (?1 IS NULL OR a.account_id = ?1)
+            GROUP BY a.account_id, a.content_key, a.part_id
+            ORDER BY a.size DESC
+            LIMIT ?2;
             """
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { break }
-            var batch: [(rowid: Int64, accountID: String, messageID: String, bytes: Int64)] = []
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            bindOptionalText(stmt, index: 1, accountID?.uuidString)
+            sqlite3_bind_int(stmt, 2, Int32(max(limit, 1)))
+            var rows: [CachedAttachmentRecord] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
-                batch.append((
-                    sqlite3_column_int64(stmt, 0),
-                    columnText(stmt, 1) ?? "",
-                    columnText(stmt, 2) ?? "",
-                    sqlite3_column_int64(stmt, 3)
+                guard let account = columnText(stmt, 0).flatMap(UUID.init(uuidString:)) else { continue }
+                rows.append(CachedAttachmentRecord(
+                    accountID: account,
+                    messageID: columnText(stmt, 6) ?? "",
+                    partID: columnText(stmt, 1) ?? "",
+                    filename: columnText(stmt, 2) ?? "attachment",
+                    mimeType: columnText(stmt, 3) ?? "application/octet-stream",
+                    size: sqlite3_column_int64(stmt, 4),
+                    isStored: sqlite3_column_int(stmt, 5) != 0,
+                    subject: columnText(stmt, 7) ?? "",
+                    from: columnText(stmt, 8) ?? "",
+                    date: columnOptionalDate(stmt, 9),
+                    isRemoved: sqlite3_column_int(stmt, 10) != 0
                 ))
             }
-            sqlite3_finalize(stmt)
-            if batch.isEmpty { break }
-
-            for item in batch {
-                if estimated >= target { break }
-                exec("DELETE FROM messages_fts WHERE rowid = \(item.rowid);", on: db)
-                deleteRowLocked(table: "message_bodies", accountID: item.accountID, messageID: item.messageID, on: db)
-                exec("DELETE FROM messages WHERE rowid = \(item.rowid);", on: db)
-                estimated += item.bytes
-                result.messagesRemoved += 1
-                affectedAccounts.insert(item.accountID)
-            }
+            return rows
         }
-        for accountID in affectedAccounts {
-            for sql in [
-                "DELETE FROM cached_queries WHERE account_id = ?1;",
-                "UPDATE folders SET watermark = NULL, synced_count = 0, oldest_synced_at = NULL, is_fully_synced = 0 WHERE account_id = ?1;",
-                "UPDATE account_sync_state SET watermark = NULL WHERE account_id = ?1;"
-            ] {
-                var stmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-                    bindText(stmt, index: 1, accountID)
-                    _ = sqlite3_step(stmt)
-                    sqlite3_finalize(stmt)
-                }
-            }
-        }
-        exec("COMMIT;", on: db)
-        if result.messagesRemoved > 0 {
-            // FTS5 keeps delete markers until segments merge; optimize reclaims their pages now.
-            exec("INSERT INTO messages_fts(messages_fts) VALUES('optimize');", on: db)
-            exec("PRAGMA wal_checkpoint(TRUNCATE);", on: db)
-        }
-        result.bytesFreed = max(startBytes - usedBytesLocked(on: db), 0)
-        result.accountIDs = Set(affectedAccounts.compactMap(UUID.init(uuidString:)))
-        lock.unlock()
-
-        if result.messagesRemoved > 0 {
-            notifyChange()
-        }
-        return result
     }
 
-    private func deleteRowLocked(table: String, accountID: String, messageID: String, on db: OpaquePointer) {
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(
-            db,
-            "DELETE FROM \(table) WHERE account_id = ?1 AND message_id = ?2;",
-            -1,
-            &stmt,
-            nil
-        ) == SQLITE_OK, let stmt else { return }
-        bindText(stmt, index: 1, accountID)
-        bindText(stmt, index: 2, messageID)
-        _ = sqlite3_step(stmt)
-        sqlite3_finalize(stmt)
-    }
-
-    private func touchMessageLocked(accountID: String, messageID: String, on db: OpaquePointer) {
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(
-            db,
-            "UPDATE messages SET last_accessed_at = ?3 WHERE account_id = ?1 AND message_id = ?2;",
-            -1,
-            &stmt,
-            nil
-        ) == SQLITE_OK, let stmt else { return }
-        bindText(stmt, index: 1, accountID)
-        bindText(stmt, index: 2, messageID)
-        sqlite3_bind_double(stmt, 3, Date().timeIntervalSince1970)
-        _ = sqlite3_step(stmt)
-        sqlite3_finalize(stmt)
-    }
-
-    // MARK: - Contacts & Threads from Cache
+    // MARK: - Contacts & Stats
 
     func frequentContacts(accountID: UUID, accountEmail: String, limit: Int) -> [MailContact] {
         read([]) { db in
@@ -1207,7 +1873,22 @@ final class MailboxCacheStore: @unchecked Sendable {
         }
     }
 
+    /// Several accounts at once, sharing the whole-index counts.
+    func accountStats(accountIDs: [UUID]) -> [UUID: AccountCacheStats] {
+        let totalIndex = indexBytes()
+        let allRows = read(0) { db in scalarInt("SELECT COUNT(*) FROM messages;", [], on: db) }
+        var result: [UUID: AccountCacheStats] = [:]
+        for id in accountIDs {
+            result[id] = accountStats(accountID: id, totalIndex: totalIndex, allRows: allRows)
+        }
+        return result
+    }
+
     func accountStats(accountID: UUID) -> AccountCacheStats {
+        accountStats(accountID: accountID, totalIndex: indexBytes(), allRows: nil)
+    }
+
+    private func accountStats(accountID: UUID, totalIndex: Int64, allRows knownRows: Int?) -> AccountCacheStats {
         read(AccountCacheStats(accountID: accountID)) { db in
             let id = accountID.uuidString
             var result = AccountCacheStats(accountID: accountID)
@@ -1229,21 +1910,53 @@ final class MailboxCacheStore: @unchecked Sendable {
                 sqlite3_finalize(msgStmt)
             }
 
-            result.bodyCount = scalarInt(
-                "SELECT COUNT(*) FROM message_bodies WHERE account_id = ?1;",
-                param: id,
-                on: db
-            )
-            result.folderCount = scalarInt(
-                "SELECT COUNT(*) FROM folders WHERE account_id = ?1;",
-                param: id,
-                on: db
-            )
-            result.attachmentCount = scalarInt(
-                "SELECT COUNT(*) FROM attachments WHERE account_id = ?1;",
-                param: id,
-                on: db
-            )
+            var contentStmt: OpaquePointer?
+            if sqlite3_prepare_v2(
+                db,
+                """
+                SELECT COUNT(*), SUM(level >= 2), SUM(level = 3), COALESCE(SUM(eml_bytes), 0),
+                       SUM(removed_at IS NOT NULL), COALESCE(SUM(CASE WHEN removed_at IS NOT NULL THEN eml_bytes ELSE 0 END), 0)
+                FROM contents WHERE account_id = ?1;
+                """,
+                -1,
+                &contentStmt,
+                nil
+            ) == SQLITE_OK, let contentStmt {
+                bindText(contentStmt, index: 1, id)
+                if sqlite3_step(contentStmt) == SQLITE_ROW {
+                    result.contentCount = Int(sqlite3_column_int(contentStmt, 0))
+                    result.bodyCount = Int(sqlite3_column_int(contentStmt, 1))
+                    result.fullCount = Int(sqlite3_column_int(contentStmt, 2))
+                    result.emlBytes = sqlite3_column_int64(contentStmt, 3)
+                    result.removedCount = Int(sqlite3_column_int(contentStmt, 4))
+                    result.removedBytes = sqlite3_column_int64(contentStmt, 5)
+                }
+                sqlite3_finalize(contentStmt)
+            }
+
+            var attachmentStmt: OpaquePointer?
+            if sqlite3_prepare_v2(
+                db,
+                "SELECT COUNT(*), COALESCE(SUM(size), 0), COALESCE(SUM(CASE WHEN stored = 1 THEN size ELSE 0 END), 0) FROM attachments WHERE account_id = ?1;",
+                -1,
+                &attachmentStmt,
+                nil
+            ) == SQLITE_OK, let attachmentStmt {
+                bindText(attachmentStmt, index: 1, id)
+                if sqlite3_step(attachmentStmt) == SQLITE_ROW {
+                    result.attachmentCount = Int(sqlite3_column_int(attachmentStmt, 0))
+                    result.attachmentBytes = sqlite3_column_int64(attachmentStmt, 1)
+                    result.storedAttachmentBytes = sqlite3_column_int64(attachmentStmt, 2)
+                }
+                sqlite3_finalize(attachmentStmt)
+            }
+
+            result.folderCount = scalarInt("SELECT COUNT(*) FROM folders WHERE account_id = ?1;", [.text(id)], on: db)
+            // The index is one database; each account is charged its share by row count.
+            let allRows = knownRows ?? scalarInt("SELECT COUNT(*) FROM messages;", [], on: db)
+            if allRows > 0 {
+                result.indexBytes = totalIndex * Int64(result.envelopeCount) / Int64(allRows)
+            }
 
             var syncStmt: OpaquePointer?
             if sqlite3_prepare_v2(
@@ -1267,12 +1980,23 @@ final class MailboxCacheStore: @unchecked Sendable {
     }
 
     func stats() -> MailboxCacheStats {
-        read(MailboxCacheStats()) { db in
+        let index = indexBytes()
+        return read(MailboxCacheStats()) { db in
             var result = MailboxCacheStats()
-            result.messageCount = scalarInt("SELECT COUNT(*) FROM messages;", on: db)
-            result.bodyCount = scalarInt("SELECT COUNT(*) FROM message_bodies;", on: db)
-            result.folderCount = scalarInt("SELECT COUNT(*) FROM folders;", on: db)
-            result.attachmentCount = scalarInt("SELECT COUNT(*) FROM attachments;", on: db)
+            result.messageCount = scalarInt("SELECT COUNT(*) FROM messages;", [], on: db)
+            result.contentCount = scalarInt("SELECT COUNT(*) FROM contents;", [], on: db)
+            result.bodyCount = scalarInt("SELECT COUNT(*) FROM contents WHERE level >= 2;", [], on: db)
+            result.folderCount = scalarInt("SELECT COUNT(*) FROM folders;", [], on: db)
+            result.attachmentCount = scalarInt("SELECT COUNT(*) FROM attachments;", [], on: db)
+            result.emlBytes = scalarInt64("SELECT COALESCE(SUM(eml_bytes), 0) FROM contents;", on: db)
+            result.removedCount = scalarInt("SELECT COUNT(*) FROM contents WHERE removed_at IS NOT NULL;", [], on: db)
+            result.removedBytes = scalarInt64("SELECT COALESCE(SUM(eml_bytes), 0) FROM contents WHERE removed_at IS NOT NULL;", on: db)
+            result.storedAttachmentBytes = scalarInt64("""
+                SELECT COALESCE(SUM(a.size), 0) FROM attachments a
+                JOIN contents c ON c.account_id = a.account_id AND c.content_key = a.content_key
+                WHERE a.stored = 1 AND c.level = 3 AND c.removed_at IS NULL;
+                """, on: db)
+            result.indexBytes = index
 
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, "SELECT MAX(last_synced_at) FROM account_sync_state;", -1, &stmt, nil) == SQLITE_OK, let stmt {
@@ -1281,16 +2005,27 @@ final class MailboxCacheStore: @unchecked Sendable {
                 }
                 sqlite3_finalize(stmt)
             }
-            result.sizeBytes = Self.directorySize(at: directoryURL)
             return result
         }
     }
 
-    func clearAll(accountID: UUID? = nil) {
+    /// Clears the cache. Kept copies of removed mail stay and are listed again unless `keepRemoved` is false.
+    func clearAll(accountID: UUID? = nil, keepRemoved: Bool = true) {
         lock.lock()
         guard let db else {
             lock.unlock()
             return
+        }
+        defer {
+            if keepRemoved {
+                reindexRemovedLocked(accountID: accountID, on: db)
+            } else if let accountID {
+                removedStore.deleteAccount(accountID)
+            } else {
+                removedStore.deleteAll()
+            }
+            lock.unlock()
+            notifyChange()
         }
 
         if let accountID {
@@ -1298,32 +2033,40 @@ final class MailboxCacheStore: @unchecked Sendable {
             exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
             for sql in [
                 "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE account_id = '\(id)');",
-                "DELETE FROM message_bodies WHERE account_id = '\(id)';",
+                "DELETE FROM contents WHERE account_id = '\(id)';",
+                "DELETE FROM attachments WHERE account_id = '\(id)';",
                 "DELETE FROM messages WHERE account_id = '\(id)';",
                 "DELETE FROM folders WHERE account_id = '\(id)';",
-                "DELETE FROM attachments WHERE account_id = '\(id)';",
                 "DELETE FROM cached_queries WHERE account_id = '\(id)';",
                 "DELETE FROM account_sync_state WHERE account_id = '\(id)';"
             ] {
                 exec(sql, on: db)
             }
             exec("COMMIT;", on: db)
-            let accountAttDir = attachmentsDirectoryURL.appendingPathComponent(id, isDirectory: true)
-            try? FileManager.default.removeItem(at: accountAttDir)
+            emlStore.deleteAccount(accountID)
         } else {
             exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
-            for table in ["messages_fts", "message_bodies", "messages", "folders", "attachments", "cached_queries", "account_sync_state"] {
+            for table in ["messages_fts", "contents", "attachments", "messages", "folders", "cached_queries", "account_sync_state"] {
                 exec("DELETE FROM \(table);", on: db)
             }
             exec("COMMIT;", on: db)
             exec("VACUUM;", on: db)
-            try? FileManager.default.removeItem(at: attachmentsDirectoryURL)
+            emlStore.deleteAll()
         }
-        lock.unlock()
-        notifyChange()
     }
 
     // MARK: - Internal SQLite Helpers
+
+    /// The cache before v3 (one SQLite file with bodies inside, plus an attachments folder) is not migrated.
+    private static func removeLegacyCache(in directory: URL) {
+        let fileManager = FileManager.default
+        for name in ["envelope-index.sqlite", "envelope-index.sqlite-wal", "envelope-index.sqlite-shm", "attachments"] {
+            let url = directory.appendingPathComponent(name)
+            if fileManager.fileExists(atPath: url.path) {
+                try? fileManager.removeItem(at: url)
+            }
+        }
+    }
 
     private func openAndMigrate() {
         lock.lock()
@@ -1346,6 +2089,16 @@ final class MailboxCacheStore: @unchecked Sendable {
         exec("PRAGMA journal_mode = WAL;", on: handle)
         exec("PRAGMA synchronous = NORMAL;", on: handle)
         exec("PRAGMA foreign_keys = ON;", on: handle)
+
+        let version = scalarInt("PRAGMA user_version;", [], on: handle)
+        if version == 10 {
+            exec("ALTER TABLE contents ADD COLUMN removed_at REAL;", on: handle)
+        } else if version != 0 && version != Self.schemaVersion {
+            for table in ["messages_fts", "contents", "attachments", "messages", "folders", "cached_queries", "account_sync_state", "account_bandwidth"] {
+                exec("DROP TABLE IF EXISTS \(table);", on: handle)
+            }
+            emlStore.deleteAll()
+        }
 
         let schema = """
         CREATE TABLE IF NOT EXISTS account_sync_state (
@@ -1384,6 +2137,8 @@ final class MailboxCacheStore: @unchecked Sendable {
             oldest_synced_at REAL,
             is_fully_synced INTEGER NOT NULL DEFAULT 0,
             last_synced_at REAL,
+            uid_validity INTEGER,
+            highest_modseq INTEGER,
             updated_at REAL NOT NULL,
             PRIMARY KEY (account_id, name)
         );
@@ -1406,7 +2161,9 @@ final class MailboxCacheStore: @unchecked Sendable {
             labels_json TEXT NOT NULL DEFAULT '[]',
             mailbox TEXT,
             mailbox_kind TEXT,
-            has_body INTEGER NOT NULL DEFAULT 0,
+            rfc_message_id TEXT,
+            content_key TEXT NOT NULL,
+            uid INTEGER,
             updated_at REAL NOT NULL,
             UNIQUE (account_id, message_id)
         );
@@ -1419,28 +2176,45 @@ final class MailboxCacheStore: @unchecked Sendable {
             ON messages (account_id, native_id);
         CREATE INDEX IF NOT EXISTS idx_messages_account_thread
             ON messages (account_id, thread_id);
+        CREATE INDEX IF NOT EXISTS idx_messages_account_rfc
+            ON messages (account_id, rfc_message_id);
+        CREATE INDEX IF NOT EXISTS idx_messages_account_content
+            ON messages (account_id, content_key);
+        CREATE INDEX IF NOT EXISTS idx_messages_account_mailbox_uid
+            ON messages (account_id, mailbox, uid);
 
-        CREATE TABLE IF NOT EXISTS message_bodies (
+        CREATE TABLE IF NOT EXISTS contents (
             account_id TEXT NOT NULL,
-            message_id TEXT NOT NULL,
-            body_text TEXT NOT NULL,
-            body_html TEXT,
-            attachments_json TEXT NOT NULL DEFAULT '[]',
+            content_key TEXT NOT NULL,
+            level INTEGER NOT NULL,
+            eml_path TEXT NOT NULL,
+            eml_bytes INTEGER NOT NULL DEFAULT 0,
+            raw_size INTEGER,
+            body_text TEXT NOT NULL DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            removed_at REAL,
             updated_at REAL NOT NULL,
-            PRIMARY KEY (account_id, message_id)
+            PRIMARY KEY (account_id, content_key)
         );
+
+        -- Covers the per-account counts and sizes, so they never read the large body_text rows.
+        DROP INDEX IF EXISTS idx_contents_account_level;
+        CREATE INDEX IF NOT EXISTS idx_contents_account_stats
+            ON contents (account_id, level, eml_bytes, removed_at);
 
         CREATE TABLE IF NOT EXISTS attachments (
             account_id TEXT NOT NULL,
-            message_id TEXT NOT NULL,
-            attachment_id TEXT NOT NULL,
+            content_key TEXT NOT NULL,
+            part_id TEXT NOT NULL,
             filename TEXT NOT NULL,
             mime_type TEXT NOT NULL,
-            size INTEGER,
-            disk_path TEXT NOT NULL,
-            updated_at REAL NOT NULL,
-            PRIMARY KEY (account_id, message_id, attachment_id)
+            size INTEGER NOT NULL DEFAULT 0,
+            stored INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (account_id, content_key, part_id)
         );
+
+        CREATE INDEX IF NOT EXISTS idx_attachments_size
+            ON attachments (size DESC);
 
         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
             from_addr,
@@ -1452,261 +2226,45 @@ final class MailboxCacheStore: @unchecked Sendable {
         );
         """
         exec(schema, on: handle)
-        exec("ALTER TABLE messages ADD COLUMN last_accessed_at REAL;", on: handle)
-        exec("ALTER TABLE messages ADD COLUMN rfc_message_id TEXT;", on: handle)
-        exec("CREATE INDEX IF NOT EXISTS idx_messages_account_rfc ON messages (account_id, rfc_message_id);", on: handle)
-
-        if scalarInt("PRAGMA user_version;", on: handle) < 1 {
-            // IMAP bodies cached before MIME transfer decoding was fixed are still quoted-printable/base64.
-            exec("""
-            BEGIN IMMEDIATE TRANSACTION;
-            DELETE FROM message_bodies WHERE message_id LIKE 'imap|%';
-            UPDATE messages SET has_body = 0 WHERE message_id LIKE 'imap|%';
-            PRAGMA user_version = 1;
-            COMMIT;
-            """, on: handle)
-        }
-        if scalarInt("PRAGMA user_version;", on: handle) < 2 {
-            reclassifyMailboxKindsLocked(on: handle)
-            exec("PRAGMA user_version = 2;", on: handle)
-        }
-        if scalarInt("PRAGMA user_version;", on: handle) < 3 {
-            // Attachments are no longer cached (docs/sync-retention.md, v2).
-            exec("DELETE FROM attachments;", on: handle)
-            try? FileManager.default.removeItem(at: attachmentsDirectoryURL)
-            exec("PRAGMA user_version = 3;", on: handle)
+        exec("PRAGMA user_version = \(Self.schemaVersion);", on: handle)
+        if version != 10 && version != Self.schemaVersion {
+            reindexRemovedLocked(accountID: nil, on: handle)
         }
     }
 
-    // MARK: - Preview backfill (user_version 5)
-
-    private struct PreviewBackfillRow {
-        let rowid: Int64
-        let accountID: String
-        let messageID: String
-        let subject: String
-        let snippet: String
-        let body: String
-        let html: String?
-    }
-
-    private var previewBackfillRunning = false
-    /// Bump when `MailText.preview` changes enough that stored previews should be rebuilt. Shares
-    /// `user_version` with the schema migrations in `openAndMigrate`, so new migrations must use higher numbers.
-    private static let previewBackfillVersion = 5
-
-    /// Rebuilds previews, and bodies an older HTML stripper filled with CSS, for mail cached before `MailText`.
-    /// Runs in small batches so sync and the reader interleave with it. Interrupting is safe: rows that are
-    /// already clean produce no change, so the next launch just walks them again.
-    func backfillPreviewsIfNeeded(batchSize: Int = 100) {
-        lock.lock()
-        guard let db, !previewBackfillRunning, scalarInt("PRAGMA user_version;", on: db) < Self.previewBackfillVersion else {
-            lock.unlock()
-            return
-        }
-        previewBackfillRunning = true
-        lock.unlock()
-        defer {
-            lock.lock()
-            previewBackfillRunning = false
-            lock.unlock()
-        }
-
-        var lastRowID: Int64 = 0
-        var changed = false
-        while true {
-            let batch = read([PreviewBackfillRow]()) { db in previewBackfillBatch(after: lastRowID, limit: batchSize, on: db) }
-            guard let last = batch.last else { break }
-            lastRowID = last.rowid
-            let updates = batch.compactMap(Self.previewBackfillUpdate)
-            guard !updates.isEmpty else { continue }
-            lock.lock()
-            guard let db = self.db else {
-                lock.unlock()
-                return
-            }
-            exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
-            for update in updates {
-                if let body = update.body {
-                    runLocked("UPDATE message_bodies SET body_text = ?3 WHERE account_id = ?1 AND message_id = ?2;", update.row, body, on: db)
-                }
-                if let snippet = update.snippet {
-                    runLocked("UPDATE messages SET snippet = ?3 WHERE account_id = ?1 AND message_id = ?2;", update.row, snippet, on: db)
-                }
-                refreshFTSLocked(accountID: update.row.accountID, messageID: update.row.messageID, bodyText: nil, on: db)
-            }
-            exec("COMMIT;", on: db)
-            lock.unlock()
-            changed = true
-        }
-        lock.lock()
-        if let db = self.db { exec("PRAGMA user_version = \(Self.previewBackfillVersion);", on: db) }
-        lock.unlock()
-        if changed { notifyChange() }
-    }
-
-    // MARK: - IMAP thread ids (user_version 7)
-
-    private static let threadIDRefreshVersion = 7
-
-    /// IMAP thread ids used to be each message's own Message-ID and are now the conversation root from
-    /// References, linked through `rfc_message_id`. Forgetting those accounts' watermarks makes the next
-    /// scheduled sync re-list titles, which rewrites both. Waits for the preview backfill, whose version is lower, so it never skips it.
-    func refreshIMAPThreadIDsIfNeeded() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let db else { return }
-        let version = scalarInt("PRAGMA user_version;", on: db)
-        guard version >= Self.previewBackfillVersion, version < Self.threadIDRefreshVersion else { return }
-        exec("""
-        BEGIN IMMEDIATE TRANSACTION;
-        UPDATE account_sync_state SET watermark = NULL
-        WHERE account_id IN (SELECT DISTINCT account_id FROM messages WHERE message_id LIKE 'imap|%');
-        PRAGMA user_version = \(Self.threadIDRefreshVersion);
-        COMMIT;
-        """, on: db)
-    }
-
-    private static let movedRowRepairVersion = 8
-
-    /// Moving or trashing IMAP mail used to relabel its cached row with the new folder while keeping the old
-    /// folder's UID, so opening it fetched whatever had that UID in the new folder. Those rows are dropped; the
-    /// next sync lists the mail where it is now.
-    func dropMislabeledIMAPRowsIfNeeded() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let db else { return }
-        let version = scalarInt("PRAGMA user_version;", on: db)
-        guard version >= Self.threadIDRefreshVersion, version < Self.movedRowRepairVersion else { return }
-        var mislabeled: [(accountID: UUID, id: String)] = []
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT account_id, message_id, mailbox FROM messages WHERE message_id LIKE 'imap|%';", -1, &stmt, nil) == SQLITE_OK, let stmt {
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                guard let account = columnText(stmt, 0).flatMap(UUID.init(uuidString:)), let id = columnText(stmt, 1) else { continue }
-                if let folder = MessageLocator.parse(id).imapFolder, folder != columnText(stmt, 2) {
-                    mislabeled.append((account, id))
-                }
-            }
-            sqlite3_finalize(stmt)
-        }
-        for row in mislabeled {
-            deleteMessageLocked(accountID: row.accountID, id: row.id, on: db)
-        }
-        exec("PRAGMA user_version = \(Self.movedRowRepairVersion);", on: db)
-    }
-
-    private func previewBackfillBatch(after rowid: Int64, limit: Int, on db: OpaquePointer) -> [PreviewBackfillRow] {
-        let sql = """
-        SELECT m.rowid, m.account_id, m.message_id, m.subject, m.snippet, b.body_text, b.body_html
-        FROM messages m
-        JOIN message_bodies b ON b.account_id = m.account_id AND b.message_id = m.message_id
-        WHERE m.rowid > ?1
-        ORDER BY m.rowid
-        LIMIT ?2;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, rowid)
-        sqlite3_bind_int(stmt, 2, Int32(limit))
-        var rows: [PreviewBackfillRow] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            rows.append(PreviewBackfillRow(
-                rowid: sqlite3_column_int64(stmt, 0),
-                accountID: columnText(stmt, 1) ?? "",
-                messageID: columnText(stmt, 2) ?? "",
-                subject: columnText(stmt, 3) ?? "",
-                snippet: columnText(stmt, 4) ?? "",
-                body: columnText(stmt, 5) ?? "",
-                html: columnText(stmt, 6)
-            ))
-        }
-        return rows
-    }
-
-    private static func previewBackfillUpdate(_ row: PreviewBackfillRow) -> (row: PreviewBackfillRow, body: String?, snippet: String?)? {
-        var body: String?
-        if let html = row.html, !html.isEmpty,
-           row.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || MailText.looksLikeMarkup(row.body) {
-            let text = MailText.plainText(fromHTML: html)
-            if text != row.body { body = text }
-        }
-        // Gmail and Graph snippets come from the server; replace them only where the old code overwrote them.
-        let isProviderID = !MessageLocator.parse(row.messageID).isIMAP && !row.messageID.hasPrefix("draft:")
-        var snippet: String?
-        if !isProviderID || row.snippet.isEmpty || row.snippet == String(row.body.prefix(200)) || MailText.looksLikeMarkup(row.snippet) {
-            let preview = MailText.preview(body: body ?? row.body, html: row.html, subject: row.subject)
-            if preview != row.snippet { snippet = preview }
-        }
-        return body == nil && snippet == nil ? nil : (row, body, snippet)
-    }
-
-    private func runLocked(_ sql: String, _ row: PreviewBackfillRow, _ value: String, on db: OpaquePointer) {
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
-        bindText(stmt, index: 1, row.accountID)
-        bindText(stmt, index: 2, row.messageID)
-        bindText(stmt, index: 3, value)
-        _ = sqlite3_step(stmt)
-        sqlite3_finalize(stmt)
-    }
-
-    /// Recomputes stored folder kinds after `MailboxMatcher.kind` stopped matching substrings (e.g. "Robinhood" as trash).
-    private func reclassifyMailboxKindsLocked(on db: OpaquePointer) {
-        var pairs: [(table: String, name: String, kind: String)] = []
-        for (table, column) in [("messages", "mailbox"), ("folders", "name")] {
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, "SELECT DISTINCT \(column), \(table == "messages" ? "mailbox_kind" : "kind") FROM \(table) WHERE \(column) IS NOT NULL;", -1, &stmt, nil) == SQLITE_OK,
-                  let stmt else { continue }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                guard let name = columnText(stmt, 0) else { continue }
-                let stored = columnText(stmt, 1) ?? ""
-                let kind = MailboxMatcher.kind(ofName: name).rawValue
-                if kind != stored { pairs.append((table, name, kind)) }
-            }
-            sqlite3_finalize(stmt)
-        }
-        guard !pairs.isEmpty else { return }
-        exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
-        for pair in pairs {
-            let sql = pair.table == "messages"
-                ? "UPDATE messages SET mailbox_kind = ?1 WHERE mailbox = ?2;"
-                : "UPDATE folders SET kind = ?1 WHERE name = ?2;"
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-                bindText(stmt, index: 1, pair.kind)
-                bindText(stmt, index: 2, pair.name)
-                _ = sqlite3_step(stmt)
-                sqlite3_finalize(stmt)
-            }
-        }
-        exec("COMMIT;", on: db)
-    }
-
-    private func upsertSummaryLocked(
+    private func upsertRowLocked(
         _ summary: MailSummary,
         cc: [String] = [],
         bcc: [String] = [],
-        hasBody: Bool = false,
-        keepsStoredSnippet: Bool = false,
+        contentKey: String,
+        uid: UInt32?,
         now: Double,
         on db: OpaquePointer
     ) {
         let nativeID = MessageLocator.parse(summary.id).nativeID
-        let toJSON = encodeStringArray(summary.to)
-        let ccJSON = encodeStringArray(cc)
-        let bccJSON = encodeStringArray(bcc)
-        let labelsJSON = encodeStringArray(summary.labels)
         let mailbox = summary.mailbox ?? MessageLocator.parse(summary.id).imapFolder
         let kind = summary.mailboxKind ?? mailbox.map { MailboxMatcher.kind(ofName: $0).rawValue }
+        let accountID = summary.accountID.uuidString
+
+        // A row first saved without a Message-ID moves its stored content to the real key once it's known.
+        if !contentKey.hasPrefix("id:"),
+           let previous = scalarText("SELECT content_key FROM messages WHERE account_id = ?1 AND message_id = ?2;", [.text(accountID), .text(summary.id)], on: db),
+           previous != contentKey, previous.hasPrefix("id:") {
+            let targetExists = scalarInt("SELECT COUNT(*) FROM contents WHERE account_id = ?1 AND content_key = ?2;", [.text(accountID), .text(contentKey)], on: db) > 0
+            if !targetExists {
+                run("UPDATE contents SET content_key = ?3 WHERE account_id = ?1 AND content_key = ?2;", [.text(accountID), .text(previous), .text(contentKey)], on: db)
+                run("UPDATE attachments SET content_key = ?3 WHERE account_id = ?1 AND content_key = ?2;", [.text(accountID), .text(previous), .text(contentKey)], on: db)
+            }
+        }
 
         let sql = """
         INSERT INTO messages (
             account_id, message_id, native_id, account_email, thread_id,
             from_addr, to_json, cc_json, bcc_json, subject, date_ts,
-            snippet, is_unread, labels_json, mailbox, mailbox_kind, has_body, updated_at, rfc_message_id
+            snippet, is_unread, labels_json, mailbox, mailbox_kind, updated_at, rfc_message_id,
+            content_key, uid
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?20)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
         ON CONFLICT(account_id, message_id) DO UPDATE SET
             thread_id = COALESCE(excluded.thread_id, messages.thread_id),
             rfc_message_id = COALESCE(excluded.rfc_message_id, messages.rfc_message_id),
@@ -1716,46 +2274,82 @@ final class MailboxCacheStore: @unchecked Sendable {
             bcc_json = CASE WHEN excluded.bcc_json = '[]' THEN messages.bcc_json ELSE excluded.bcc_json END,
             subject = excluded.subject,
             date_ts = COALESCE(excluded.date_ts, messages.date_ts),
-            snippet = CASE
-                WHEN excluded.snippet = '' OR (?19 = 1 AND messages.snippet != '') THEN messages.snippet
-                ELSE excluded.snippet
-            END,
+            snippet = CASE WHEN excluded.snippet = '' THEN messages.snippet ELSE excluded.snippet END,
             is_unread = excluded.is_unread,
             labels_json = excluded.labels_json,
             mailbox = COALESCE(excluded.mailbox, messages.mailbox),
             mailbox_kind = COALESCE(excluded.mailbox_kind, messages.mailbox_kind),
-            has_body = MAX(messages.has_body, excluded.has_body),
+            content_key = CASE WHEN excluded.content_key LIKE 'id:%' THEN messages.content_key ELSE excluded.content_key END,
+            uid = COALESCE(excluded.uid, messages.uid),
             updated_at = excluded.updated_at;
         """
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            bindText(stmt, index: 1, summary.accountID.uuidString)
+            bindText(stmt, index: 1, accountID)
             bindText(stmt, index: 2, summary.id)
             bindText(stmt, index: 3, nativeID)
             bindText(stmt, index: 4, summary.accountEmail)
             bindOptionalText(stmt, index: 5, summary.threadID)
             bindText(stmt, index: 6, summary.from)
-            bindText(stmt, index: 7, toJSON)
-            bindText(stmt, index: 8, ccJSON)
-            bindText(stmt, index: 9, bccJSON)
+            bindText(stmt, index: 7, encodeStringArray(summary.to))
+            bindText(stmt, index: 8, encodeStringArray(cc))
+            bindText(stmt, index: 9, encodeStringArray(bcc))
             bindText(stmt, index: 10, summary.subject)
             bindOptionalDouble(stmt, index: 11, summary.date?.timeIntervalSince1970)
             bindText(stmt, index: 12, summary.snippet)
             sqlite3_bind_int(stmt, 13, summary.isUnread ? 1 : 0)
-            bindText(stmt, index: 14, labelsJSON)
+            bindText(stmt, index: 14, encodeStringArray(summary.labels))
             bindOptionalText(stmt, index: 15, mailbox)
             bindOptionalText(stmt, index: 16, kind)
-            sqlite3_bind_int(stmt, 17, hasBody ? 1 : 0)
-            sqlite3_bind_double(stmt, 18, now)
-            sqlite3_bind_int(stmt, 19, keepsStoredSnippet ? 1 : 0)
-            bindOptionalText(stmt, index: 20, summary.rfcMessageID)
+            sqlite3_bind_double(stmt, 17, now)
+            bindOptionalText(stmt, index: 18, summary.rfcMessageID)
+            bindText(stmt, index: 19, contentKey)
+            if let uid { sqlite3_bind_int64(stmt, 20, Int64(uid)) } else { sqlite3_bind_null(stmt, 20) }
             _ = sqlite3_step(stmt)
             sqlite3_finalize(stmt)
         }
         if let rfcMessageID = summary.rfcMessageID {
-            linkThreadLocked(accountID: summary.accountID.uuidString, messageID: summary.id, rfcMessageID: rfcMessageID, on: db)
+            linkThreadLocked(accountID: accountID, messageID: summary.id, rfcMessageID: rfcMessageID, on: db)
         }
-        refreshFTSLocked(accountID: summary.accountID.uuidString, messageID: summary.id, bodyText: nil, on: db)
+        refreshFTSLocked(accountID: accountID, messageID: summary.id, on: db)
+    }
+
+    private func replaceAttachmentsLocked(accountID: UUID, contentKey: String, _ attachments: [MailAttachmentMeta], stored: Bool, on db: OpaquePointer) {
+        run("DELETE FROM attachments WHERE account_id = ?1 AND content_key = ?2;", [.text(accountID.uuidString), .text(contentKey)], on: db)
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(
+            db,
+            "INSERT OR REPLACE INTO attachments (account_id, content_key, part_id, filename, mime_type, size, stored) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+            -1,
+            &stmt,
+            nil
+        ) == SQLITE_OK, let stmt else { return }
+        defer { sqlite3_finalize(stmt) }
+        for meta in attachments {
+            sqlite3_reset(stmt)
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, contentKey)
+            bindText(stmt, index: 3, meta.id)
+            bindText(stmt, index: 4, meta.filename)
+            bindText(stmt, index: 5, meta.mimeType)
+            sqlite3_bind_int64(stmt, 6, Int64(meta.size ?? 0))
+            sqlite3_bind_int(stmt, 7, stored ? 1 : 0)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    private func rowIDsLocked(accountID: String, contentKey: String, on db: OpaquePointer) -> [String] {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT message_id FROM messages WHERE account_id = ?1 AND content_key = ?2;", -1, &stmt, nil) == SQLITE_OK,
+              let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, accountID)
+        bindText(stmt, index: 2, contentKey)
+        var ids: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let id = columnText(stmt, 0) { ids.append(id) }
+        }
+        return ids
     }
 
     /// Some mailers reference only the parent, so a reply's thread id can name a message in the middle of the
@@ -1789,12 +2383,12 @@ final class MailboxCacheStore: @unchecked Sendable {
         }
     }
 
-    private func refreshFTSLocked(accountID: String, messageID: String, bodyText: String?, on db: OpaquePointer) {
+    private func refreshFTSLocked(accountID: String, messageID: String, on db: OpaquePointer) {
         let lookupSQL = """
-        SELECT m.rowid, m.from_addr, m.to_json, m.subject, m.snippet, COALESCE(b.body_text, '')
+        SELECT m.rowid, m.from_addr, m.to_json, m.subject, m.snippet, COALESCE(c.body_text, '')
         FROM messages m
-        LEFT JOIN message_bodies b
-            ON m.account_id = b.account_id AND m.message_id = b.message_id
+        LEFT JOIN contents c
+            ON m.account_id = c.account_id AND m.content_key = c.content_key
         WHERE m.account_id = ?1 AND m.message_id = ?2
         LIMIT 1;
         """
@@ -1811,7 +2405,7 @@ final class MailboxCacheStore: @unchecked Sendable {
         let toAddrs = decodeStringArray(columnText(stmt, 2)).joined(separator: " ")
         let subject = columnText(stmt, 3) ?? ""
         let snippet = columnText(stmt, 4) ?? ""
-        let resolvedBody = bodyText ?? columnText(stmt, 5) ?? ""
+        let body = columnText(stmt, 5) ?? ""
         sqlite3_finalize(stmt)
 
         var delStmt: OpaquePointer?
@@ -1832,7 +2426,7 @@ final class MailboxCacheStore: @unchecked Sendable {
             bindText(insStmt, index: 3, toAddrs)
             bindText(insStmt, index: 4, subject)
             bindText(insStmt, index: 5, snippet)
-            bindText(insStmt, index: 6, resolvedBody)
+            bindText(insStmt, index: 6, body)
             _ = sqlite3_step(insStmt)
             sqlite3_finalize(insStmt)
         }
@@ -1912,13 +2506,9 @@ final class MailboxCacheStore: @unchecked Sendable {
                 clauses.append("(" + subClauses.joined(separator: " OR ") + ")")
             }
         }
-        for token in parsed.textTokens {
-            let pat = "%\(token.lowercased())%"
-            clauses.append("(LOWER(m.subject) LIKE ? OR LOWER(m.snippet) LIKE ? OR LOWER(m.from_addr) LIKE ?)")
-            bindings.append(.text(pat))
-            bindings.append(.text(pat))
-            bindings.append(.text(pat))
-        }
+        let like = parsed.text.likeClause(columns: ["m.subject", "m.snippet", "m.from_addr"])
+        clauses.append(contentsOf: like.clauses)
+        bindings.append(contentsOf: like.bindings.map { .text($0) })
         if let after {
             clauses.append("m.date_ts >= ?")
             bindings.append(.double(after.timeIntervalSince1970))
@@ -1930,7 +2520,7 @@ final class MailboxCacheStore: @unchecked Sendable {
         let sql = """
         SELECT m.message_id, m.account_email, m.thread_id, m.from_addr, m.to_json,
                m.subject, m.date_ts, m.snippet, m.is_unread, m.labels_json,
-               m.mailbox, m.mailbox_kind
+               m.mailbox, m.mailbox_kind, m.rfc_message_id
         FROM messages m
         WHERE \(clauses.joined(separator: " AND "))
         ORDER BY COALESCE(m.date_ts, 0) DESC
@@ -1939,64 +2529,33 @@ final class MailboxCacheStore: @unchecked Sendable {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
         defer { sqlite3_finalize(stmt) }
-        for (idx, value) in bindings.enumerated() {
-            let pos = Int32(idx + 1)
-            switch value {
-            case .text(let s): bindText(stmt, index: pos, s)
-            case .int(let i): sqlite3_bind_int(stmt, pos, Int32(i))
-            case .double(let d): sqlite3_bind_double(stmt, pos, d)
-            }
-        }
+        bind(bindings, to: stmt)
         return collectSummariesLocked(stmt: stmt, accountID: accountID)
     }
 
     private func collectSummariesLocked(stmt: OpaquePointer, accountID: UUID) -> [MailSummary] {
         var hits: [MailSummary] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = columnText(stmt, 0) ?? ""
-            let email = columnText(stmt, 1) ?? ""
-            let threadID = columnText(stmt, 2)
-            let from = columnText(stmt, 3) ?? ""
-            let to = decodeStringArray(columnText(stmt, 4))
-            let subject = columnText(stmt, 5) ?? "(no subject)"
-            let date = columnOptionalDate(stmt, 6)
-            let snippet = columnText(stmt, 7) ?? ""
-            let isUnread = sqlite3_column_int(stmt, 8) != 0
-            let labels = decodeStringArray(columnText(stmt, 9))
-            let mailbox = columnText(stmt, 10)
-            let mailboxKind = columnText(stmt, 11)
             hits.append(
                 MailSummary(
-                    id: id,
+                    id: columnText(stmt, 0) ?? "",
                     accountID: accountID,
-                    accountEmail: email,
-                    threadID: threadID,
-                    from: from,
-                    to: to,
-                    subject: subject,
-                    date: date,
-                    snippet: snippet,
-                    isUnread: isUnread,
-                    labels: labels,
-                    mailbox: mailbox,
-                    mailboxKind: mailboxKind
+                    accountEmail: columnText(stmt, 1) ?? "",
+                    threadID: columnText(stmt, 2),
+                    from: columnText(stmt, 3) ?? "",
+                    to: decodeStringArray(columnText(stmt, 4)),
+                    subject: columnText(stmt, 5) ?? "(no subject)",
+                    date: columnOptionalDate(stmt, 6),
+                    snippet: columnText(stmt, 7) ?? "",
+                    isUnread: sqlite3_column_int(stmt, 8) != 0,
+                    labels: decodeStringArray(columnText(stmt, 9)),
+                    mailbox: columnText(stmt, 10),
+                    mailboxKind: columnText(stmt, 11),
+                    rfcMessageID: sqlite3_column_count(stmt) > 12 ? columnText(stmt, 12) : nil
                 )
             )
         }
         return hits
-    }
-
-    private static func makeFTSExpression(_ tokens: [String]) -> String? {
-        var cleaned: [String] = []
-        for token in tokens {
-            let safe = token
-                .replacingOccurrences(of: "\"", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if safe.isEmpty { continue }
-            cleaned.append("\"\(safe)\"")
-        }
-        guard !cleaned.isEmpty else { return nil }
-        return cleaned.joined(separator: " AND ")
     }
 
     private enum SQLBindValue {
@@ -2005,25 +2564,66 @@ final class MailboxCacheStore: @unchecked Sendable {
         case double(Double)
     }
 
+    private func bind(_ values: [SQLBindValue], to stmt: OpaquePointer) {
+        for (idx, value) in values.enumerated() {
+            let pos = Int32(idx + 1)
+            switch value {
+            case .text(let s): bindText(stmt, index: pos, s)
+            case .int(let i): sqlite3_bind_int64(stmt, pos, Int64(i))
+            case .double(let d): sqlite3_bind_double(stmt, pos, d)
+            }
+        }
+    }
+
     private func exec(_ sql: String, on db: OpaquePointer) {
         sqlite3_exec(db, sql, nil, nil, nil)
     }
 
-    private func scalarInt(_ sql: String, on db: OpaquePointer) -> Int {
+    private func run(_ sql: String, _ values: [SQLBindValue], on db: OpaquePointer) {
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return 0 }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
         defer { sqlite3_finalize(stmt) }
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
-        return Int(sqlite3_column_int(stmt, 0))
+        bind(values, to: stmt)
+        _ = sqlite3_step(stmt)
     }
 
-    private func scalarInt(_ sql: String, param: String, on db: OpaquePointer) -> Int {
+    private func scalarInt(_ sql: String, _ values: [SQLBindValue], on db: OpaquePointer) -> Int {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return 0 }
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, index: 1, param)
+        bind(values, to: stmt)
         guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
-        return Int(sqlite3_column_int(stmt, 0))
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    private func scalarInt64(_ sql: String, on db: OpaquePointer) -> Int64 {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+        return sqlite3_column_int64(stmt, 0)
+    }
+
+    /// The first two text columns of every result row.
+    private func rows(_ sql: String, _ values: [SQLBindValue], on db: OpaquePointer) -> [(String, String)] {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        bind(values, to: stmt)
+        var result: [(String, String)] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            result.append((columnText(stmt, 0) ?? "", columnText(stmt, 1) ?? ""))
+        }
+        return result
+    }
+
+    private func scalarText(_ sql: String, _ values: [SQLBindValue], on db: OpaquePointer) -> String? {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        bind(values, to: stmt)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return columnText(stmt, 0)
     }
 
     /// Coalesced: a sync writes in many small batches, and each notification re-renders every cache-backed view.
@@ -2033,7 +2633,7 @@ final class MailboxCacheStore: @unchecked Sendable {
         defer { notifyLock.unlock() }
         guard !notifyPending else { return }
         notifyPending = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self else { return }
             self.notifyLock.lock()
             self.notifyPending = false
@@ -2056,7 +2656,7 @@ final class MailboxCacheStore: @unchecked Sendable {
 
     private func bindOptionalInt(_ stmt: OpaquePointer, index: Int32, _ value: Int?) {
         if let value {
-            sqlite3_bind_int(stmt, index, Int32(value))
+            sqlite3_bind_int64(stmt, index, Int64(value))
         } else {
             sqlite3_bind_null(stmt, index)
         }
@@ -2080,7 +2680,7 @@ final class MailboxCacheStore: @unchecked Sendable {
 
     private func columnOptionalInt(_ stmt: OpaquePointer, _ index: Int32) -> Int? {
         guard sqlite3_column_type(stmt, index) != SQLITE_NULL else { return nil }
-        return Int(sqlite3_column_int(stmt, index))
+        return Int(sqlite3_column_int64(stmt, index))
     }
 
     private func columnOptionalDate(_ stmt: OpaquePointer, _ index: Int32) -> Date? {
@@ -2099,63 +2699,5 @@ final class MailboxCacheStore: @unchecked Sendable {
             return []
         }
         return values
-    }
-
-    private static func directorySize(at url: URL) -> Int64 {
-        let fm = FileManager.default
-        guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
-            return 0
-        }
-        var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            if let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
-                total += Int64(size)
-            }
-        }
-        return total
-    }
-}
-
-private struct ParsedCacheQuery {
-    var fromTokens: [String] = []
-    var toTokens: [String] = []
-    var subjectTokens: [String] = []
-    var unreadOnly: Bool?
-    var textTokens: [String] = []
-
-    static func parse(_ raw: String) -> ParsedCacheQuery {
-        var remaining = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        var result = ParsedCacheQuery()
-        if remaining.isEmpty { return result }
-
-        _ = takePrefixedToken(prefix: "in:", from: &remaining)
-        while let token = takePrefixedToken(prefix: "from:", from: &remaining) {
-            result.fromTokens.append(token)
-        }
-        while let token = takePrefixedToken(prefix: "to:", from: &remaining) {
-            result.toTokens.append(token)
-        }
-        while let token = takePrefixedToken(prefix: "subject:", from: &remaining) {
-            result.subjectTokens.append(token)
-        }
-        while let token = takePrefixedToken(prefix: "is:", from: &remaining) {
-            if token.lowercased() == "unread" { result.unreadOnly = true }
-            if token.lowercased() == "read" { result.unreadOnly = false }
-        }
-        remaining = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
-        if remaining.lowercased() == "unseen" {
-            result.unreadOnly = true
-            return result
-        }
-        if remaining.count >= 2, remaining.hasPrefix("\""), remaining.hasSuffix("\"") {
-            let phrase = String(remaining.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !phrase.isEmpty { result.textTokens.append(phrase) }
-        } else {
-            result.textTokens = remaining
-                .split(whereSeparator: \.isWhitespace)
-                .map(String.init)
-                .filter { !$0.isEmpty }
-        }
-        return result
     }
 }

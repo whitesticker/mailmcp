@@ -59,6 +59,13 @@ final class TLSSocket: @unchecked Sendable {
         throw lastError
     }
 
+    /// How long one read or write may wait for the other side, from now on.
+    func setIOTimeout(_ timeout: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        ioTimeout = timeout
+    }
+
     func startTLS(hostname: String) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -236,23 +243,37 @@ final class TLSSocket: @unchecked Sendable {
         throw MailMCPError.network("TLS read timed out")
     }
 
+    /// Secure Transport treats `errSecSuccess` as "all `length` bytes done": a short count must come with
+    /// `errSSLWouldBlock`, or it misreads the TLS record and aborts (-9806) on any reply split across packets.
     fileprivate func posixRead(_ data: UnsafeMutableRawPointer, length: Int) -> (OSStatus, Int) {
-        let n = Darwin.read(fd, data, length)
-        if n > 0 { return (errSecSuccess, n) }
-        if n == 0 { return (errSSLClosedGraceful, 0) }
-        if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
-            return (errSSLWouldBlock, 0)
+        var total = 0
+        while total < length {
+            let n = Darwin.read(fd, data.advanced(by: total), length - total)
+            if n > 0 {
+                total += n
+                continue
+            }
+            if n == 0 { return (errSSLClosedGraceful, total) }
+            if errno == EINTR { continue }
+            if errno == EAGAIN || errno == EWOULDBLOCK { return (errSSLWouldBlock, total) }
+            return (errSSLClosedAbort, total)
         }
-        return (errSSLClosedAbort, 0)
+        return (errSecSuccess, total)
     }
 
     fileprivate func posixWrite(_ data: UnsafeRawPointer, length: Int) -> (OSStatus, Int) {
-        let n = Darwin.write(fd, data, length)
-        if n > 0 { return (errSecSuccess, n) }
-        if n < 0, errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
-            return (errSSLWouldBlock, 0)
+        var total = 0
+        while total < length {
+            let n = Darwin.write(fd, data.advanced(by: total), length - total)
+            if n > 0 {
+                total += n
+                continue
+            }
+            if n < 0, errno == EINTR { continue }
+            if n < 0, errno == EAGAIN || errno == EWOULDBLOCK { return (errSSLWouldBlock, total) }
+            return (errSSLClosedAbort, total)
         }
-        return (errSSLClosedAbort, 0)
+        return (errSecSuccess, total)
     }
 
     private func wait(_ socketFD: Int32, events: Int16, timeout: TimeInterval? = nil) throws {

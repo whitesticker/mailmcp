@@ -63,6 +63,7 @@ private struct SettingsCommands: Commands {
 
 final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AttachmentFiles.removeLeftovers()
         MainActor.assumeIsolated {
             KeychainWrap.purgeKnownItems(vaultIDs: AppState.shared.registry.vaults.map(\.id))
         }
@@ -275,10 +276,6 @@ struct RootView: View {
         }
         .sheet(item: $appState.pendingMerge) { _ in
             MergeVaultView()
-                .environmentObject(appState)
-        }
-        .sheet(isPresented: $appState.cacheLimitPromptVisible) {
-            CacheLimitSheet()
                 .environmentObject(appState)
         }
     }

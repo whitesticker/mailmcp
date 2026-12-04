@@ -36,52 +36,46 @@ enum SafetyMode: String, Codable, CaseIterable, Identifiable {
     var allowsSend: Bool { self == .send }
 }
 
-enum CacheSyncMode: String, Codable, CaseIterable, Identifiable, Sendable {
-    case lazy
-    case rollingWindow
-    case timeWindow
-    case fullSync
+/// How much of each message a stored `.eml` holds. Ordered: a higher level contains everything a lower one does.
+enum EMLLevel: Int, Codable, Comparable, Sendable {
+    /// The complete header block, no body.
+    case headers = 1
+    /// Headers plus text and HTML parts; attachment parts are empty placeholders that record name, type and size.
+    case text = 2
+    /// The message exactly as the server sent it.
+    case full = 3
 
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .lazy: return "Lazy sync (caches what you or agents open)"
-        case .rollingWindow: return "Rolling window (latest N messages)"
-        case .timeWindow: return "Past X days"
-        case .fullSync: return "Full mailbox sync"
-        }
-    }
-
-    var isProactive: Bool {
-        self != .lazy
-    }
+    static func < (lhs: EMLLevel, rhs: EMLLevel) -> Bool { lhs.rawValue < rhs.rawValue }
 }
 
+/// Every mailbox mirrors the whole account; the scope decides how much of each message is stored (docs/sync-retention.md).
 enum AccountSyncScope: String, Codable, CaseIterable, Identifiable, Sendable {
-    case off
-    case recent
-    case days
+    case headers
+    case noAttachments
     case everything
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .off: return "Off (lazy sync only)"
-        case .recent: return "Recent X messages"
-        case .days: return "Recent X days"
+        case .headers: return "Headers only"
+        case .noAttachments: return "Everything except attachments"
         case .everything: return "Everything"
         }
     }
 
-    var mode: CacheSyncMode {
+    var level: EMLLevel {
         switch self {
-        case .off: return .lazy
-        case .recent: return .rollingWindow
-        case .days: return .timeWindow
-        case .everything: return .fullSync
+        case .headers: return .headers
+        case .noAttachments: return .text
+        case .everything: return .full
         }
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        // Values from before v3 (off, recent, days) fall back to the default; MailAccount's v3 migration resets "everything" too.
+        self = AccountSyncScope(rawValue: raw) ?? MailAccount.defaultSyncScope
     }
 }
 
@@ -119,99 +113,45 @@ enum AccountSyncSchedule: String, Codable, CaseIterable, Identifiable, Sendable 
 }
 
 struct CacheSyncPolicy: Codable, Hashable, Sendable {
-    /// Lazy sync is always on in the app; `false` is only used by tests to exercise the no-cache path.
+    /// The cache is always on in the app; `false` is only used by tests to exercise the no-cache path.
     var enabled: Bool
-    var mode: CacheSyncMode
-    var rollingCount: Int
-    var daysBack: Int
+    /// The mailbox's scope once `effective(for:)` has resolved it; the global value is only a fallback.
+    var scope: AccountSyncScope
     var cooldownSeconds: Int
-    var fullSyncBodies: Bool
     var dailyBandwidthCapMB: Int
-    /// Global cache size limit in decimal megabytes (as Finder shows sizes). 0 means no limit.
-    /// Crossing it prompts the user; nothing is deleted automatically.
-    var cacheLimitMB: Int
     var pauseAutoSyncOnBattery: Bool
+    /// Keep the stored copy of a message once the server no longer has it in any synced folder.
+    var keepRemovedMail: Bool
 
-    static let `default` = CacheSyncPolicy(
-        enabled: true,
-        mode: .lazy,
-        rollingCount: 1000,
-        daysBack: 90,
-        cooldownSeconds: 60,
-        fullSyncBodies: true,
-        dailyBandwidthCapMB: 1500,
-        cacheLimitMB: 10_000,
-        pauseAutoSyncOnBattery: true
-    )
+    static let `default` = CacheSyncPolicy()
 
     init(
         enabled: Bool = true,
-        mode: CacheSyncMode = .lazy,
-        rollingCount: Int = 1000,
-        daysBack: Int = 90,
+        scope: AccountSyncScope = MailAccount.defaultSyncScope,
         cooldownSeconds: Int = 60,
-        fullSyncBodies: Bool = true,
         dailyBandwidthCapMB: Int = 1500,
-        cacheLimitMB: Int = 10_000,
-        pauseAutoSyncOnBattery: Bool = true
+        pauseAutoSyncOnBattery: Bool = true,
+        keepRemovedMail: Bool = false
     ) {
         self.enabled = enabled
-        self.mode = mode
-        self.rollingCount = rollingCount
-        self.daysBack = daysBack
+        self.scope = scope
         self.cooldownSeconds = cooldownSeconds
-        self.fullSyncBodies = fullSyncBodies
         self.dailyBandwidthCapMB = dailyBandwidthCapMB
-        self.cacheLimitMB = cacheLimitMB
         self.pauseAutoSyncOnBattery = pauseAutoSyncOnBattery
+        self.keepRemovedMail = keepRemovedMail
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabled = true
-        mode = try container.decodeIfPresent(CacheSyncMode.self, forKey: .mode) ?? .lazy
-        rollingCount = try container.decodeIfPresent(Int.self, forKey: .rollingCount) ?? 1000
-        daysBack = try container.decodeIfPresent(Int.self, forKey: .daysBack) ?? 90
+        scope = try container.decodeIfPresent(AccountSyncScope.self, forKey: .scope) ?? MailAccount.defaultSyncScope
         cooldownSeconds = try container.decodeIfPresent(Int.self, forKey: .cooldownSeconds) ?? 60
-        fullSyncBodies = try container.decodeIfPresent(Bool.self, forKey: .fullSyncBodies) ?? true
         dailyBandwidthCapMB = try container.decodeIfPresent(Int.self, forKey: .dailyBandwidthCapMB) ?? 1500
-        let storedLimit = try container.decodeIfPresent(Int.self, forKey: .cacheLimitMB) ?? 10_000
-        // Early builds stored binary megabytes (10 GB = 10,240); map those presets to decimal.
-        let binaryPresets = [2048: 2_000, 5120: 5_000, 10_240: 10_000, 20_480: 20_000, 51_200: 50_000]
-        cacheLimitMB = binaryPresets[storedLimit] ?? storedLimit
         pauseAutoSyncOnBattery = try container.decodeIfPresent(Bool.self, forKey: .pauseAutoSyncOnBattery) ?? true
+        keepRemovedMail = try container.decodeIfPresent(Bool.self, forKey: .keepRemovedMail) ?? false
     }
 
-    var lazyEnabled: Bool { enabled }
-
-    var cacheActive: Bool { enabled || mode.isProactive }
-
-    var cacheLimitBytes: Int64? {
-        cacheLimitMB > 0 ? Int64(cacheLimitMB) * 1_000_000 : nil
-    }
-
-    /// Recent and days windows always mirror bodies; Everything mirrors them when `fullSyncBodies` is on.
-    var downloadsBodies: Bool {
-        mode == .fullSync ? fullSyncBodies : mode.isProactive
-    }
-
-    var targetLimitPerFolder: Int {
-        switch mode {
-        case .lazy:
-            return min(max(rollingCount, 50), 5_000)
-        case .rollingWindow:
-            return min(max(rollingCount, 50), 5_000)
-        case .timeWindow:
-            return 2_500
-        case .fullSync:
-            return 25_000
-        }
-    }
-
-    var cutoffDate: Date? {
-        guard mode == .timeWindow else { return nil }
-        return Date().addingTimeInterval(-Double(max(daysBack, 1)) * 86_400)
-    }
+    var cacheActive: Bool { enabled }
 
     var dailyBandwidthCapBytes: Int64 {
         Int64(max(dailyBandwidthCapMB, 100)) * 1_048_576
@@ -219,10 +159,7 @@ struct CacheSyncPolicy: Codable, Hashable, Sendable {
 
     func effective(for account: MailAccount) -> CacheSyncPolicy {
         var resolved = self
-        resolved.mode = account.syncScope.mode
-        resolved.rollingCount = account.syncRecentCount
-        resolved.daysBack = account.syncDaysBack
-        resolved.fullSyncBodies = account.fullSyncBodies
+        resolved.scope = account.syncScope
         return resolved
     }
 }
@@ -299,18 +236,15 @@ struct MailAccount: Codable, Identifiable, Hashable, Sendable {
     var lastError: String?
     var createdAt: Date
     var syncScope: AccountSyncScope
-    var syncRecentCount: Int
-    var syncDaysBack: Int
     var syncSchedule: AccountSyncSchedule
-    var fullSyncBodies: Bool
     /// Lowercased sender addresses whose remote images load without asking.
     var trustedImageSenders: [String]
     /// Bumped when default sync policy changes so older accounts can be migrated once (see docs/sync-retention.md).
     var syncPolicyVersion: Int
 
-    static let currentSyncPolicyVersion = 2
-    static let defaultSyncScope: AccountSyncScope = .recent
-    static let defaultSyncRecentCount = 1000
+    /// 4: the option lives under `syncOption`; `syncScope` holds a value 1.6 can still decode.
+    static let currentSyncPolicyVersion = 4
+    static let defaultSyncScope: AccountSyncScope = .headers
     static let defaultSyncSchedule: AccountSyncSchedule = .every30Minutes
 
     init(
@@ -323,10 +257,7 @@ struct MailAccount: Codable, Identifiable, Hashable, Sendable {
         lastError: String? = nil,
         createdAt: Date = Date(),
         syncScope: AccountSyncScope = MailAccount.defaultSyncScope,
-        syncRecentCount: Int = MailAccount.defaultSyncRecentCount,
-        syncDaysBack: Int = 90,
         syncSchedule: AccountSyncSchedule = MailAccount.defaultSyncSchedule,
-        fullSyncBodies: Bool = true,
         trustedImageSenders: [String] = []
     ) {
         self.id = id
@@ -338,16 +269,14 @@ struct MailAccount: Codable, Identifiable, Hashable, Sendable {
         self.lastError = lastError
         self.createdAt = createdAt
         self.syncScope = syncScope
-        self.syncRecentCount = syncRecentCount
-        self.syncDaysBack = syncDaysBack
         self.syncSchedule = syncSchedule
-        self.fullSyncBodies = fullSyncBodies
         self.trustedImageSenders = trustedImageSenders
         self.syncPolicyVersion = Self.currentSyncPolicyVersion
     }
 
-    private enum LegacyCodingKeys: String, CodingKey {
-        case cacheOverride
+    private enum CodingKeys: String, CodingKey {
+        case id, provider, email, displayName, oauth, imap, lastError, createdAt
+        case syncOption, syncScope, fullSyncBodies, syncSchedule, trustedImageSenders, syncPolicyVersion
     }
 
     init(from decoder: Decoder) throws {
@@ -360,31 +289,43 @@ struct MailAccount: Codable, Identifiable, Hashable, Sendable {
         imap = try container.decodeIfPresent(IMAPSettings.self, forKey: .imap)
         lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
-        if let scope = try container.decodeIfPresent(AccountSyncScope.self, forKey: .syncScope) {
+        syncSchedule = try container.decodeIfPresent(AccountSyncSchedule.self, forKey: .syncSchedule) ?? Self.defaultSyncSchedule
+        trustedImageSenders = try container.decodeIfPresent([String].self, forKey: .trustedImageSenders) ?? []
+        let version = try container.decodeIfPresent(Int.self, forKey: .syncPolicyVersion) ?? 1
+        let legacyScope = try container.decodeIfPresent(String.self, forKey: .syncScope)
+        if version >= 4, let option = try container.decodeIfPresent(AccountSyncScope.self, forKey: .syncOption) {
+            syncScope = option
+        } else if version == 3, let raw = legacyScope, let scope = AccountSyncScope(rawValue: raw), scope != .everything {
+            // Written by a v3 build before `syncOption` existed.
             syncScope = scope
         } else {
-            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
-            switch try legacy.decodeIfPresent(String.self, forKey: .cacheOverride) {
-            case "rollingWindow": syncScope = .recent
-            case "timeWindow": syncScope = .days
-            case "fullSync": syncScope = .everything
-            default: syncScope = .off
-            }
+            // Before v3, or a vault 1.6 saved again (it drops `syncOption`): every mailbox starts on Headers only.
+            syncScope = Self.defaultSyncScope
         }
-        syncRecentCount = try container.decodeIfPresent(Int.self, forKey: .syncRecentCount) ?? 500
-        syncDaysBack = try container.decodeIfPresent(Int.self, forKey: .syncDaysBack) ?? 90
-        syncSchedule = try container.decodeIfPresent(AccountSyncSchedule.self, forKey: .syncSchedule) ?? .manual
-        fullSyncBodies = try container.decodeIfPresent(Bool.self, forKey: .fullSyncBodies) ?? true
-        trustedImageSenders = try container.decodeIfPresent([String].self, forKey: .trustedImageSenders) ?? []
-        syncPolicyVersion = try container.decodeIfPresent(Int.self, forKey: .syncPolicyVersion) ?? 1
-        if syncPolicyVersion < 2 {
-            if syncScope == .off {
-                syncScope = Self.defaultSyncScope
-                syncRecentCount = Self.defaultSyncRecentCount
-                syncSchedule = Self.defaultSyncSchedule
-            }
-            syncPolicyVersion = Self.currentSyncPolicyVersion
+        if syncSchedule == .manual, version < 2 {
+            syncSchedule = Self.defaultSyncSchedule
         }
+        syncPolicyVersion = Self.currentSyncPolicyVersion
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(provider, forKey: .provider)
+        try container.encode(email, forKey: .email)
+        try container.encode(displayName, forKey: .displayName)
+        try container.encodeIfPresent(oauth, forKey: .oauth)
+        try container.encodeIfPresent(imap, forKey: .imap)
+        try container.encodeIfPresent(lastError, forKey: .lastError)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(syncScope, forKey: .syncOption)
+        // MailMCP 1.6 only decodes off/recent/days/everything here; its "everything" without bodies is the closest
+        // match to Headers only, so the same vault still opens in 1.6.
+        try container.encode("everything", forKey: .syncScope)
+        try container.encode(syncScope != .headers, forKey: .fullSyncBodies)
+        try container.encode(syncSchedule, forKey: .syncSchedule)
+        try container.encode(trustedImageSenders, forKey: .trustedImageSenders)
+        try container.encode(syncPolicyVersion, forKey: .syncPolicyVersion)
     }
 }
 

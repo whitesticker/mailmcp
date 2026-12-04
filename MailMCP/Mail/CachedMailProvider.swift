@@ -1,7 +1,10 @@
 import Foundation
+import OSLog
 
 actor MailboxSyncCoordinator {
     static let shared = MailboxSyncCoordinator()
+    /// A scheduled pass runs even with an unchanged Inbox watermark this often, to pick up changes elsewhere.
+    private static let fullPassInterval: TimeInterval = 3600
 
     private var inflightSyncs: [UUID: Task<Void, Never>] = [:]
     private var lastCooldownAt: [UUID: Date] = [:]
@@ -9,39 +12,8 @@ actor MailboxSyncCoordinator {
         inflightSyncs[accountID] != nil
     }
 
-    /// Forgets cooldowns so the next read for these accounts goes to the server (after freeing space).
-    func resetCooldowns(for accountIDs: Set<UUID>) {
-        for id in accountIDs {
-            lastCooldownAt[id] = nil
-        }
-    }
-
-    /// Messages whose bodies the policy wants mirrored but that aren't cached yet.
-    /// Recent/days windows cover the Inbox only; Everything covers the whole account.
-    static func pendingBodyIDs(
-        accountID: UUID,
-        policy: CacheSyncPolicy,
-        store: MailboxCacheStore,
-        limit: Int
-    ) -> [String] {
-        guard policy.downloadsBodies else { return [] }
-        switch policy.mode {
-        case .lazy:
-            return []
-        case .rollingWindow:
-            return store.missingBodyMessageIDs(
-                accountID: accountID, limit: limit, mailbox: "INBOX", window: policy.rollingCount
-            )
-        case .timeWindow:
-            return store.missingBodyMessageIDs(
-                accountID: accountID, limit: limit, mailbox: "INBOX", since: policy.cutoffDate
-            )
-        case .fullSync:
-            return store.missingBodyMessageIDs(accountID: accountID, limit: limit)
-        }
-    }
-
-    /// Runs a cadence-driven sync, skipping the heavy work when the server watermark is unchanged.
+    /// Runs a cadence-driven pass, skipping it when the Inbox watermark is unchanged, nothing is waiting to be
+    /// downloaded or re-stored, and the last full pass is recent.
     func scheduledSync(
         account: MailAccount,
         provider: any MailProviding,
@@ -49,16 +21,15 @@ actor MailboxSyncCoordinator {
         store: MailboxCacheStore
     ) async {
         let effectivePolicy = policy.effective(for: account)
-        guard effectivePolicy.mode.isProactive, inflightSyncs[account.id] == nil else { return }
+        guard effectivePolicy.cacheActive, inflightSyncs[account.id] == nil else { return }
 
         let previous = store.accountWatermark(accountID: account.id)
-        let bodiesPending = !Self.pendingBodyIDs(
-            accountID: account.id, policy: effectivePolicy, store: store, limit: 1
-        ).isEmpty
-        if previous.lastSyncedAt != nil, !bodiesPending,
+        let contentPending = store.hasPendingContent(accountID: account.id, level: effectivePolicy.scope.level)
+        if let lastSynced = previous.lastSyncedAt, Date().timeIntervalSince(lastSynced) < Self.fullPassInterval,
+           !contentPending,
            let current = try? await provider.fetchWatermark(),
            let known = previous.watermark, known == current {
-            store.saveAccountWatermark(accountID: account.id, watermark: current, checkedAt: Date(), syncedAt: Date())
+            store.saveAccountWatermark(accountID: account.id, watermark: current, checkedAt: Date())
             if store === MailboxCacheStore.shared {
                 Task { @MainActor in AppState.shared.cacheRevision &+= 1 }
             }
@@ -105,7 +76,7 @@ actor MailboxSyncCoordinator {
         }
         Task { @MainActor in
             AppState.shared.setAccountSyncing(accountID, isSyncing: false)
-            AppState.shared.setAccountSyncProgress(accountID, message: "Sync paused")
+            AppState.shared.setAccountSyncIssue(accountID, "Sync paused. Sync Now resumes where it left off.")
         }
     }
 
@@ -117,7 +88,7 @@ actor MailboxSyncCoordinator {
         watermark: String? = nil
     ) {
         let effectivePolicy = policy.effective(for: account)
-        guard effectivePolicy.mode.isProactive else { return }
+        guard effectivePolicy.cacheActive, provider is any MailMirrorSource else { return }
         if inflightSyncs[account.id] != nil { return }
 
         let notifyUI = store === MailboxCacheStore.shared
@@ -151,6 +122,7 @@ actor MailboxSyncCoordinator {
             return
         }
         let effectivePolicy = policy.effective(for: account)
+        guard effectivePolicy.cacheActive else { return }
         let notifyUI = store === MailboxCacheStore.shared
         if notifyUI {
             await MainActor.run {
@@ -187,13 +159,28 @@ actor MailboxSyncCoordinator {
         }
     }
 
-    private static func reportProgress(_ accountID: UUID, _ message: String?, notifyUI: Bool) {
+    private static let log = Logger(subsystem: "com.mailmcp.app", category: "sync")
+
+    private static func reportProgress(_ accountID: UUID, _ message: String?, fraction: Double? = nil, notifyUI: Bool) {
         guard notifyUI else { return }
         Task { @MainActor in
-            AppState.shared.setAccountSyncProgress(accountID, message: message)
+            AppState.shared.setAccountSyncProgress(accountID, message: message, fraction: fraction)
         }
     }
 
+    /// Why the last pass stopped short (nil after a complete one). Stays on the mailbox's status line after the pass ends.
+    private static func reportOutcome(_ account: MailAccount, issue: String?, step: String? = nil, notifyUI: Bool) {
+        if let issue {
+            log.error("Sync of \(account.id.uuidString, privacy: .public) stopped at \(step ?? "start", privacy: .public): \(issue, privacy: .public)")
+        }
+        guard notifyUI else { return }
+        Task { @MainActor in
+            AppState.shared.setAccountSyncIssue(account.id, issue)
+        }
+    }
+
+    /// One mirror pass (docs/sync-retention.md, v3): every folder's listing, server deletions and flag changes,
+    /// content up to the mailbox's sync option, then local re-storing of mail above it and orphan cleanup.
     private static func performSync(
         account: MailAccount,
         provider: any MailProviding,
@@ -202,129 +189,54 @@ actor MailboxSyncCoordinator {
         knownWatermark: String?,
         notifyUI: Bool
     ) async {
+        let capMessage = "Paused at daily safety cap (\(policy.dailyBandwidthCapMB) MB)"
+        guard let source = provider as? any MailMirrorSource else {
+            reportProgress(account.id, nil, notifyUI: notifyUI)
+            return
+        }
         if store.dailyBandwidthBytes(accountID: account.id) >= policy.dailyBandwidthCapBytes {
-            reportProgress(
-                account.id,
-                "Paused at daily safety cap (\(policy.dailyBandwidthCapMB) MB)",
-                notifyUI: notifyUI
-            )
+            reportOutcome(account, issue: capMessage, notifyUI: notifyUI)
             return
         }
 
-        reportProgress(account.id, "Checking folders…", notifyUI: notifyUI)
         let watermark: String?
         if let knownWatermark {
             watermark = knownWatermark
         } else {
             watermark = try? await provider.fetchWatermark()
         }
-
-        let folders = (try? await provider.listFolders(includeCounts: false)) ?? []
-        if !folders.isEmpty {
-            store.saveFolders(folders, accountID: account.id)
-        }
-
-        let requestedTokens = policy.mode == .fullSync
-            ? ["inbox", "all", "sent", "archive", "spam", "trash"]
-            : ["inbox"]
-        let resolved = (try? await provider.resolveMailboxes(requestedTokens)) ?? []
-        var seenFolders = Set<String>()
-        var targetFolders: [String] = []
-        for name in resolved.map(\.name) where !name.isEmpty {
-            if seenFolders.insert(name.lowercased()).inserted {
-                targetFolders.append(name)
-            }
-        }
-        if targetFolders.isEmpty {
-            targetFolders = ["INBOX"]
-        }
-
-        let limitPerFolder = policy.targetLimitPerFolder
-        let afterDate = policy.cutoffDate
-
-        for folderName in targetFolders {
-            if Task.isCancelled { return }
-            if store.dailyBandwidthBytes(accountID: account.id) >= policy.dailyBandwidthCapBytes {
-                reportProgress(
-                    account.id,
-                    "Paused at daily safety cap (\(policy.dailyBandwidthCapMB) MB)",
-                    notifyUI: notifyUI
-                )
-                return
-            }
-            reportProgress(account.id, "Syncing titles in \(folderName)…", notifyUI: notifyUI)
-            let spec = FolderSearchSpec(
-                query: "",
-                mailboxes: [folderName],
-                after: afterDate,
-                before: nil,
-                limit: limitPerFolder
-            )
-            guard let summaries = try? await provider.searchFoldered(spec) else { continue }
-            store.saveSummaries(summaries)
-            store.addBandwidthUsage(accountID: account.id, bytes: Int64(summaries.count) * 600)
-            let oldest = summaries.compactMap(\.date).min() ?? afterDate
-            let isFullySynced = policy.mode == .fullSync || summaries.count < limitPerFolder
-            store.updateFolderSyncState(
-                accountID: account.id,
-                folderName: folderName,
-                watermark: watermark,
-                syncedCount: summaries.count,
-                oldestSyncedAt: oldest,
-                isFullySynced: isFullySynced
-            )
-        }
-
-        store.saveAccountWatermark(
-            accountID: account.id,
-            watermark: watermark,
-            checkedAt: Date(),
-            syncedAt: Date()
+        log.notice("Sync of \(account.id.uuidString, privacy: .public) started (\(policy.scope.rawValue, privacy: .public))")
+        let context = MirrorContext(
+            account: account,
+            level: policy.scope.level,
+            store: store,
+            bandwidthCapBytes: policy.dailyBandwidthCapBytes,
+            progress: { message, fraction in reportProgress(account.id, message, fraction: fraction, notifyUI: notifyUI) }
         )
-
-        // Phase 2: body download for the policy's window (text/HTML only, never attachments)
-        if policy.downloadsBodies {
-            let batchSize = account.provider == .gmail ? 10 : 25
-            let pauseNs: UInt64 = account.provider == .gmail ? 2_000_000_000 : 150_000_000
-            var attemptedInRun = Set<String>()
-
-            while !Task.isCancelled {
-                if store.dailyBandwidthBytes(accountID: account.id) >= policy.dailyBandwidthCapBytes {
-                    reportProgress(
-                        account.id,
-                        "Paused at daily safety cap (\(policy.dailyBandwidthCapMB) MB)",
-                        notifyUI: notifyUI
-                    )
-                    return
-                }
-                let candidates = pendingBodyIDs(
-                    accountID: account.id, policy: policy, store: store, limit: batchSize * 2
-                )
-                .filter { !attemptedInRun.contains($0) }
-                let batch = Array(candidates.prefix(batchSize))
-                guard !batch.isEmpty else { break }
-                for id in batch { attemptedInRun.insert(id) }
-
-                reportProgress(
-                    account.id,
-                    "Downloading message bodies (\(attemptedInRun.count) so far)…",
-                    notifyUI: notifyUI
-                )
-
-                guard let fetched = try? await provider.fetchMessagesLightweight(ids: batch),
-                      !fetched.messages.isEmpty else {
-                    break
-                }
-                store.saveMessages(fetched.messages)
-                store.addBandwidthUsage(accountID: account.id, bytes: max(fetched.bytesDownloaded, Int64(fetched.messages.count) * 1024))
-
-                if notifyUI {
-                    try? await Task.sleep(nanoseconds: pauseNs)
-                }
+        let complete: Bool
+        do {
+            complete = try await source.mirror(context)
+        } catch {
+            if !Task.isCancelled {
+                reportOutcome(account, issue: "Sync stopped: \(error.localizedDescription)", step: context.lastProgress, notifyUI: notifyUI)
             }
+            return
         }
-
+        guard complete, !Task.isCancelled else {
+            if context.overBandwidthCap {
+                reportOutcome(account, issue: capMessage, step: context.lastProgress, notifyUI: notifyUI)
+            } else {
+                log.notice("Sync of \(account.id.uuidString, privacy: .public) cancelled at \(context.lastProgress ?? "start", privacy: .public)")
+            }
+            return
+        }
+        context.progress("Tidying up…", fraction: 1)
+        MailMirror.downgrade(context)
+        store.removeOrphanContents(accountID: account.id, keepRemoved: policy.keepRemovedMail)
+        store.saveAccountWatermark(accountID: account.id, watermark: watermark, checkedAt: Date(), syncedAt: Date())
         reportProgress(account.id, nil, notifyUI: notifyUI)
+        reportOutcome(account, issue: nil, notifyUI: notifyUI)
+        log.notice("Sync of \(account.id.uuidString, privacy: .public) complete")
     }
 }
 
@@ -351,7 +263,7 @@ final class CachedMailProvider: MailProviding, @unchecked Sendable {
 
     /// Manual-schedule mailboxes only sync when the user presses Sync now.
     private var autoSyncAllowed: Bool {
-        policy.mode.isProactive && account.syncSchedule != .manual
+        policy.cacheActive && account.syncSchedule != .manual
     }
 
     func testConnection() async throws -> String {
@@ -440,99 +352,67 @@ final class CachedMailProvider: MailProviding, @unchecked Sendable {
         }
 
         let boxes = request.mailboxes.isEmpty ? ["INBOX"] : request.mailboxes
-        let isProactiveCovered = policy.mode.isProactive && store.canSatisfyFromCache(
+        let removedBoxes = boxes.filter { $0.caseInsensitiveCompare(MailboxCacheStore.removedFolder) == .orderedSame }
+        if !removedBoxes.isEmpty {
+            let kept = localSearch(request, boxes: [MailboxCacheStore.removedFolder])
+            let serverBoxes = boxes.filter { !removedBoxes.contains($0) }
+            guard !serverBoxes.isEmpty else { return kept }
+            var serverRequest = request
+            serverRequest.mailboxes = serverBoxes
+            let listed = try await searchFoldered(serverRequest)
+            let merged = (listed + kept).sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
+            return Array(merged.prefix(max(request.limit, 1)))
+        }
+        let canServeLocally = store.canSatisfyFromCache(
             accountID: account.id,
             mailboxes: boxes,
             query: request.query,
             after: request.after,
-            before: request.before,
-            policy: policy
+            before: request.before
         )
-        let isLazyQueryCovered = policy.lazyEnabled
-            && !IMAPSearchQuery.looksLikeGmailRaw(request.query)
-            && store.hasLazyQueryCached(accountID: account.id, request: request)
-        let canServeLocally = isProactiveCovered || isLazyQueryCovered
-
         let inCooldown = await coordinator.isInCooldown(
             accountID: account.id,
             cooldownSeconds: policy.cooldownSeconds,
             store: store
         )
 
-        // Step 1: Within 1-minute cooldown and cache covers this folder/query -> 100% local (0 network calls)
+        // Step 1: within the cooldown and the mirror covers these folders -> local only (no network)
         if inCooldown && canServeLocally {
-            return store.search(
-                accountID: account.id,
-                mailboxes: boxes,
-                query: request.query,
-                after: request.after,
-                before: request.before,
-                limit: request.limit
-            )
+            return localSearch(request, boxes: boxes)
         }
 
-        // Step 2: Cooldown expired -> Check lightweight server watermark before searching
+        // Step 2: cooldown expired -> check the lightweight server watermark before searching
         if canServeLocally {
             let previousWatermark = store.accountWatermark(accountID: account.id).watermark
             if let currentWatermark = try? await base.fetchWatermark() {
                 if let previousWatermark, previousWatermark == currentWatermark {
-                    // No new messages on server -> set 1-minute cooldown and serve locally
-                    await coordinator.recordCooldown(
-                        accountID: account.id,
-                        watermark: currentWatermark,
-                        synced: false,
-                        store: store
-                    )
-                    return store.search(
-                        accountID: account.id,
-                        mailboxes: boxes,
-                        query: request.query,
-                        after: request.after,
-                        before: request.before,
-                        limit: request.limit
-                    )
-                } else {
-                    // New messages arrived -> serve via server call, write-through to cache, enforce 1-min cooldown
-                    let serverHits = try await base.searchFoldered(request)
-                    store.saveSummaries(serverHits)
-                    store.addBandwidthUsage(accountID: account.id, bytes: Int64(serverHits.count) * 600)
-                    if policy.lazyEnabled {
-                        store.recordLazyQuery(accountID: account.id, request: request, watermark: currentWatermark)
-                    }
-                    await coordinator.recordCooldown(
-                        accountID: account.id,
-                        watermark: currentWatermark,
-                        synced: !policy.mode.isProactive,
-                        store: store
-                    )
-                    if autoSyncAllowed {
-                        await coordinator.triggerBackgroundSync(
-                            account: account,
-                            provider: base,
-                            policy: policy,
-                            store: store,
-                            watermark: currentWatermark
-                        )
-                    }
-                    return serverHits
+                    await coordinator.recordCooldown(accountID: account.id, watermark: currentWatermark, store: store)
+                    return localSearch(request, boxes: boxes)
                 }
+                // New mail arrived -> answer from the server, write through, and start a mirror pass
+                let serverHits = try await base.searchFoldered(request)
+                store.saveSummaries(serverHits)
+                store.addBandwidthUsage(accountID: account.id, bytes: Int64(serverHits.count) * 600)
+                await coordinator.recordCooldown(accountID: account.id, watermark: currentWatermark, store: store)
+                if autoSyncAllowed {
+                    await coordinator.triggerBackgroundSync(
+                        account: account,
+                        provider: base,
+                        policy: policy,
+                        store: store,
+                        watermark: currentWatermark
+                    )
+                }
+                return serverHits
             }
         }
 
-        // Step 3: Cache miss (new query in Lazy mode, or proactive cache not yet warm) -> use server & write-through
+        // Step 3: the mirror doesn't cover these folders yet -> server, with write-through
         let serverHits = try await base.searchFoldered(request)
         store.saveSummaries(serverHits)
         store.addBandwidthUsage(accountID: account.id, bytes: Int64(serverHits.count) * 600)
         let watermark = try? await base.fetchWatermark()
-        if policy.lazyEnabled {
-            store.recordLazyQuery(accountID: account.id, request: request, watermark: watermark)
-        }
-        await coordinator.recordCooldown(
-            accountID: account.id,
-            watermark: watermark,
-            synced: !policy.mode.isProactive,
-            store: store
-        )
+        await coordinator.recordCooldown(accountID: account.id, watermark: watermark, store: store)
         if autoSyncAllowed {
             await coordinator.triggerBackgroundSync(
                 account: account,
@@ -543,6 +423,17 @@ final class CachedMailProvider: MailProviding, @unchecked Sendable {
             )
         }
         return serverHits
+    }
+
+    private func localSearch(_ request: FolderSearchSpec, boxes: [String]) -> [MailSummary] {
+        store.search(
+            accountID: account.id,
+            mailboxes: boxes,
+            query: request.query,
+            after: request.after,
+            before: request.before,
+            limit: request.limit
+        )
     }
 
     func search(query: String, limit: Int) async throws -> [MailSummary] {
@@ -584,17 +475,39 @@ final class CachedMailProvider: MailProviding, @unchecked Sendable {
         return try await base.messageCount(query: query)
     }
 
+    /// From the local `.eml` when it holds the text; otherwise the full source is fetched and kept (opened mail
+    /// stays complete whatever the sync option).
     func getMessage(id: String) async throws -> MailMessage {
-        if policy.cacheActive, let cached = store.getMessage(accountID: account.id, id: id) {
+        guard policy.cacheActive else {
+            return try await base.getMessage(id: id)
+        }
+        if let cached = store.getMessage(accountID: account.id, id: id) {
             return cached
         }
-        let fresh = try await base.getMessage(id: id)
-        if policy.cacheActive {
-            store.saveMessage(fresh)
-            let bytes = Int64(fresh.body.utf8.count + (fresh.bodyHTML?.utf8.count ?? 0) + 1024)
-            store.addBandwidthUsage(accountID: account.id, bytes: bytes)
+        if MailboxCacheStore.isRemovedID(id) {
+            throw MailMCPError.provider("The kept copy of this message is no longer stored")
         }
+        if (try? await fetchAndPin(id: id)) != nil, let message = store.getMessage(accountID: account.id, id: id) {
+            return message
+        }
+        let fresh = try await base.getMessage(id: id)
+        store.saveMessage(fresh)
+        let bytes = Int64(fresh.body.utf8.count + (fresh.bodyHTML?.utf8.count ?? 0) + 1024)
+        store.addBandwidthUsage(accountID: account.id, bytes: bytes)
         return fresh
+    }
+
+    /// Downloads a listed message's complete source and stores it pinned at Everything.
+    @discardableResult
+    private func fetchAndPin(id: String) async throws -> Data {
+        guard let source = base as? any MailMirrorSource,
+              let key = store.contentKey(accountID: account.id, id: id) else {
+            throw MailMCPError.provider("Message \(id) is not listed in the cache")
+        }
+        let raw = try await source.fetchRaw(id: id)
+        store.addBandwidthUsage(accountID: account.id, bytes: Int64(raw.count))
+        store.saveContent(accountID: account.id, contentKey: key, eml: raw, level: .full, rawSize: raw.count, pinned: true)
+        return raw
     }
 
     func fetchMessagesLightweight(ids: [String]) async throws -> (messages: [MailMessage], bytesDownloaded: Int64) {
@@ -627,19 +540,60 @@ final class CachedMailProvider: MailProviding, @unchecked Sendable {
     func getThread(id: String, limit: Int) async throws -> [MailMessage] {
         let messages = try await base.getThread(id: id, limit: limit)
         if policy.cacheActive {
-            for message in messages {
-                store.saveMessage(message)
-            }
+            store.saveMessages(messages)
         }
         return messages
     }
 
-    /// Attachments are never cached; every request goes to the server.
+    /// From the local `.eml` when it holds the attachment (Everything, or an opened message); otherwise from the server.
     func getAttachment(messageID: String, attachmentID: String) async throws -> MailAttachmentData {
-        try await base.getAttachment(messageID: messageID, attachmentID: attachmentID)
+        guard let part = try await attachmentBytes(messageID: messageID, attachmentID: attachmentID) else {
+            return try await base.getAttachment(messageID: messageID, attachmentID: attachmentID)
+        }
+        return MailAttachmentData(meta: part.meta, dataBase64: part.data.base64EncodedString())
     }
 
+    /// An attachment's decoded bytes from the stored message source, downloading the whole message first when
+    /// only part of it is stored. Nil when the provider must serve it instead.
+    func attachmentBytes(messageID: String, attachmentID: String) async throws -> (meta: MailAttachmentMeta, data: Data)? {
+        if MailboxCacheStore.isRemovedID(messageID) {
+            let section = attachmentID.hasPrefix("imap:") ? String(attachmentID.dropFirst("imap:".count)) : attachmentID
+            guard let part = storedAttachment(messageID: messageID, section: section) else {
+                throw MailMCPError.provider("This attachment wasn't stored before the message was removed from the server")
+            }
+            return part
+        }
+        guard policy.cacheActive, attachmentID.hasPrefix("imap:") else { return nil }
+        let section = String(attachmentID.dropFirst("imap:".count))
+        if let part = storedAttachment(messageID: messageID, section: section) {
+            return part
+        }
+        // The whole message once, as Apple Mail does: its other attachments are then local too, and the download
+        // doesn't queue behind the reader's other server requests the way a single-part fetch does.
+        if let raw = try? await fetchAndPin(id: messageID) {
+            return MIMEParser.partData(raw: raw, section: section)
+        }
+        return nil
+    }
+
+    private func storedAttachment(messageID: String, section: String) -> (meta: MailAttachmentMeta, data: Data)? {
+        guard let stored = store.storedEML(accountID: account.id, id: messageID), stored.level == .full else { return nil }
+        return MIMEParser.partData(raw: stored.data, section: section)
+    }
+
+    /// Kept copies of removed mail exist only here: read state changes locally, and trash or archive deletes the copy.
     func modify(id: String, action: MailModifyAction, label: String?) async throws {
+        if MailboxCacheStore.isRemovedID(id) {
+            switch action {
+            case .markRead, .markUnread:
+                store.applyModify(accountID: account.id, id: id, action: action, label: label)
+            case .trash, .archive:
+                store.deleteRemoved(accountID: account.id, id: id)
+            case .addLabel, .removeLabel:
+                throw MailMCPError.provider("Labels can't be changed on a message that was removed from the server")
+            }
+            return
+        }
         try await base.modify(id: id, action: action, label: label)
         if policy.cacheActive {
             store.applyModify(accountID: account.id, id: id, action: action, label: label)
@@ -673,6 +627,9 @@ final class CachedMailProvider: MailProviding, @unchecked Sendable {
     }
 
     func fileMessage(id: String, folder: String?, addLabels: [String], removeLabels: [String]) async throws {
+        if MailboxCacheStore.isRemovedID(id) {
+            throw MailMCPError.provider("A message removed from the server can't be filed back into a server folder")
+        }
         try await base.fileMessage(id: id, folder: folder, addLabels: addLabels, removeLabels: removeLabels)
         if policy.cacheActive {
             store.applyFileMessage(accountID: account.id, id: id, folder: folder, addLabels: addLabels, removeLabels: removeLabels)
@@ -690,7 +647,7 @@ final class CachedMailProvider: MailProviding, @unchecked Sendable {
         return count
     }
 
-    /// Moved IMAP mail gets new UIDs in its destination; a sync lists it there under ids that open it.
+    /// Moved IMAP mail gets new UIDs in its destination; a pass lists it there under ids that open it.
     private func syncAfterMove() async {
         await coordinator.resetCooldown(accountID: account.id)
         store.invalidateLazyQueries(accountID: account.id)

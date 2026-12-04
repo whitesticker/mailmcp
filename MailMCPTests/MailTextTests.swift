@@ -126,7 +126,7 @@ final class MailTextTests: XCTestCase {
 
     private func column(_ sql: String, in dir: URL) -> String? {
         var db: OpaquePointer?
-        sqlite3_open_v2(dir.appendingPathComponent("envelope-index.sqlite").path, &db, SQLITE_OPEN_READONLY, nil)
+        sqlite3_open_v2(dir.appendingPathComponent("mail-index.sqlite").path, &db, SQLITE_OPEN_READONLY, nil)
         defer { sqlite3_close(db) }
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
@@ -151,32 +151,50 @@ final class MailTextTests: XCTestCase {
         XCTAssertEqual(column("SELECT snippet FROM messages WHERE message_id = '\(imapID)';", in: dir), "Newsletter · Weekly Team Digest")
     }
 
-    func testBackfillRebuildsLegacyBodiesAndPreviews() throws {
+    func testOlderSchemaAndLegacyCacheAreWiped() throws {
         let (store, dir) = makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }
         let account = MailAccount(provider: .imap, email: "b@example.com")
         let imapID = MessageLocator.imap(folder: "INBOX", uid: "9").wire
         store.saveMessage(message(imapID, account: account, body: "Hi", html: newsletterHTML))
+        let stored = try XCTUnwrap(store.getMessage(accountID: account.id, id: imapID))
+        XCTAssertEqual(stored.body, "Hi")
+        XCTAssertEqual(stored.bodyHTML, newsletterHTML)
+        XCTAssertGreaterThan(store.stats().emlBytes, 0)
         store.close()
 
-        let legacy = "--> table { border-collapse: separate; } 96 Newsletter · Weekly Team Digest"
         var db: OpaquePointer?
-        sqlite3_open_v2(dir.appendingPathComponent("envelope-index.sqlite").path, &db, SQLITE_OPEN_READWRITE, nil)
-        sqlite3_exec(db, """
-        UPDATE message_bodies SET body_text = '\(legacy)';
-        UPDATE messages SET snippet = '\(legacy)';
-        PRAGMA user_version = 3;
-        """, nil, nil, nil)
+        sqlite3_open_v2(dir.appendingPathComponent("mail-index.sqlite").path, &db, SQLITE_OPEN_READWRITE, nil)
+        sqlite3_exec(db, "PRAGMA user_version = 5;", nil, nil, nil)
+        sqlite3_close(db)
+        let legacy = dir.appendingPathComponent("envelope-index.sqlite")
+        try Data("old".utf8).write(to: legacy)
+
+        let reopened = MailboxCacheStore(directoryURL: dir)
+        defer { reopened.close() }
+        XCTAssertNil(reopened.getMessage(accountID: account.id, id: imapID))
+        XCTAssertEqual(reopened.stats().emlBytes, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+        XCTAssertEqual(column("PRAGMA user_version;", in: dir), "11")
+    }
+
+    func testVersion10IndexUpgradesInPlace() throws {
+        let (store, dir) = makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let account = MailAccount(provider: .imap, email: "c@example.com")
+        let imapID = MessageLocator.imap(folder: "INBOX", uid: "4").wire
+        store.saveMessage(message(imapID, account: account, body: "Kept", html: nil))
+        store.close()
+
+        var db: OpaquePointer?
+        sqlite3_open_v2(dir.appendingPathComponent("mail-index.sqlite").path, &db, SQLITE_OPEN_READWRITE, nil)
+        sqlite3_exec(db, "CREATE TABLE contents_v10 AS SELECT account_id, content_key, level, eml_path, eml_bytes, raw_size, body_text, pinned, updated_at FROM contents; DROP TABLE contents; ALTER TABLE contents_v10 RENAME TO contents; PRAGMA user_version = 10;", nil, nil, nil)
         sqlite3_close(db)
 
         let reopened = MailboxCacheStore(directoryURL: dir)
         defer { reopened.close() }
-        reopened.backfillPreviewsIfNeeded()
-
-        let body = try XCTUnwrap(reopened.getMessage(accountID: account.id, id: imapID)?.body)
-        XCTAssertTrue(body.hasPrefix("Newsletter · Weekly Team Digest\n\nWeekly Team Digest is ready"))
-        XCTAssertEqual(column("SELECT snippet FROM messages WHERE message_id = '\(imapID)';", in: dir), "Newsletter · Weekly Team Digest")
-        XCTAssertEqual(column("PRAGMA user_version;", in: dir), "5")
+        XCTAssertEqual(reopened.getMessage(accountID: account.id, id: imapID)?.body, "Kept")
+        XCTAssertEqual(column("PRAGMA user_version;", in: dir), "11")
     }
 
     // MARK: - Quoted history

@@ -77,6 +77,14 @@ final class VaultTests: XCTestCase {
         XCTAssertFalse(IMAPSearchQuery.looksLikeGmailRaw("from:shop.example.com"))
     }
 
+    func testSearchCriteriaAlternativesAndExclusions() {
+        XCTAssertEqual(
+            IMAPSearchQuery.uidSearchCriteria(from: #"from:a@b.com (flight trip journey) "booking ref" -draft"#),
+            #"FROM "a@b.com" OR TEXT "flight" OR TEXT "trip" TEXT "journey" TEXT "booking ref" NOT TEXT "draft""#
+        )
+        XCTAssertEqual(IMAPSearchQuery.uidSearchCriteria(from: "invoice OR receipt"), #"OR TEXT "invoice" TEXT "receipt""#)
+    }
+
     func testGmailRawUnlabeledSearch() {
         XCTAssertTrue(IMAPSearchQuery.looksLikeGmailRaw("has:nouserlabels"))
         XCTAssertTrue(IMAPSearchQuery.looksLikeGmailRaw("has:nouserlabels -in:sent -in:inbox"))
@@ -259,6 +267,24 @@ final class VaultTests: XCTestCase {
         let drafts = IMAPAccountImporter.parse(text)
         XCTAssertEqual(drafts.map(\.email), ["already@gmail.com", "new.one@gmail.com"])
         XCTAssertEqual(drafts.map(\.password), ["aaaa bbbb cccc dddd", "eeee ffff gggg hhhh"])
+    }
+
+    func testAppPasswordExportImportsBackUnchanged() throws {
+        let gmail = try IMAPAccountImporter.account(from: IMAPImportDraft(email: "me@gmail.com", password: "abcd efgh, ijkl", nickname: "", username: ""))
+        let custom = MailAccount(
+            provider: .imap, email: "work@corp.example", displayName: "Work, main",
+            imap: IMAPSettings(imapHost: "mail.corp.example", imapPort: 143, imapStartTLS: true, smtpHost: "out.corp.example", smtpPort: 587, smtpStartTLS: true, username: "jdoe", password: "p@ss:word")
+        )
+        let oauth = MailAccount(provider: .gmail, email: "oauth@gmail.com", displayName: "oauth@gmail.com")
+        let text = IMAPAccountExporter.export([gmail, custom, oauth])
+        XCTAssertFalse(text.contains("oauth@gmail.com"), "OAuth mailboxes have no app password")
+
+        let imported = try IMAPAccountImporter.parse(text).map(IMAPAccountImporter.account(from:))
+        XCTAssertEqual(imported.map(\.email), ["me@gmail.com", "work@corp.example"])
+        XCTAssertEqual(imported[0].imap, gmail.imap)
+        XCTAssertEqual(imported[0].displayName, "me")
+        XCTAssertEqual(imported[1].imap, custom.imap)
+        XCTAssertEqual(imported[1].displayName, "Work, main")
     }
 
     func testToolHistoryAggregateCountsAgentsAndKinds() {

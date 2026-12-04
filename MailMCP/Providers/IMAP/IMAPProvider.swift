@@ -1,9 +1,17 @@
 import Foundation
 import SwiftMail
 
-struct IMAPProvider: MailProviding {
+struct IMAPProvider: MailProviding, MailMirrorSource {
     let account: MailAccount
     let settings: IMAPSettings
+
+    func mirror(_ context: MirrorContext) async throws -> Bool {
+        try await IMAPMirrorSource(account: account, settings: settings).mirror(context)
+    }
+
+    func fetchRaw(id: String) async throws -> Data {
+        try await IMAPMirrorSource(account: account, settings: settings).fetchRaw(id: id)
+    }
 
     func testConnection() async throws -> String {
         try await withServer { server in
@@ -144,7 +152,7 @@ struct IMAPProvider: MailProviding {
         try await withServer { server in
             try? await server.listSpecialUseMailboxes()
             let uid = try await selectForLocator(server, id)
-            let folder = MessageLocator.parse(id).imapFolder ?? "INBOX"
+            let folder = try await loadedFolder(server, id)
             return try await loadMessage(server: server, uid: uid, mailbox: folder)
         }
     }
@@ -326,7 +334,7 @@ struct IMAPProvider: MailProviding {
                 root = MessageID(raw)?.description ?? raw
             } else {
                 let uid = try await selectForLocator(server, id)
-                let folder = locator.imapFolder ?? "INBOX"
+                let folder = try await loadedFolder(server, id)
                 seed = (uid, folder)
                 let info = try await server.fetchMessageInfo(for: uid, options: .envelope, headerFields: Self.threadingHeaders)
                 guard let key = info.flatMap(Self.threadKey) else {
@@ -691,6 +699,10 @@ struct IMAPProvider: MailProviding {
 
     private func selectForLocator(_ server: IMAPServer, _ raw: String) async throws -> UID {
         let locator = MessageLocator.parse(raw)
+        if let uid = locator.allMailUID {
+            try await server.selectMailbox(try await allMailFolder(server))
+            return UID(uid)
+        }
         if case .draft = locator {
             try await server.selectMailbox(try await specialFolder(server, .drafts))
             return try Self.uid(from: locator.nativeID)
@@ -716,6 +728,19 @@ struct IMAPProvider: MailProviding {
             }
         }
         throw lastError
+    }
+
+    private func allMailFolder(_ server: IMAPServer) async throws -> String {
+        let name = try await Self.resolveSourceMailbox(server, "all")
+        guard name != "all" else { throw MailMCPError.provider("This account has no All Mail folder.") }
+        return name
+    }
+
+    /// The folder a message selected by `selectForLocator` is in, for building the id of what is loaded from it.
+    private func loadedFolder(_ server: IMAPServer, _ raw: String) async throws -> String {
+        let locator = MessageLocator.parse(raw)
+        if locator.allMailUID != nil { return try await allMailFolder(server) }
+        return locator.imapFolder ?? "INBOX"
     }
 
     private func uniqueNames(_ names: [String]) -> [String] {

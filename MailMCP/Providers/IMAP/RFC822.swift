@@ -26,20 +26,76 @@ enum RFC822 {
 
     static func date(from value: String?) -> Date? {
         guard let value, !value.isEmpty else { return nil }
+        var cleaned = value.replacingOccurrences(of: #"\([^)]*\)"#, with: "", options: .regularExpression)
+        cleaned = cleaned.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
         let formats = [
-            "EEE, dd MMM yyyy HH:mm:ss Z",
-            "dd MMM yyyy HH:mm:ss Z",
-            "EEE, dd MMM yyyy HH:mm:ss zzz"
+            "EEE, d MMM yyyy HH:mm:ss Z",
+            "d MMM yyyy HH:mm:ss Z",
+            "EEE, d MMM yyyy HH:mm Z",
+            "d MMM yyyy HH:mm Z",
+            "EEE, d MMM yyyy HH:mm:ss zzz",
+            "d MMM yyyy HH:mm:ss zzz",
+            "EEE, d MMM yy HH:mm:ss Z",
+            // IMAP INTERNALDATE, e.g. "17-Jul-1996 02:44:25 -0700"
+            "d-MMM-yyyy HH:mm:ss Z"
         ]
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         for format in formats {
             formatter.dateFormat = format
-            if let date = formatter.date(from: value) {
+            if let date = formatter.date(from: cleaned) {
                 return date
             }
         }
         return nil
+    }
+
+    /// Splits an address list on commas outside quotes, angle brackets and comments.
+    static func addressList(_ value: String?) -> [String] {
+        guard let value, !value.isEmpty else { return [] }
+        var result: [String] = []
+        var current = ""
+        var inQuotes = false
+        var angleDepth = 0
+        var commentDepth = 0
+        var previous: Character?
+        for character in value {
+            switch character {
+            case "\"" where previous != "\\": inQuotes.toggle()
+            case "<" where !inQuotes: angleDepth += 1
+            case ">" where !inQuotes: angleDepth = max(angleDepth - 1, 0)
+            case "(" where !inQuotes: commentDepth += 1
+            case ")" where !inQuotes: commentDepth = max(commentDepth - 1, 0)
+            default: break
+            }
+            if character == ",", !inQuotes, angleDepth == 0, commentDepth == 0 {
+                result.append(current)
+                current = ""
+            } else {
+                current.append(character)
+            }
+            previous = character
+        }
+        result.append(current)
+        return result.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    /// The first `<...>` token of a Message-ID, In-Reply-To or References value.
+    static func firstMessageID(_ value: String?) -> String? {
+        messageIDs(value).first
+    }
+
+    static func messageIDs(_ value: String?) -> [String] {
+        guard let value else { return [] }
+        var ids: [String] = []
+        var cursor = value.startIndex
+        while let open = value[cursor...].firstIndex(of: "<"),
+              let close = value[open...].firstIndex(of: ">") {
+            ids.append(String(value[open...close]))
+            cursor = value.index(after: close)
+        }
+        return ids
     }
 
     static func makeMessage(
@@ -102,16 +158,117 @@ enum MIMEParser {
         var text = ""
         var html: String?
         var attachments: [MailAttachmentMeta] = []
+        /// Attachment ids whose bytes were left out of the stored file (placeholders).
+        var omitted: Set<String> = []
+    }
+
+    private static let omittedHeaderKey = EML.omittedPartHeader.lowercased()
+
+    /// Ids of attachments a stored file holds only as placeholders.
+    static func omittedAttachmentIDs(raw: Data) -> Set<String> {
+        guard raw.range(of: Data(EML.omittedPartHeader.utf8)) != nil else { return [] }
+        let split = splitHeadersAndBody(normalizedWireString(raw), trimLeading: false)
+        var collector = Collector()
+        walk(headers: split.headers, body: split.body, section: [], into: &collector)
+        return collector.omitted
+    }
+
+    /// The message with the leaves at `sections` (as in "imap:2.1" without the prefix) reduced to placeholders like
+    /// those of "Everything except attachments"; every other part and the structure stay. Nil when none was there.
+    static func omitting(raw: Data, sections: Set<String>) -> Data? {
+        var count = 0
+        let rebuilt = omit(entity: normalizedWireString(raw), path: [], targets: sections, count: &count)
+        guard count > 0 else { return nil }
+        return wireBytes(rebuilt.replacingOccurrences(of: "\n", with: "\r\n"))
+    }
+
+    private static func omit(entity: String, path: [Int], targets: Set<String>, count: inout Int) -> String {
+        let headerText: String
+        let body: String
+        if entity.hasPrefix("\n") {
+            headerText = ""
+            body = String(entity.dropFirst())
+        } else if let range = entity.range(of: "\n\n") {
+            headerText = String(entity[..<range.lowerBound])
+            body = String(entity[range.upperBound...])
+        } else {
+            return entity
+        }
+        let headers = RFC822.parseHeaders(headerText)
+        var contentType = headers["content-type"] ?? ""
+        let declared = mediaType(contentType)
+        if declared.isEmpty || declared == "text/plain", let inferred = inferredMultipartType(from: body) {
+            contentType = inferred
+        }
+        if mediaType(contentType).hasPrefix("multipart/"), let boundary = boundary(from: contentType) {
+            let before = count
+            let parts = multipartBodies(body, boundary: boundary).enumerated().map { offset, part -> String in
+                let leading = part.prefix { $0 == "\n" }
+                return String(leading) + omit(entity: String(part.dropFirst(leading.count)), path: path + [offset + 1], targets: targets, count: &count)
+            }
+            guard count > before else { return entity }
+            let delimiter = "--" + boundary
+            return headerText + "\n\n" + parts.map { delimiter + "\n" + $0 + "\n" }.joined() + delimiter + "--\n"
+        }
+        let sectionID = path.isEmpty ? "1" : path.map(String.init).joined(separator: ".")
+        guard targets.contains(sectionID), headers[omittedHeaderKey] == nil else { return entity }
+        let encoding = headers["content-transfer-encoding"]?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        let size = transferDecoded(body, encoding: encoding).count
+        count += 1
+        return headerText + "\n\(EML.omittedPartHeader): size=\(size); id=imap:\(sectionID)\n\n"
     }
 
     static func parse(raw: Data) -> Parsed {
-        let wire = normalizeLineEndings(wireString(raw))
+        let wire = normalizedWireString(raw)
         let split = splitHeadersAndBody(wire, trimLeading: false)
         return parse(headers: split.headers, wireBody: split.body)
     }
 
     static func plainText(from headers: [String: String], body: String) -> Parsed {
         parse(headers: headers, wireBody: normalizeLineEndings(wireString(Data(body.utf8))))
+    }
+
+    /// Text of one fetched MIME part: transfer encoding removed, then the charset decoded.
+    static func decodePart(_ data: Data, encoding: String, charset: String?) -> String {
+        decodeText(transferDecoded(wireString(data), encoding: encoding.lowercased()), charset: charset)
+    }
+
+    /// The decoded bytes of the leaf at IMAP `section` (as in attachment ids "imap:2.1"), with its metadata.
+    static func partData(raw: Data, section: String) -> (meta: MailAttachmentMeta, data: Data)? {
+        let wire = normalizedWireString(raw)
+        let split = splitHeadersAndBody(wire, trimLeading: false)
+        return findPart(headers: split.headers, body: split.body, path: [], target: section)
+    }
+
+    private static func findPart(headers: [String: String], body: String, path: [Int], target: String) -> (meta: MailAttachmentMeta, data: Data)? {
+        var contentType = headers["content-type"] ?? ""
+        let declared = mediaType(contentType)
+        if declared.isEmpty || declared == "text/plain", let inferred = inferredMultipartType(from: body) {
+            contentType = inferred
+        }
+        let type = mediaType(contentType).isEmpty ? "text/plain" : mediaType(contentType)
+        if type.hasPrefix("multipart/"), let boundary = boundary(from: contentType) {
+            for (offset, part) in multipartBodies(body, boundary: boundary).enumerated() {
+                let split = splitHeadersAndBody(part, trimLeading: true)
+                if let found = findPart(headers: split.headers, body: split.body, path: path + [offset + 1], target: target) {
+                    return found
+                }
+            }
+            return nil
+        }
+        let sectionID = path.isEmpty ? "1" : path.map(String.init).joined(separator: ".")
+        guard sectionID == target, headers[omittedHeaderKey] == nil else { return nil }
+        let disposition = headers["content-disposition"] ?? ""
+        let filename = parameter("filename", in: disposition) ?? parameter("name", in: contentType)
+        let encoding = headers["content-transfer-encoding"]?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        let data = transferDecoded(body, encoding: encoding)
+        let meta = MailAttachmentMeta(
+            id: "imap:\(sectionID)",
+            filename: filename.map(decodeEncodedWords) ?? "attachment-\(sectionID)",
+            mimeType: type,
+            size: data.count
+        )
+        return (meta, data)
     }
 
     private static func parse(headers: [String: String], wireBody: String) -> Parsed {
@@ -147,12 +304,17 @@ enum MIMEParser {
         if !isText || filename != nil || disposition.lowercased().hasPrefix("attachment") {
             let sectionID = section.isEmpty ? "1" : section.map(String.init).joined(separator: ".")
             let encodedSize = body.utf8.count
+            var size = encoding == "base64" ? encodedSize * 3 / 4 : encodedSize
+            if let placeholder = headers[omittedHeaderKey] {
+                collector.omitted.insert("imap:\(sectionID)")
+                size = parameter("size", in: "omitted; " + placeholder).flatMap(Int.init) ?? 0
+            }
             collector.attachments.append(
                 MailAttachmentMeta(
                     id: "imap:\(sectionID)",
                     filename: filename.map(decodeEncodedWords) ?? "attachment-\(sectionID)",
                     mimeType: type,
-                    size: encoding == "base64" ? encodedSize * 3 / 4 : encodedSize
+                    size: size
                 )
             )
             return
@@ -171,11 +333,31 @@ enum MIMEParser {
     }
 
     private static func wireBytes(_ wire: String) -> Data {
-        Data(wire.unicodeScalars.map { UInt8(truncatingIfNeeded: $0.value) })
+        wire.data(using: .isoLatin1) ?? Data(wire.unicodeScalars.map { UInt8(truncatingIfNeeded: $0.value) })
     }
 
     private static func normalizeLineEndings(_ text: String) -> String {
         text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    /// `normalizeLineEndings(wireString(raw))`, done on the bytes: messages run to tens of megabytes.
+    private static func normalizedWireString(_ raw: Data) -> String {
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(raw.count)
+        raw.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+            var index = 0
+            while index < input.count {
+                let byte = input[index]
+                if byte == 13 {
+                    bytes.append(10)
+                    if index + 1 < input.count, input[index + 1] == 10 { index += 1 }
+                } else {
+                    bytes.append(byte)
+                }
+                index += 1
+            }
+        }
+        return wireString(Data(bytes))
     }
 
     private static func mediaType(_ contentType: String) -> String {
@@ -187,11 +369,15 @@ enum MIMEParser {
         case "quoted-printable":
             return quotedPrintableDecoded(wireBytes(wire))
         case "base64":
-            var compact = wire.filter { !$0.isWhitespace }
-            if compact.count % 4 != 0 {
-                compact += String(repeating: "=", count: 4 - compact.count % 4)
+            var compact = [UInt8]()
+            compact.reserveCapacity(wire.utf8.count)
+            for byte in wire.utf8 where byte != 32 && byte != 9 && byte != 10 && byte != 13 {
+                compact.append(byte)
             }
-            return Data(base64Encoded: compact, options: .ignoreUnknownCharacters) ?? wireBytes(wire)
+            if compact.count % 4 != 0 {
+                compact.append(contentsOf: [UInt8](repeating: UInt8(ascii: "="), count: 4 - compact.count % 4))
+            }
+            return Data(base64Encoded: Data(compact), options: .ignoreUnknownCharacters) ?? wireBytes(wire)
         default:
             return wireBytes(wire)
         }
@@ -254,8 +440,8 @@ enum MIMEParser {
         return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEncoding))
     }
 
-    /// Decodes RFC 2047 words such as `=?UTF-8?B?...?=` in filenames.
-    private static func decodeEncodedWords(_ wireValue: String) -> String {
+    /// Decodes RFC 2047 words such as `=?UTF-8?B?...?=` in filenames and header values.
+    static func decodeEncodedWords(_ wireValue: String) -> String {
         let value = decodeText(wireBytes(wireValue), charset: nil)
             .replacingOccurrences(of: #"\?=\s+=\?"#, with: "?==?", options: .regularExpression)
         guard value.contains("=?"),
@@ -296,29 +482,44 @@ enum MIMEParser {
     }
 
     private static func multipartBodies(_ body: String, boundary: String) -> [String] {
+        // Parts are sliced out of `body` between delimiter lines rather than split into lines and rejoined:
+        // an encoded attachment can be hundreds of thousands of lines.
         let delimiter = "--" + boundary
+        let utf8 = body.utf8
         var parts: [String] = []
-        var current: [Substring] = []
         var inside = false
-        for line in body.split(separator: "\n", omittingEmptySubsequences: false) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed == delimiter + "--" {
-                if inside { parts.append(current.joined(separator: "\n")) }
-                return parts
-            }
-            if trimmed == delimiter {
-                if inside { parts.append(current.joined(separator: "\n")) }
-                current = []
-                inside = true
-                continue
-            }
-            if inside { current.append(line) }
+        // Where the current part's first line starts; nil while the delimiter line was the body's last line.
+        var partStart: String.Index?
+        func part(endingBefore lineStart: String.Index) -> String {
+            guard let partStart, partStart < lineStart else { return "" }
+            return String(body[partStart..<utf8.index(before: lineStart)])
         }
-        if inside, !current.isEmpty { parts.append(current.joined(separator: "\n")) }
+        var lineStart = utf8.startIndex
+        while true {
+            let lineEnd = utf8[lineStart...].firstIndex(of: 10) ?? utf8.endIndex
+            // Only a line starting with "-" or blank space (0xC2 leads a no-break space) can be a delimiter.
+            if let first = utf8[lineStart..<lineEnd].first,
+               first == UInt8(ascii: "-") || first == 32 || first == 9 || first == 0xC2 {
+                let trimmed = body[lineStart..<lineEnd].trimmingCharacters(in: .whitespaces)
+                if trimmed == delimiter + "--" {
+                    if inside { parts.append(part(endingBefore: lineStart)) }
+                    return parts
+                }
+                if trimmed == delimiter {
+                    if inside { parts.append(part(endingBefore: lineStart)) }
+                    inside = true
+                    partStart = lineEnd == utf8.endIndex ? nil : utf8.index(after: lineEnd)
+                }
+            }
+            guard lineEnd < utf8.endIndex else { break }
+            lineStart = utf8.index(after: lineEnd)
+        }
+        if inside, let partStart { parts.append(String(body[partStart...])) }
         return parts
     }
 
     private static func inferredMultipartType(from body: String) -> String? {
+        guard body.drop(while: { $0.isWhitespace }).hasPrefix("--") else { return nil }
         let normalized = body.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("--") else { return nil }

@@ -20,8 +20,6 @@ struct AddAccountView: View {
     @State private var imapStartTLS: Bool
     @State private var smtpStartTLS: Bool
     @State private var syncScope = MailAccount.defaultSyncScope
-    @State private var syncRecentCount = MailAccount.defaultSyncRecentCount
-    @State private var syncDaysBack = 90
     @State private var busy = false
     @State private var error: String?
     @State private var notice: String?
@@ -81,8 +79,8 @@ struct AddAccountView: View {
 
             if editingAccount == nil {
                 Section("Background sync") {
-                    SyncPolicyPickers(scope: $syncScope, recentCount: $syncRecentCount, daysBack: $syncDaysBack)
-                    Text(SyncPolicyPickers.explanation(for: syncScope) + " You can change this later in Mailbox Settings.")
+                    SyncPolicyPickers(scope: $syncScope)
+                    Text(SyncPolicyPickers.explanation(for: syncScope) + " You can change this later in Settings.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -163,8 +161,6 @@ struct AddAccountView: View {
 
     private func applySyncPolicy(to account: inout MailAccount) {
         account.syncScope = syncScope
-        account.syncRecentCount = syncRecentCount
-        account.syncDaysBack = syncDaysBack
     }
 
     /// Inline form: confirm and clear the fields so another account can be added.
@@ -293,50 +289,26 @@ struct AddAccountView: View {
     }
 }
 
-/// Policy picker shared by the add-mailbox sheet and Mailbox Settings (see docs/sync-retention.md).
+/// Sync option picker shared by the add-mailbox sheet and Settings (see docs/sync-retention.md).
 struct SyncPolicyPickers: View {
     @Binding var scope: AccountSyncScope
-    @Binding var recentCount: Int
-    @Binding var daysBack: Int
-
-    static let recentCounts = [250, 500, 1000, 2500, 5000]
-    static let dayCounts = [30, 90, 180, 365]
 
     var body: some View {
-        Picker("Policy", selection: $scope) {
+        Picker("Sync option", selection: $scope) {
             ForEach(AccountSyncScope.allCases) { item in
-                Text(item.title).tag(item)
+                Text(item == MailAccount.defaultSyncScope ? "\(item.title) (Default)" : item.title).tag(item)
             }
-        }
-        switch scope {
-        case .recent:
-            Picker("Inbox messages", selection: $recentCount) {
-                ForEach(Self.recentCounts, id: \.self) { count in
-                    Text(count == MailAccount.defaultSyncRecentCount ? "\(count.formatted()) (Default)" : count.formatted())
-                        .tag(count)
-                }
-            }
-        case .days:
-            Picker("Days", selection: $daysBack) {
-                ForEach(Self.dayCounts, id: \.self) { days in
-                    Text(days == 90 ? "\(days) days (Default)" : "\(days) days").tag(days)
-                }
-            }
-        case .off, .everything:
-            EmptyView()
         }
     }
 
     static func explanation(for scope: AccountSyncScope) -> String {
         switch scope {
-        case .off:
-            return "No background traffic. Only what you or an agent opens or searches is cached."
-        case .recent:
-            return "Keeps the newest Inbox messages cached, headers and bodies. Older mail stays cached until you free space."
-        case .days:
-            return "Keeps recent Inbox mail cached, headers and bodies. Older mail stays cached until you free space."
+        case .headers:
+            return "Mirrors every folder’s headers (sender, subject, date, recipients). Messages you open are kept complete."
+        case .noAttachments:
+            return "Mirrors every message with its text and HTML. Attachments stay on the server until you open them."
         case .everything:
-            return "Caches every folder’s headers, plus text/HTML bodies when enabled. Attachments are never stored."
+            return "Mirrors every message exactly as the server holds it, attachments included."
         }
     }
 }

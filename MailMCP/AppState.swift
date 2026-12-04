@@ -58,7 +58,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .safety: return "Safety"
         case .sync: return "Sync"
-        case .cache: return "Cache"
+        case .cache: return "Storage"
         case .oauth: return "OAuth"
         case .vault: return "Vault"
         case .mcp: return "MCP"
@@ -98,10 +98,15 @@ final class AppState: ObservableObject {
     @Published var lastMCPActivity: Date?
     @Published var parkedInMenuBarNotice = false
     @Published var syncingAccountIDs: Set<UUID> = []
+    @Published private(set) var queuedSyncAccountIDs: Set<UUID> = []
+    private var progressWindows: [UUID: PendingProgress] = [:]
+    private var syncQueue: [UUID] = []
+    private var syncWorkers = 0
     @Published var accountSyncProgress: [UUID: String] = [:]
+    @Published var accountSyncFraction: [UUID: Double] = [:]
+    @Published var accountSyncIssue: [UUID: String] = [:]
     @Published var cacheRevision: Int = 0
     @Published var autoSyncPausedReason: String?
-    @Published var cacheLimitPromptVisible = false
     /// Set by Settings… (⌘,); the main window consumes it and selects Settings.
     @Published var pendingSettingsOpen = false
     /// Settings page to show when `pendingSettingsOpen` is consumed; nil keeps the default.
@@ -110,9 +115,13 @@ final class AppState: ObservableObject {
     @Published var pendingMessageLink: MessageLink?
     @Published var messageOpenRequest: MessageOpenRequest?
     @Published private var liveFolders: [UUID: [MailFolderCount]] = [:]
+    private var cachedFolderLists: [UUID: (revision: Int, folders: [MailFolderCount])] = [:]
     private var folderRefreshDates: [UUID: Date] = [:]
     private var statsMemo: [UUID: AccountCacheStats] = [:]
     private var statsMemoRevision = -1
+    private var statsRefresh: Task<Void, Never>?
+    private var statsRefreshAgain = false
+    @Published private(set) var statsGeneration = 0
 
     var mcpAgentCount: Int { mcpAgents.count }
 
@@ -371,6 +380,28 @@ final class AppState: ObservableObject {
         statusMessage = "Vault exported."
     }
 
+    /// IMAP mailboxes of the active vault that sign in with an app password.
+    var appPasswordAccounts: [MailAccount] {
+        activeStore?.payload?.accounts.filter { $0.imap != nil } ?? []
+    }
+
+    /// Writes the active vault's app passwords as a plain-text file only its owner can read. Not offered to agents.
+    @discardableResult
+    func exportAppPasswords(to url: URL) throws -> Int {
+        let accounts = appPasswordAccounts
+        guard !accounts.isEmpty else { throw MailMCPError.invalidInput("This vault has no mailboxes that use an app password.") }
+        let fileManager = FileManager.default
+        if fileManager.fileExists(atPath: url.path) { try fileManager.removeItem(at: url) }
+        guard fileManager.createFile(
+            atPath: url.path,
+            contents: Data(IMAPAccountExporter.export(accounts).utf8),
+            attributes: [.posixPermissions: 0o600]
+        ) else {
+            throw MailMCPError.invalidInput("Couldn't write \(url.lastPathComponent).")
+        }
+        return accounts.count
+    }
+
     func switchActiveVault(_ id: UUID) throws {
         guard stores[id]?.isUnlocked == true else {
             throw MailMCPError.vaultLocked
@@ -566,7 +597,7 @@ final class AppState: ObservableObject {
         try store.mutate { payload in
             payload.accounts.removeAll { $0.id == id }
         }
-        MailboxCacheStore.shared.clearAll(accountID: id)
+        MailboxCacheStore.shared.clearAll(accountID: id, keepRemoved: false)
         applyUnlockedState()
     }
 
@@ -792,24 +823,73 @@ final class AppState: ObservableObject {
     func setAccountSyncing(_ accountID: UUID, isSyncing: Bool) {
         if isSyncing {
             syncingAccountIDs.insert(accountID)
+            accountSyncIssue.removeValue(forKey: accountID)
         } else {
             syncingAccountIDs.remove(accountID)
             accountSyncProgress.removeValue(forKey: accountID)
+            accountSyncFraction.removeValue(forKey: accountID)
         }
         cacheRevision &+= 1
     }
 
-    func setAccountSyncProgress(_ accountID: UUID, message: String?) {
-        if let message, !message.isEmpty {
-            accountSyncProgress[accountID] = message
-        } else {
+    /// Progress arrives for every batch, and each published change redraws every view watching AppState, so
+    /// updates go out at most every quarter second per mailbox (the latest one always lands).
+    func setAccountSyncProgress(_ accountID: UUID, message: String?, fraction: Double? = nil) {
+        guard let message, !message.isEmpty else {
+            progressWindows.removeValue(forKey: accountID)
+            applySyncProgress(accountID, message: nil, fraction: fraction)
+            return
+        }
+        if progressWindows[accountID] != nil {
+            progressWindows[accountID] = PendingProgress(message: message, fraction: fraction)
+            return
+        }
+        applySyncProgress(accountID, message: message, fraction: fraction)
+        progressWindows[accountID] = PendingProgress()
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, let pending = progressWindows.removeValue(forKey: accountID), let latest = pending.message else { return }
+            setAccountSyncProgress(accountID, message: latest, fraction: pending.fraction)
+        }
+    }
+
+    private struct PendingProgress {
+        var message: String?
+        var fraction: Double?
+    }
+
+    private func applySyncProgress(_ accountID: UUID, message: String?, fraction: Double?) {
+        if let message {
+            if accountSyncProgress[accountID] != message { accountSyncProgress[accountID] = message }
+        } else if accountSyncProgress[accountID] != nil {
             accountSyncProgress.removeValue(forKey: accountID)
+        }
+        if let fraction, accountSyncFraction[accountID] != fraction {
+            accountSyncFraction[accountID] = fraction
+        }
+    }
+
+    func setAccountSyncIssue(_ accountID: UUID, _ issue: String?) {
+        if let issue, !issue.isEmpty {
+            accountSyncIssue[accountID] = issue
+        } else {
+            accountSyncIssue.removeValue(forKey: accountID)
         }
         cacheRevision &+= 1
     }
 
     func syncProgressMessage(for account: MailAccount) -> String? {
         accountSyncProgress[account.id]
+    }
+
+    /// Share of the running pass done, once the pass can tell.
+    func syncFraction(for account: MailAccount) -> Double? {
+        accountSyncFraction[account.id]
+    }
+
+    /// Why the last pass stopped short, until the next one starts.
+    func syncIssue(for account: MailAccount) -> String? {
+        accountSyncIssue[account.id]
     }
 
     func isSyncingCache(for account: MailAccount) -> Bool {
@@ -915,20 +995,17 @@ final class AppState: ObservableObject {
     }
 
     func nextAutoSyncDate(for account: MailAccount) -> Date? {
-        guard account.syncScope != .off, let interval = account.syncSchedule.interval else { return nil }
-        guard let last = MailboxCacheStore.shared.accountWatermark(accountID: account.id).lastSyncedAt else {
-            return Date()
-        }
-        return last.addingTimeInterval(interval)
+        nextAutoSyncDate(for: account, lastSyncedAt: MailboxCacheStore.shared.accountWatermark(accountID: account.id).lastSyncedAt)
+    }
+
+    func nextAutoSyncDate(for account: MailAccount, lastSyncedAt: Date?) -> Date? {
+        guard let interval = account.syncSchedule.interval else { return nil }
+        guard let lastSyncedAt else { return Date() }
+        return lastSyncedAt.addingTimeInterval(interval)
     }
 
     private func startAutoSyncScheduler() {
         guard autoSyncTask == nil else { return }
-        Task.detached(priority: .utility) {
-            MailboxCacheStore.shared.backfillPreviewsIfNeeded()
-            MailboxCacheStore.shared.refreshIMAPThreadIDsIfNeeded()
-            MailboxCacheStore.shared.dropMislabeledIMAPRowsIfNeeded()
-        }
         autoSyncTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             while !Task.isCancelled {
@@ -947,8 +1024,7 @@ final class AppState: ObservableObject {
     /// Starts at most one due mailbox per tick so mailboxes don't all hit the network at once.
     private func runAutoSyncTick() async {
         guard isUnlocked else { return }
-        checkCacheLimit()
-        let scheduled = allUnlockedAccounts.filter { $0.syncScope != .off && $0.syncSchedule != .manual }
+        let scheduled = allUnlockedAccounts.filter { $0.syncSchedule != .manual }
         guard !scheduled.isEmpty else {
             autoSyncPausedReason = nil
             return
@@ -980,56 +1056,15 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Global cache limit (docs/sync-retention.md)
+    // MARK: - Mailbox cache
 
-    private static let cacheLimitRemindAfterKey = "cacheLimit.remindAfter"
-    private var lastCacheLimitCheck: Date?
-
-    func cacheUsedBytes() -> Int64 {
-        _ = cacheRevision
-        return MailboxCacheStore.shared.usedBytes()
-    }
-
-    var isOverCacheLimit: Bool {
-        guard let limit = settings.cachePolicy.cacheLimitBytes else { return false }
-        return cacheUsedBytes() > limit
-    }
-
-    /// Shows the free-space prompt when the cache is over the limit, unless the user asked to be reminded later.
-    func checkCacheLimit(force: Bool = false) {
-        if !force, let last = lastCacheLimitCheck, Date().timeIntervalSince(last) < 120 { return }
-        lastCacheLimitCheck = Date()
-        guard isUnlocked, !cacheLimitPromptVisible,
-              let limit = settings.cachePolicy.cacheLimitBytes,
-              MailboxCacheStore.shared.usedBytes() > limit else { return }
-        let remindAfter = UserDefaults.standard.double(forKey: Self.cacheLimitRemindAfterKey)
-        if !force, remindAfter > Date().timeIntervalSince1970 { return }
-        cacheLimitPromptVisible = true
-    }
-
-    func remindAboutCacheLimitLater() {
-        UserDefaults.standard.set(Date().addingTimeInterval(86_400).timeIntervalSince1970, forKey: Self.cacheLimitRemindAfterKey)
-        cacheLimitPromptVisible = false
-    }
-
-    /// Deletes least-recently-used cached mail until about `bytes` are freed. Only runs on the user's request.
-    @discardableResult
-    func freeCacheSpace(bytes: Int64) async -> CacheFreeSpaceResult {
-        let result = await Task.detached(priority: .userInitiated) {
-            MailboxCacheStore.shared.freeSpace(bytes: bytes)
-        }.value
-        await MailboxSyncCoordinator.shared.resetCooldowns(for: result.accountIDs)
-        cacheRevision &+= 1
-        let freed = ByteCountFormatter.string(fromByteCount: result.bytesFreed, countStyle: .file)
-        statusMessage = "Freed \(freed) (\(result.messagesRemoved) cached messages)."
-        return result
-    }
-
-    /// Memoized per cache revision: the sidebar asks for every mailbox on each render.
+    /// The sidebar and Sync rows ask for every mailbox on each render, which during a sync is several times a
+    /// second. Only an account's first call queries on the main thread; after a cache change the last numbers
+    /// are served while one background pass refreshes every account.
     func cacheStats(for account: MailAccount) -> AccountCacheStats {
         if statsMemoRevision != cacheRevision {
             statsMemoRevision = cacheRevision
-            statsMemo = [:]
+            scheduleStatsRefresh()
         }
         if let stats = statsMemo[account.id] { return stats }
         let stats = MailboxCacheStore.shared.accountStats(accountID: account.id)
@@ -1037,11 +1072,45 @@ final class AppState: ObservableObject {
         return stats
     }
 
-    func mailFolders(for account: MailAccount) -> [MailFolderCount] {
-        if let live = liveFolders[account.id] { return live }
-        return MailboxCacheStore.shared.cachedFolders(accountID: account.id).map {
-            MailFolderCount(name: $0.name, messages: $0.messages, unseen: $0.unseen, selectable: $0.selectable, remoteID: $0.remoteID)
+    private func scheduleStatsRefresh() {
+        guard statsRefresh == nil else {
+            statsRefreshAgain = true
+            return
         }
+        statsRefresh = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self else { return }
+            let ids = allUnlockedAccounts.map(\.id)
+            let fresh = await Task.detached(priority: .utility) {
+                MailboxCacheStore.shared.accountStats(accountIDs: ids)
+            }.value
+            let changed = fresh.contains { statsMemo[$0.key] != $0.value }
+            statsMemo.merge(fresh) { _, new in new }
+            statsRefresh = nil
+            if changed {
+                statsGeneration &+= 1
+            }
+            if statsRefreshAgain {
+                statsRefreshAgain = false
+                scheduleStatsRefresh()
+            }
+        }
+    }
+
+    /// Views ask for folders on every redraw, so the cached list is read once per cache revision.
+    func mailFolders(for account: MailAccount) -> [MailFolderCount] {
+        let cached: [MailFolderCount]
+        if let memo = cachedFolderLists[account.id], memo.revision == cacheRevision {
+            cached = memo.folders
+        } else {
+            cached = MailboxCacheStore.shared.cachedFolders(accountID: account.id).map {
+                MailFolderCount(name: $0.name, messages: $0.messages, unseen: $0.unseen, selectable: $0.selectable, remoteID: $0.remoteID)
+            }
+            cachedFolderLists[account.id] = (cacheRevision, cached)
+        }
+        guard let live = liveFolders[account.id] else { return cached }
+        // The server's list never includes the local folder of kept copies.
+        return live + cached.filter { $0.name == MailboxCacheStore.removedFolder }
     }
 
     func refreshFolders(for account: MailAccount, force: Bool = false) {
@@ -1068,10 +1137,15 @@ final class AppState: ObservableObject {
 
     func syncMailboxCacheNow(account: MailAccount) async {
         let policy = settings(for: account).cachePolicy
-        guard account.syncScope != .off,
-              let base = try? MailProviderFactory.make(account: account, onTokens: { [weak self] tokens in
-                  self?.updateTokens(accountID: account.id, tokens: tokens)
-              }) else { return }
+        let base: any MailProviding
+        do {
+            base = try MailProviderFactory.make(account: account, onTokens: { [weak self] tokens in
+                self?.updateTokens(accountID: account.id, tokens: tokens)
+            })
+        } catch {
+            setAccountSyncIssue(account.id, "Sync stopped: \(error.localizedDescription)")
+            return
+        }
         await MailboxSyncCoordinator.shared.syncNow(
             account: account,
             provider: base,
@@ -1090,10 +1164,65 @@ final class AppState: ObservableObject {
         statusMessage = "Cleared cache for \(account.email)."
     }
 
-    func syncMailboxCacheNow() async {
-        for account in allUnlockedAccounts where account.syncScope != .off {
+    /// Queues every unlocked mailbox that is neither syncing nor queued, and runs the queue a few at a time.
+    /// Returns how many were added; safe to call while earlier ones are still running.
+    @discardableResult
+    func syncAllIdleMailboxes() -> Int {
+        let added = allUnlockedAccounts.filter {
+            !syncingAccountIDs.contains($0.id) && !queuedSyncAccountIDs.contains($0.id)
+        }
+        syncQueue.append(contentsOf: added.map(\.id))
+        queuedSyncAccountIDs.formUnion(added.map(\.id))
+        while syncWorkers < Self.syncAllConcurrency, !syncQueue.isEmpty {
+            syncWorkers += 1
+            Task { await runSyncQueue() }
+        }
+        return added.count
+    }
+
+    func isQueuedForSync(_ account: MailAccount) -> Bool {
+        queuedSyncAccountIDs.contains(account.id)
+    }
+
+    private static let syncAllConcurrency = 4
+
+    private func runSyncQueue() async {
+        while !syncQueue.isEmpty {
+            let id = syncQueue.removeFirst()
+            queuedSyncAccountIDs.remove(id)
+            guard !syncingAccountIDs.contains(id),
+                  let account = allUnlockedAccounts.first(where: { $0.id == id }) else { continue }
             await syncMailboxCacheNow(account: account)
         }
+        syncWorkers -= 1
+    }
+
+    func deleteRemovedMail() {
+        MailboxCacheStore.shared.deleteRemoved()
+        cacheRevision &+= 1
+    }
+
+    /// Drops one attachment's bytes from its stored message; returns the bytes freed.
+    @discardableResult
+    func removeStoredAttachment(_ attachment: CachedAttachmentRecord) async -> Int64 {
+        await Task.detached(priority: .userInitiated) {
+            let store = MailboxCacheStore.shared
+            guard let key = store.contentKey(accountID: attachment.accountID, id: attachment.messageID) else { return Int64(0) }
+            return store.omitAttachments(accountID: attachment.accountID, contentKey: key, partIDs: [attachment.partID])
+        }.value
+    }
+
+    /// Drops every stored attachment's bytes, keeping the messages' text; returns the bytes freed.
+    @discardableResult
+    func clearStoredAttachments() async -> Int64 {
+        await Task.detached(priority: .userInitiated) {
+            let store = MailboxCacheStore.shared
+            var freed: Int64 = 0
+            for item in store.contentsWithStoredAttachments() {
+                freed += store.omitAttachments(accountID: item.accountID, contentKey: item.contentKey, partIDs: item.partIDs)
+            }
+            return freed
+        }.value
     }
 
     func clearMailboxCache() {

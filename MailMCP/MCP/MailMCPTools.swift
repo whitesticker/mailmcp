@@ -21,7 +21,7 @@ enum MailMCPTools {
             [
                 "account_id": stringProp("Account UUID or email. Repeat as comma-separated values, or omit to search every connected account."),
                 "account_ids": arrayProp("Optional list of account UUIDs or emails. Combined with account_id."),
-                "query": stringProp("Search text. IMAP/Gmail: from:, to:, subject:, after:YYYY-MM-DD, before:YYYY-MM-DD, in:spam / in:trash / in:everywhere."),
+                "query": stringProp("Search text. Words must all match; put alternatives in one group to match any of them, e.g. `(flight trip itinerary) Tokyo` or `invoice OR receipt`. \"quoted phrase\" matches words in order, -word excludes. Matching is by exact word, not meaning, so list synonyms yourself. Also from:, to:, subject:, after:YYYY-MM-DD, before:YYYY-MM-DD, in:spam / in:trash / in:everywhere."),
                 "mailbox": stringProp("Canonical folder: everywhere (default), spam, trash, inbox, all, or a provider folder name. Comma-separated lists are allowed."),
                 "after": stringProp("Optional inclusive start date (YYYY-MM-DD or ISO-8601)."),
                 "before": stringProp("Optional exclusive end date (YYYY-MM-DD or ISO-8601)."),

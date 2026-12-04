@@ -104,6 +104,56 @@ final class IMAPFetchTests: XCTestCase {
         XCTAssertEqual(parsed.attachments.first?.mimeType, "application/pdf")
     }
 
+    func testPartDataSlicesPartsAcrossLineEndingsAndUnclosedMultipart() {
+        let payload = Data((0..<3000).map { UInt8($0 % 251) })
+        let wrapped = payload.base64EncodedString(options: [.lineLength76Characters, .endLineWithCarriageReturn, .endLineWithLineFeed])
+        // Bare CR line endings, an indented delimiter, a preamble and no closing delimiter.
+        let raw = "Content-Type: multipart/mixed; boundary=b\r\rpreamble\n--b\nContent-Type: text/plain\n\nfirst\n\n  --b  \r\n"
+            + "Content-Type: application/octet-stream; name=blob.bin\r\nContent-Transfer-Encoding: base64\r\n\r\n\(wrapped)\r\n"
+        let part = MIMEParser.partData(raw: Data(raw.utf8), section: "2")
+        XCTAssertEqual(part?.data, payload)
+        XCTAssertEqual(part?.meta.filename, "blob.bin")
+        XCTAssertEqual(MIMEParser.parse(raw: Data(raw.utf8)).text, "first")
+    }
+
+    func testOmittingOneAttachmentKeepsTheOthers() throws {
+        let first = Data((0..<5000).map { UInt8($0 % 241) })
+        let second = Data("second file".utf8)
+        let raw = """
+        Subject: Two files\r
+        Content-Type: multipart/mixed; boundary=m\r
+        \r
+        preamble\r
+        --m\r
+        Content-Type: text/plain\r
+        \r
+        Body text\r
+        --m\r
+        Content-Type: application/zip; name=a.zip\r
+        Content-Disposition: attachment; filename=a.zip\r
+        Content-Transfer-Encoding: base64\r
+        \r
+        \(first.base64EncodedString(options: .lineLength76Characters))\r
+        --m\r
+        Content-Type: text/plain; name=b.txt\r
+        Content-Disposition: attachment; filename=b.txt\r
+        \r
+        second file\r
+        --m--\r
+        """
+        let slim = try XCTUnwrap(MIMEParser.omitting(raw: Data(raw.utf8), sections: ["2"]))
+        XCTAssertLessThan(slim.count, raw.utf8.count - 5000)
+        XCTAssertNil(MIMEParser.partData(raw: slim, section: "2"), "A placeholder isn't the attachment")
+        XCTAssertEqual(MIMEParser.partData(raw: slim, section: "3")?.data, second)
+        XCTAssertEqual(MIMEParser.omittedAttachmentIDs(raw: slim), ["imap:2"])
+        let parsed = MIMEParser.parse(raw: slim)
+        XCTAssertEqual(parsed.text, "Body text")
+        XCTAssertEqual(parsed.attachments.map(\.filename), ["a.zip", "b.txt"])
+        XCTAssertEqual(parsed.attachments.first?.size, first.count)
+        XCTAssertNil(MIMEParser.omitting(raw: slim, sections: ["2"]), "Already a placeholder")
+        XCTAssertEqual(EML.storedLevel(slim), .full)
+    }
+
     func testMIMEFallbackWithoutContentTypeHeader() {
         let raw = "--bound\r\nContent-Type: text/plain\r\n\r\nrecovered\r\n--bound--\r\n"
         let parsed = MIMEParser.plainText(from: [:], body: raw)

@@ -11,6 +11,16 @@ final class MailSearchTests: XCTestCase {
         XCTAssertEqual(parsed.wire, wire)
     }
 
+    func testLocatorMarksAllMailUIDOfUnopenableLabel() {
+        let label = "(555)\u{00A0}010-0199"
+        let wire = MessageLocator.imap(folder: label, uid: MessageLocator.allMailUIDPrefix + "4321").wire
+        let parsed = MessageLocator.parse(wire)
+        XCTAssertEqual(parsed.imapFolder, label)
+        XCTAssertEqual(parsed.allMailUID, 4321)
+        XCTAssertNil(UInt32(parsed.nativeID), "Never usable as a UID inside the label itself")
+        XCTAssertNil(MessageLocator.imap(folder: label, uid: "4321").allMailUID)
+    }
+
     func testLocatorKeepsProviderIds() {
         let parsed = MessageLocator.parse("18c2ab")
         XCTAssertEqual(parsed.wire, "18c2ab")
@@ -183,311 +193,7 @@ final class MailSearchTests: XCTestCase {
         XCTAssertEqual(mail.countFetches, 1)
     }
 
-    func testSQLiteCacheCooldownAndWatermarkFlow() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MailMCPCacheTests-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let store = MailboxCacheStore(directoryURL: tempDir)
-        let coordinator = MailboxSyncCoordinator()
-        let mock = MockMailProvider()
-        let account = MailAccount(
-            provider: .imap,
-            email: "cached@example.com",
-            syncScope: .recent,
-            syncSchedule: .hourly
-        )
-
-        mock.folders = [
-            MailFolderCount(name: "INBOX", messages: 2, unseen: 1, selectable: true),
-            MailFolderCount(name: "Spam", messages: 0, unseen: 0, selectable: true),
-            MailFolderCount(name: "Trash", messages: 0, unseen: 0, selectable: true)
-        ]
-        mock.currentWatermark = "imap:m=1:u=1"
-        mock.store(
-            MailSummary(
-                id: "101",
-                accountID: account.id,
-                accountEmail: account.email,
-                from: "Example Billing <billing@billing.example.com>",
-                to: [account.email],
-                subject: "Invoice 9001",
-                date: MailSearchQuery.parseDate("2026-10-01"),
-                snippet: "Your October invoice is ready",
-                isUnread: true,
-                labels: [],
-                mailbox: "INBOX",
-                mailboxKind: "inbox"
-            ),
-            mailbox: "INBOX",
-            body: "Full body for Invoice 9001."
-        )
-
-        let policy = CacheSyncPolicy(
-            enabled: true,
-            mode: .rollingWindow,
-            rollingCount: 500,
-            daysBack: 90,
-            cooldownSeconds: 60
-        )
-        let cached = CachedMailProvider(
-            account: account,
-            base: mock,
-            policy: policy,
-            store: store,
-            coordinator: coordinator
-        )
-
-        // Initial sync populates SQLite and sets the 60s cooldown
-        await coordinator.syncNow(account: account, provider: mock, policy: policy, store: store)
-        let searchesAfterInitialSync = mock.searchCalls
-        let watermarksAfterInitialSync = mock.watermarkCalls
-        XCTAssertEqual(mock.getMessageCalls, 1, "Recent sync mirrors Inbox bodies")
-        XCTAssertEqual(mock.searchCalls, 1, "Recent sync covers the Inbox only")
-
-        // 1) Search within 60s cooldown -> 0 server search calls and 0 watermark calls
-        let localHits = try await cached.searchFoldered(
-            FolderSearchSpec(query: "Invoice 9001", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
-        )
-        XCTAssertEqual(localHits.count, 1)
-        XCTAssertEqual(localHits.first?.subject, "Invoice 9001")
-        XCTAssertEqual(mock.searchCalls, searchesAfterInitialSync, "Within cooldown, search must be 100% local")
-        XCTAssertEqual(mock.watermarkCalls, watermarksAfterInitialSync, "Within cooldown, no watermark network call")
-
-        // 2) Bodies mirrored by the sync are served from SQLite
-        let firstMsg = try await cached.getMessage(id: localHits[0].id)
-        XCTAssertEqual(firstMsg.body, "Full body for Invoice 9001.")
-        let secondMsg = try await cached.getMessage(id: localHits[0].id)
-        XCTAssertEqual(secondMsg.body, "Full body for Invoice 9001.")
-        XCTAssertEqual(mock.getMessageCalls, 1, "getMessage must be served from local SQLite cache")
-
-        // 3) Expire cooldown, keep watermark unchanged -> 1 watermark check, 0 server search calls
-        await coordinator.resetCooldown(accountID: account.id)
-        store.saveAccountWatermark(
-            accountID: account.id,
-            watermark: "imap:m=1:u=1",
-            checkedAt: Date().addingTimeInterval(-120),
-            syncedAt: Date().addingTimeInterval(-120)
-        )
-        let hitsUnchanged = try await cached.searchFoldered(
-            FolderSearchSpec(query: "Invoice", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
-        )
-        XCTAssertEqual(hitsUnchanged.count, 1)
-        XCTAssertEqual(mock.watermarkCalls, watermarksAfterInitialSync + 1, "Should check server watermark once")
-        XCTAssertEqual(mock.searchCalls, searchesAfterInitialSync, "Watermark unchanged -> should search locally without server search")
-
-        // 4) Expire cooldown AND simulate new message arriving on server -> watermark changes -> uses server call + re-enters cooldown
-        await coordinator.resetCooldown(accountID: account.id)
-        store.saveAccountWatermark(
-            accountID: account.id,
-            watermark: "imap:m=1:u=1",
-            checkedAt: Date().addingTimeInterval(-120),
-            syncedAt: Date().addingTimeInterval(-120)
-        )
-        mock.currentWatermark = "imap:m=2:u=2"
-        mock.store(
-            MailSummary(
-                id: "102",
-                accountID: account.id,
-                accountEmail: account.email,
-                from: "Example Login <noreply@login.example.com>",
-                to: [account.email],
-                subject: "Verification code 448822",
-                date: MailSearchQuery.parseDate("2026-10-22"),
-                snippet: "Your code is 448822",
-                isUnread: true,
-                labels: [],
-                mailbox: "INBOX",
-                mailboxKind: "inbox"
-            ),
-            mailbox: "INBOX",
-            body: "Your verification code is 448822."
-        )
-
-        let hitsAfterNewArrival = try await cached.searchFoldered(
-            FolderSearchSpec(query: "448822", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
-        )
-        XCTAssertEqual(hitsAfterNewArrival.count, 1)
-        XCTAssertEqual(hitsAfterNewArrival.first?.subject, "Verification code 448822")
-        XCTAssertGreaterThan(mock.searchCalls, searchesAfterInitialSync, "New watermark must use server call immediately")
-
-        // Wait for the background sync triggered by the new watermark to finish
-        await coordinator.waitForInflight(accountID: account.id)
-
-        // Subsequent search inside the new 1-minute cooldown is local again
-        let searchesBeforeFollowup = mock.searchCalls
-        let followupHits = try await cached.searchFoldered(
-            FolderSearchSpec(query: "448822", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
-        )
-        XCTAssertEqual(followupHits.count, 1)
-        XCTAssertEqual(mock.searchCalls, searchesBeforeFollowup, "Follow-up search within 1-min cooldown must be local")
-        store.close()
-    }
-
-    func testPerAccountFullSyncDownloadsBodiesAndTracksBandwidth() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MailMCPFullSyncTests-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let store = MailboxCacheStore(directoryURL: tempDir)
-        let coordinator = MailboxSyncCoordinator()
-        let mock = MockMailProvider()
-        let account = MailAccount(
-            provider: .imap,
-            email: "fullsync@example.com",
-            syncScope: .everything,
-            fullSyncBodies: true
-        )
-
-        mock.folders = [
-            MailFolderCount(name: "INBOX", messages: 2, unseen: 1, selectable: true),
-            MailFolderCount(name: "[Gmail]/All Mail", messages: 2, unseen: 1, selectable: true)
-        ]
-        mock.store(
-            MailSummary(
-                id: "501",
-                accountID: account.id,
-                accountEmail: account.email,
-                from: "Example Pay <receipts@pay.example.com>",
-                to: [account.email],
-                subject: "Receipt #1",
-                date: MailSearchQuery.parseDate("2025-01-10"),
-                snippet: "Receipt summary",
-                isUnread: false,
-                labels: [],
-                mailbox: "INBOX",
-                mailboxKind: "inbox"
-            ),
-            mailbox: "INBOX",
-            body: "Secret body token ALPHA-778899 inside message 501."
-        )
-
-        // Global policy says rollingWindow, but the account's own scope (.everything) wins
-        let globalPolicy = CacheSyncPolicy(
-            enabled: true,
-            mode: .rollingWindow,
-            rollingCount: 500,
-            daysBack: 90,
-            cooldownSeconds: 60,
-            fullSyncBodies: true,
-            dailyBandwidthCapMB: 1500
-        )
-
-        await coordinator.syncNow(account: account, provider: mock, policy: globalPolicy, store: store)
-
-        let stats = store.accountStats(accountID: account.id)
-        XCTAssertEqual(stats.envelopeCount, 1)
-        XCTAssertEqual(stats.bodyCount, 1, "Full sync should pre-download all message bodies")
-        XCTAssertGreaterThan(stats.dailyBandwidthBytes, 0, "Should track daily bandwidth bytes")
-
-        // Searching for a token that only exists in the full body (not subject/snippet) succeeds locally!
-        let cached = CachedMailProvider(
-            account: account,
-            base: mock,
-            policy: globalPolicy,
-            store: store,
-            coordinator: coordinator
-        )
-        let bodyHits = try await cached.searchFoldered(
-            FolderSearchSpec(query: "ALPHA-778899", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
-        )
-        XCTAssertEqual(bodyHits.count, 1)
-        XCTAssertEqual(bodyHits.first?.subject, "Receipt #1")
-
-        // getMessage is served from SQLite without any extra network call
-        let getCallsBefore = mock.getMessageCalls
-        let msg = try await cached.getMessage(id: bodyHits[0].id)
-        XCTAssertTrue(msg.body.contains("ALPHA-778899"))
-        XCTAssertEqual(mock.getMessageCalls, getCallsBefore, "getMessage should be served from pre-synced full body cache")
-        store.close()
-    }
-
-    func testLazySyncOnlyCachesRequestedQueriesAndBodies() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MailMCPLazySyncTests-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let store = MailboxCacheStore(directoryURL: tempDir)
-        let coordinator = MailboxSyncCoordinator()
-        let mock = MockMailProvider()
-        let account = MailAccount(
-            provider: .imap,
-            email: "lazy@example.com",
-            syncScope: .off
-        )
-
-        mock.folders = [MailFolderCount(name: "INBOX", messages: 2, unseen: 2, selectable: true)]
-        mock.currentWatermark = "imap:m=2:u=2"
-        mock.store(
-            MailSummary(
-                id: "701",
-                accountID: account.id,
-                accountEmail: account.email,
-                from: "Skyway <noreply@skyway.example.com>",
-                to: [account.email],
-                subject: "Skyway flight confirmation",
-                date: MailSearchQuery.parseDate("2026-10-10"),
-                snippet: "Flight SK 123",
-                isUnread: true,
-                labels: [],
-                mailbox: "INBOX",
-                mailboxKind: "inbox"
-            ),
-            mailbox: "INBOX",
-            body: "Skyway ticket body."
-        )
-        mock.store(
-            MailSummary(
-                id: "702",
-                accountID: account.id,
-                accountEmail: account.email,
-                from: "Jetline <noreply@jetline.example.com>",
-                to: [account.email],
-                subject: "Jetline flight confirmation",
-                date: MailSearchQuery.parseDate("2026-10-11"),
-                snippet: "Flight JL 456",
-                isUnread: true,
-                labels: [],
-                mailbox: "INBOX",
-                mailboxKind: "inbox"
-            ),
-            mailbox: "INBOX",
-            body: "Jetline ticket body."
-        )
-
-        let lazyPolicy = CacheSyncPolicy.default // defaults to .lazy
-        XCTAssertEqual(lazyPolicy.mode, .lazy)
-
-        let cached = CachedMailProvider(
-            account: account,
-            base: mock,
-            policy: lazyPolicy,
-            store: store,
-            coordinator: coordinator
-        )
-
-        // 1) First search for "Skyway" hits server, caches only the Skyway result, and does NOT trigger background folder sync
-        let unitedSpec = FolderSearchSpec(query: "Skyway", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
-        let unitedHits1 = try await cached.searchFoldered(unitedSpec)
-        XCTAssertEqual(unitedHits1.count, 1)
-        XCTAssertEqual(mock.searchCalls, 1)
-        XCTAssertEqual(store.accountStats(accountID: account.id).envelopeCount, 1, "Strict lazy mode should only cache the 1 matched summary")
-
-        // 2) Repeat search for "Skyway" within cooldown is served 100% locally (0 extra server search calls)
-        let unitedHits2 = try await cached.searchFoldered(unitedSpec)
-        XCTAssertEqual(unitedHits2.count, 1)
-        XCTAssertEqual(mock.searchCalls, 1, "Repeat query in lazy mode should be served from SQLite")
-
-        // 3) Different query ("Jetline") in lazy mode is a query-cache miss -> hits server and adds Jetline to SQLite
-        let deltaSpec = FolderSearchSpec(query: "Jetline", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
-        let deltaHits = try await cached.searchFoldered(deltaSpec)
-        XCTAssertEqual(deltaHits.count, 1)
-        XCTAssertEqual(mock.searchCalls, 2, "Uncached query in lazy mode must hit server")
-        XCTAssertEqual(store.accountStats(accountID: account.id).envelopeCount, 2)
-        store.close()
-    }
-
-    private func makeSummary(_ id: String, account: MailAccount, subject: String) -> MailSummary {
+    private func makeSummary(_ id: String, account: MailAccount, subject: String, date: String = "2026-10-12") -> MailSummary {
         MailSummary(
             id: id,
             accountID: account.id,
@@ -495,7 +201,7 @@ final class MailSearchTests: XCTestCase {
             from: "Sender <sender@example.com>",
             to: [account.email],
             subject: subject,
-            date: MailSearchQuery.parseDate("2026-10-12"),
+            date: MailSearchQuery.parseDate(date),
             snippet: subject,
             isUnread: false,
             labels: [],
@@ -504,15 +210,294 @@ final class MailSearchTests: XCTestCase {
         )
     }
 
-    func testLazyCachingOffSendsEveryRequestToServer() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MailMCPLazyOffTests-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+    private func makeTempStore(_ name: String) -> (MailboxCacheStore, URL) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(name)-\(UUID().uuidString)", isDirectory: true)
+        return (MailboxCacheStore(directoryURL: dir), dir)
+    }
 
-        let store = MailboxCacheStore(directoryURL: tempDir)
+    func testHeadersMirrorCooldownWatermarkAndOpenedMailIsKeptComplete() async throws {
+        let (store, tempDir) = makeTempStore("MailMCPCacheTests")
+        defer { store.close(); try? FileManager.default.removeItem(at: tempDir) }
         let coordinator = MailboxSyncCoordinator()
         let mock = MockMailProvider()
-        let account = MailAccount(provider: .imap, email: "nocache@example.com", syncScope: .off)
+        let account = MailAccount(provider: .imap, email: "cached@example.com", syncScope: .headers, syncSchedule: .hourly)
+
+        mock.folders = [
+            MailFolderCount(name: "INBOX", messages: 1, unseen: 1, selectable: true),
+            MailFolderCount(name: "Spam", messages: 0, unseen: 0, selectable: true)
+        ]
+        mock.currentWatermark = "imap:m=1:u=1"
+        var invoice = makeSummary("101", account: account, subject: "Invoice 9001", date: "2026-10-01")
+        invoice.from = "Example Billing <billing@billing.example.com>"
+        mock.store(invoice, mailbox: "INBOX", body: "Full body for Invoice 9001.")
+
+        let policy = CacheSyncPolicy(cooldownSeconds: 60)
+        let cached = CachedMailProvider(account: account, base: mock, policy: policy, store: store, coordinator: coordinator)
+
+        await coordinator.syncNow(account: account, provider: mock, policy: policy, store: store)
+        XCTAssertEqual(mock.mirrorCalls, 1)
+        XCTAssertEqual(mock.rawFetches, 0, "Headers only downloads no message bodies")
+        let stats = store.accountStats(accountID: account.id)
+        XCTAssertEqual(stats.contentCount, 1)
+        XCTAssertEqual(stats.bodyCount, 0)
+        XCTAssertGreaterThan(stats.emlBytes, 0)
+
+        // Within the cooldown, search is local.
+        let localHits = try await cached.searchFoldered(
+            FolderSearchSpec(query: "Invoice 9001", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
+        )
+        XCTAssertEqual(localHits.map(\.subject), ["Invoice 9001"])
+        XCTAssertEqual(mock.searchCalls, 0)
+        XCTAssertEqual(mock.watermarkCalls, 1, "Only the sync itself read the watermark")
+
+        // Opening fetches the full source once and keeps it.
+        let opened = try await cached.getMessage(id: localHits[0].id)
+        XCTAssertTrue(opened.body.contains("Full body for Invoice 9001."))
+        _ = try await cached.getMessage(id: localHits[0].id)
+        XCTAssertEqual(mock.rawFetches, 1)
+        XCTAssertEqual(mock.getMessageCalls, 0)
+        XCTAssertEqual(store.accountStats(accountID: account.id).fullCount, 1)
+
+        // A later headers pass keeps the opened message complete.
+        await coordinator.syncNow(account: account, provider: mock, policy: policy, store: store)
+        XCTAssertEqual(store.accountStats(accountID: account.id).fullCount, 1)
+
+        // Cooldown expired, watermark unchanged: one watermark check, still local.
+        await coordinator.resetCooldown(accountID: account.id)
+        store.saveAccountWatermark(accountID: account.id, watermark: "imap:m=1:u=1", checkedAt: Date().addingTimeInterval(-120), syncedAt: Date().addingTimeInterval(-120))
+        let watermarksBefore = mock.watermarkCalls
+        let unchanged = try await cached.searchFoldered(
+            FolderSearchSpec(query: "Invoice", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
+        )
+        XCTAssertEqual(unchanged.count, 1)
+        XCTAssertEqual(mock.watermarkCalls, watermarksBefore + 1)
+        XCTAssertEqual(mock.searchCalls, 0)
+
+        // New mail on the server: the server answers, and a mirror pass picks it up.
+        await coordinator.resetCooldown(accountID: account.id)
+        store.saveAccountWatermark(accountID: account.id, watermark: "imap:m=1:u=1", checkedAt: Date().addingTimeInterval(-120), syncedAt: Date().addingTimeInterval(-120))
+        mock.currentWatermark = "imap:m=2:u=2"
+        mock.store(makeSummary("102", account: account, subject: "Verification code 448822", date: "2026-10-22"), mailbox: "INBOX", body: "Your verification code is 448822.")
+        let fresh = try await cached.searchFoldered(
+            FolderSearchSpec(query: "448822", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
+        )
+        XCTAssertEqual(fresh.map(\.subject), ["Verification code 448822"])
+        XCTAssertEqual(mock.searchCalls, 1)
+        await coordinator.waitForInflight(accountID: account.id)
+        XCTAssertEqual(mock.mirrorCalls, 3)
+
+        let followup = try await cached.searchFoldered(
+            FolderSearchSpec(query: "448822", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
+        )
+        XCTAssertEqual(followup.count, 1)
+        XCTAssertEqual(mock.searchCalls, 1, "Inside the new cooldown, search is local again")
+        XCTAssertEqual(store.accountStats(accountID: account.id).contentCount, 2, "The server hit and the mirrored row share one stored message")
+    }
+
+    func testMailRemovedFromServerIsKeptRestoredAndSurvivesClearing() async throws {
+        let (store, tempDir) = makeTempStore("MailMCPKeepRemovedTests")
+        defer { store.close(); try? FileManager.default.removeItem(at: tempDir) }
+        let coordinator = MailboxSyncCoordinator()
+        let mock = MockMailProvider()
+        let account = MailAccount(provider: .imap, email: "keep@example.com", syncScope: .headers)
+        mock.folders = [MailFolderCount(name: "INBOX", messages: 3, unseen: 0, selectable: true)]
+        mock.store(makeSummary("1", account: account, subject: "Opened receipt", date: "2026-10-03"), mailbox: "INBOX", body: "Receipt body KEEP-1234.")
+        mock.store(makeSummary("2", account: account, subject: "Unopened newsletter", date: "2026-10-02"), mailbox: "INBOX", body: "Newsletter body.")
+        mock.store(makeSummary("3", account: account, subject: "Deleted while off", date: "2026-10-01"), mailbox: "INBOX", body: "Gone.")
+        let keep = CacheSyncPolicy(cooldownSeconds: 60, keepRemovedMail: true)
+        let cached = CachedMailProvider(account: account, base: mock, policy: keep, store: store, coordinator: coordinator)
+        let removed = MailboxCacheStore.removedFolder
+        func keptRows() -> [MailSummary] {
+            store.search(accountID: account.id, mailboxes: [removed], query: "", after: nil, before: nil, limit: 10)
+        }
+
+        await coordinator.syncNow(account: account, provider: mock, policy: .default, store: store)
+        _ = try await cached.getMessage(id: MessageLocator.imap(folder: "INBOX", uid: "1").wire)
+
+        // Off (the default): mail deleted on the server is deleted here too.
+        mock.remove("3", mailbox: "INBOX")
+        await coordinator.syncNow(account: account, provider: mock, policy: .default, store: store)
+        XCTAssertEqual(store.accountStats(accountID: account.id).contentCount, 2)
+        XCTAssertEqual(store.accountStats(accountID: account.id).removedCount, 0)
+
+        // On: the stored copies move to the local folder, whatever level they hold.
+        mock.remove("1", mailbox: "INBOX")
+        mock.remove("2", mailbox: "INBOX")
+        await coordinator.syncNow(account: account, provider: mock, policy: keep, store: store)
+        var stats = store.accountStats(accountID: account.id)
+        XCTAssertEqual(stats.removedCount, 2)
+        XCTAssertGreaterThan(stats.removedBytes, 0)
+        XCTAssertEqual(store.cachedFolders(accountID: account.id).first { $0.name == removed }?.messages, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.removedStore.root.appendingPathComponent(EMLStore.relativePath(accountID: account.id, contentKey: MailboxCacheStore.contentKey(rfcMessageID: "<1@mock.example>", fallback: ""))).path))
+
+        let searchCalls = mock.searchCalls
+        let kept = try await cached.searchFoldered(FolderSearchSpec(query: "", mailboxes: [removed], after: nil, before: nil, limit: 10))
+        XCTAssertEqual(kept.map(\.subject), ["Opened receipt", "Unopened newsletter"])
+        XCTAssertTrue(kept.allSatisfy { MailboxCacheStore.isRemovedID($0.id) })
+        let receipt = try await cached.getMessage(id: kept[0].id)
+        XCTAssertTrue(receipt.body.contains("KEEP-1234"), "The opened message was kept complete")
+        let newsletter = try await cached.getMessage(id: kept[1].id)
+        XCTAssertTrue(newsletter.body.hasPrefix("Only the headers"), "Headers only keeps headers")
+        XCTAssertEqual(mock.searchCalls, searchCalls, "The local folder never asks the server")
+
+        // Later passes leave kept copies alone instead of trying to fetch or trim them.
+        let fetches = mock.rawFetches
+        await coordinator.syncNow(account: account, provider: mock, policy: CacheSyncPolicy(scope: .everything, keepRemovedMail: true), store: store)
+        XCTAssertEqual(store.accountStats(accountID: account.id).removedCount, 2)
+        XCTAssertEqual(mock.rawFetches, fetches)
+
+        // Clearing storage keeps them and lists them again from their files.
+        store.clearAll()
+        XCTAssertEqual(Set(keptRows().map(\.subject)), ["Opened receipt", "Unopened newsletter"])
+        XCTAssertEqual(store.search(accountID: account.id, mailboxes: [removed], query: "KEEP-1234", after: nil, before: nil, limit: 10).count, 1)
+
+        // A message that shows up on the server again goes back to its folder with its stored copy.
+        mock.store(makeSummary("1", account: account, subject: "Opened receipt", date: "2026-10-03"), mailbox: "INBOX", body: "Receipt body KEEP-1234.")
+        await coordinator.syncNow(account: account, provider: mock, policy: keep, store: store)
+        XCTAssertEqual(keptRows().map(\.subject), ["Unopened newsletter"])
+        let back = try await cached.getMessage(id: MessageLocator.imap(folder: "INBOX", uid: "1").wire)
+        XCTAssertTrue(back.body.contains("KEEP-1234"))
+        XCTAssertEqual(mock.rawFetches, fetches, "Restored from the kept copy, not downloaded")
+        stats = store.accountStats(accountID: account.id)
+        XCTAssertEqual(stats.removedCount, 1)
+
+        // Deleting a kept copy removes it for good, and the folder goes with the last one.
+        try await cached.modify(id: keptRows()[0].id, action: .trash, label: nil)
+        XCTAssertTrue(keptRows().isEmpty)
+        XCTAssertEqual(store.accountStats(accountID: account.id).removedCount, 0)
+        XCTAssertNil(store.cachedFolders(accountID: account.id).first { $0.name == removed })
+
+        // Removing the mailbox removes its kept copies.
+        mock.remove("1", mailbox: "INBOX")
+        await coordinator.syncNow(account: account, provider: mock, policy: keep, store: store)
+        XCTAssertEqual(store.accountStats(accountID: account.id).removedCount, 1)
+        store.clearAll(accountID: account.id, keepRemoved: false)
+        XCTAssertTrue(keptRows().isEmpty)
+        XCTAssertTrue(store.removedStore.allFiles(accountID: account.id).isEmpty)
+    }
+
+    func testTextMirrorIndexesBodiesAndTracksBandwidth() async throws {
+        let (store, tempDir) = makeTempStore("MailMCPTextSyncTests")
+        defer { store.close(); try? FileManager.default.removeItem(at: tempDir) }
+        let coordinator = MailboxSyncCoordinator()
+        let mock = MockMailProvider()
+        let account = MailAccount(provider: .imap, email: "text@example.com", syncScope: .noAttachments)
+        mock.folders = [MailFolderCount(name: "INBOX", messages: 1, unseen: 0, selectable: true)]
+        mock.store(makeSummary("501", account: account, subject: "Receipt #1"), mailbox: "INBOX", body: "Secret body token ALPHA-778899 inside message 501.")
+        mock.attachments["501"] = ("scan.pdf", 40_000)
+
+        await coordinator.syncNow(account: account, provider: mock, policy: .default, store: store)
+
+        let stats = store.accountStats(accountID: account.id)
+        XCTAssertEqual(stats.contentCount, 1)
+        XCTAssertEqual(stats.bodyCount, 1)
+        XCTAssertEqual(stats.fullCount, 0)
+        XCTAssertGreaterThan(stats.dailyBandwidthBytes, 0)
+        XCTAssertEqual(stats.attachmentCount, 1)
+        XCTAssertEqual(stats.storedAttachmentBytes, 0, "Attachments stay on the server")
+        XCTAssertLessThan(stats.emlBytes, 20_000)
+
+        let cached = CachedMailProvider(account: account, base: mock, policy: .default, store: store, coordinator: coordinator)
+        let hits = try await cached.searchFoldered(
+            FolderSearchSpec(query: "ALPHA-778899", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
+        )
+        XCTAssertEqual(hits.map(\.subject), ["Receipt #1"])
+        let fetchesBefore = mock.rawFetches
+        let message = try await cached.getMessage(id: hits[0].id)
+        XCTAssertTrue(message.body.contains("ALPHA-778899"))
+        XCTAssertEqual(mock.rawFetches, fetchesBefore, "Text is served from the local .eml")
+        XCTAssertEqual(message.attachments.map(\.filename), ["scan.pdf"])
+    }
+
+    func testEverythingRanksAttachmentsAndLoweringTheOptionKeepsOpenedMail() async throws {
+        let (store, tempDir) = makeTempStore("MailMCPFullSyncTests")
+        defer { store.close(); try? FileManager.default.removeItem(at: tempDir) }
+        let coordinator = MailboxSyncCoordinator()
+        let mock = MockMailProvider()
+        var account = MailAccount(provider: .imap, email: "full@example.com", syncScope: .headers)
+        mock.folders = [
+            MailFolderCount(name: "INBOX", messages: 3, unseen: 0, selectable: true),
+            MailFolderCount(name: "Archive", messages: 1, unseen: 0, selectable: true)
+        ]
+        mock.store(makeSummary("1", account: account, subject: "Opened report"), mailbox: "INBOX", body: "Report")
+        mock.attachments["1"] = ("report.pdf", 20_000)
+        mock.store(makeSummary("2", account: account, subject: "Big photos"), mailbox: "INBOX", body: "Photos")
+        mock.attachments["2"] = ("photos.zip", 300_000)
+        mock.store(makeSummary("3", account: account, subject: "Plain note"), mailbox: "INBOX", body: "Note")
+        // The same message filed in a second folder (same Message-ID) is stored once.
+        mock.store(makeSummary("2", account: account, subject: "Big photos"), mailbox: "Archive", body: "Photos")
+
+        await coordinator.syncNow(account: account, provider: mock, policy: .default, store: store)
+        let cached = CachedMailProvider(account: account, base: mock, policy: .default, store: store, coordinator: coordinator)
+        _ = try await cached.getMessage(id: MessageLocator.imap(folder: "INBOX", uid: "1").wire)
+
+        account.syncScope = .everything
+        await coordinator.syncNow(account: account, provider: mock, policy: .default, store: store)
+        var stats = store.accountStats(accountID: account.id)
+        XCTAssertEqual(stats.envelopeCount, 4)
+        XCTAssertEqual(stats.contentCount, 3)
+        XCTAssertEqual(stats.fullCount, 3)
+        XCTAssertGreaterThan(stats.storedAttachmentBytes, 300_000)
+
+        let ranked = store.largestAttachments(accountID: account.id)
+        XCTAssertEqual(ranked.map(\.filename), ["photos.zip", "report.pdf"])
+        XCTAssertTrue(ranked.allSatisfy(\.isStored))
+        XCTAssertGreaterThan(ranked[0].size, ranked[1].size)
+        let fullBytes = store.stats().emlBytes
+
+        account.syncScope = .headers
+        await coordinator.syncNow(account: account, provider: mock, policy: .default, store: store)
+        stats = store.accountStats(accountID: account.id)
+        XCTAssertEqual(stats.fullCount, 1, "Only the opened message stays complete")
+        XCTAssertLessThan(store.stats().emlBytes, fullBytes / 2)
+        let after = store.largestAttachments(accountID: account.id)
+        XCTAssertEqual(after.map(\.filename), ["photos.zip", "report.pdf"], "Sizes stay listed after trimming")
+        XCTAssertEqual(after.map(\.isStored), [false, true])
+    }
+
+    func testRemovedAttachmentStaysOffUntilOpened() async throws {
+        let (store, tempDir) = makeTempStore("MailMCPOmitAttachmentTests")
+        defer { store.close(); try? FileManager.default.removeItem(at: tempDir) }
+        let coordinator = MailboxSyncCoordinator()
+        let mock = MockMailProvider()
+        let account = MailAccount(provider: .imap, email: "omit@example.com", syncScope: .everything)
+        mock.folders = [MailFolderCount(name: "INBOX", messages: 1, unseen: 0, selectable: true)]
+        mock.store(makeSummary("1", account: account, subject: "Big photos"), mailbox: "INBOX", body: "Photos inside")
+        mock.attachments["1"] = ("photos.zip", 300_000)
+        await coordinator.syncNow(account: account, provider: mock, policy: .default, store: store)
+        let before = store.stats()
+        XCTAssertGreaterThan(before.storedAttachmentBytes, 0)
+
+        let holders = store.contentsWithStoredAttachments(accountID: account.id)
+        XCTAssertEqual(holders.count, 1)
+        let freed = store.omitAttachments(accountID: account.id, contentKey: holders[0].contentKey, partIDs: holders[0].partIDs)
+        XCTAssertGreaterThan(freed, 300_000)
+        XCTAssertEqual(store.stats().storedAttachmentBytes, 0)
+        XCTAssertEqual(store.largestAttachments(accountID: account.id).map(\.isStored), [false])
+        XCTAssertTrue(store.contentsWithStoredAttachments(accountID: account.id).isEmpty)
+
+        let fetches = mock.rawFetches
+        await coordinator.syncNow(account: account, provider: mock, policy: .default, store: store)
+        XCTAssertEqual(mock.rawFetches, fetches, "Sync doesn't download a removed attachment again")
+        let cached = CachedMailProvider(account: account, base: mock, policy: .default, store: store, coordinator: coordinator)
+        let id = MessageLocator.imap(folder: "INBOX", uid: "1").wire
+        let message = try await cached.getMessage(id: id)
+        XCTAssertTrue(message.body.contains("Photos inside"))
+        XCTAssertEqual(message.attachments.map(\.filename), ["photos.zip"])
+
+        let attachmentID = try XCTUnwrap(message.attachments.first?.id)
+        let part = try await cached.attachmentBytes(messageID: id, attachmentID: attachmentID)
+        XCTAssertEqual(part?.data.count, 300_000)
+        XCTAssertEqual(mock.rawFetches, fetches + 1, "Opening it downloads the message again")
+        XCTAssertEqual(store.largestAttachments(accountID: account.id).map(\.isStored), [true])
+    }
+
+    func testCacheOffSendsEveryRequestToServer() async throws {
+        let (store, tempDir) = makeTempStore("MailMCPCacheOffTests")
+        defer { store.close(); try? FileManager.default.removeItem(at: tempDir) }
+        let coordinator = MailboxSyncCoordinator()
+        let mock = MockMailProvider()
+        let account = MailAccount(provider: .imap, email: "nocache@example.com")
         mock.folders = [MailFolderCount(name: "INBOX", messages: 1, unseen: 0, selectable: true)]
         mock.store(makeSummary("801", account: account, subject: "Quarterly report"), mailbox: "INBOX", body: "Report body")
 
@@ -521,231 +506,249 @@ final class MailSearchTests: XCTestCase {
         let spec = FolderSearchSpec(query: "Quarterly", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
 
         let first = try await cached.searchFoldered(spec)
-        let second = try await cached.searchFoldered(spec)
-        XCTAssertEqual(first.count, 1)
-        XCTAssertEqual(second.count, 1)
-        XCTAssertEqual(mock.searchCalls, 2, "With lazy caching off and no background sync, every search goes to the server")
-
+        _ = try await cached.searchFoldered(spec)
+        XCTAssertEqual(mock.searchCalls, 2)
         _ = try await cached.getMessage(id: first[0].id)
         _ = try await cached.getMessage(id: first[0].id)
         XCTAssertEqual(mock.getMessageCalls, 2)
         XCTAssertEqual(store.accountStats(accountID: account.id).envelopeCount, 0, "Nothing should be cached")
-        store.close()
     }
 
-    func testLazyCachingOffStillUsesBackgroundSyncedCopy() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MailMCPLazyOffProactiveTests-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let store = MailboxCacheStore(directoryURL: tempDir)
-        let coordinator = MailboxSyncCoordinator()
-        let mock = MockMailProvider()
-        let account = MailAccount(provider: .imap, email: "synced@example.com", syncScope: .recent)
-        mock.folders = [MailFolderCount(name: "INBOX", messages: 1, unseen: 0, selectable: true)]
-        mock.store(makeSummary("901", account: account, subject: "Payroll notice"), mailbox: "INBOX", body: "Payroll body")
-
-        let policy = CacheSyncPolicy(enabled: false)
-        await coordinator.syncNow(account: account, provider: mock, policy: policy, store: store)
-        let searchesAfterSync = mock.searchCalls
-
-        let cached = CachedMailProvider(account: account, base: mock, policy: policy, store: store, coordinator: coordinator)
-        let hits = try await cached.searchFoldered(
-            FolderSearchSpec(query: "Payroll", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
-        )
-        XCTAssertEqual(hits.count, 1)
-        XCTAssertEqual(mock.searchCalls, searchesAfterSync, "Background-synced mailbox answers locally even with lazy caching off")
-        store.close()
-    }
-
-    func testPagingPastPartiallySyncedWindowIsNotServedFromCache() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MailMCPPagingEdgeTests-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let store = MailboxCacheStore(directoryURL: tempDir)
-        let account = MailAccount(provider: .imap, email: "window@example.com", syncScope: .recent)
+    func testPagingPastPartiallySyncedWindowIsNotServedFromCache() {
+        let (store, tempDir) = makeTempStore("MailMCPPagingEdgeTests")
+        defer { store.close(); try? FileManager.default.removeItem(at: tempDir) }
+        let account = MailAccount(provider: .imap, email: "window@example.com")
         let oldest = Date().addingTimeInterval(-30 * 86_400)
         store.saveFolders([MailFolderCount(name: "INBOX", messages: 900, unseen: 0, selectable: true)], accountID: account.id)
-        store.updateFolderSyncState(
-            accountID: account.id,
-            folderName: "INBOX",
-            watermark: "w",
-            syncedCount: 500,
-            oldestSyncedAt: oldest,
-            isFullySynced: false
-        )
-        let policy = CacheSyncPolicy.default.effective(for: account)
+        store.updateFolderSyncState(accountID: account.id, folderName: "INBOX", watermark: "w", syncedCount: 500, oldestSyncedAt: oldest, isFullySynced: false)
 
         XCTAssertTrue(store.canSatisfyFromCache(
             accountID: account.id, mailboxes: ["INBOX"], query: "",
-            after: nil, before: oldest.addingTimeInterval(10 * 86_400), policy: policy
+            after: nil, before: oldest.addingTimeInterval(10 * 86_400)
         ), "Pages inside the synced window stay local")
         XCTAssertFalse(store.canSatisfyFromCache(
             accountID: account.id, mailboxes: ["INBOX"], query: "",
-            after: nil, before: oldest.addingTimeInterval(3_600), policy: policy
+            after: nil, before: oldest.addingTimeInterval(3_600)
         ), "Pages at the edge of the synced window go to the server")
-        store.close()
     }
 
     func testScheduledSyncSkipsWhenWatermarkUnchanged() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MailMCPScheduledTests-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let store = MailboxCacheStore(directoryURL: tempDir)
+        let (store, tempDir) = makeTempStore("MailMCPScheduledTests")
+        defer { store.close(); try? FileManager.default.removeItem(at: tempDir) }
         let coordinator = MailboxSyncCoordinator()
         let mock = MockMailProvider()
-        let account = MailAccount(provider: .imap, email: "sched@example.com", syncScope: .recent, syncSchedule: .every15Minutes)
+        let account = MailAccount(provider: .imap, email: "sched@example.com", syncSchedule: .every15Minutes)
         mock.folders = [MailFolderCount(name: "INBOX", messages: 1, unseen: 0, selectable: true)]
         mock.currentWatermark = "imap:m=1:u=1"
         mock.store(makeSummary("1001", account: account, subject: "Weekly digest"), mailbox: "INBOX", body: "Digest")
 
         await coordinator.scheduledSync(account: account, provider: mock, policy: .default, store: store)
-        let searchesAfterFirst = mock.searchCalls
-        XCTAssertGreaterThan(searchesAfterFirst, 0, "First scheduled run performs a real sync")
+        XCTAssertEqual(mock.mirrorCalls, 1, "First scheduled run performs a real pass")
 
         await coordinator.scheduledSync(account: account, provider: mock, policy: .default, store: store)
-        XCTAssertEqual(mock.searchCalls, searchesAfterFirst, "Unchanged watermark skips the heavy sync")
+        XCTAssertEqual(mock.mirrorCalls, 1, "Unchanged watermark skips the pass")
 
         mock.currentWatermark = "imap:m=2:u=2"
         await coordinator.scheduledSync(account: account, provider: mock, policy: .default, store: store)
-        XCTAssertGreaterThan(mock.searchCalls, searchesAfterFirst, "Changed watermark triggers a real sync")
-        store.close()
+        XCTAssertEqual(mock.mirrorCalls, 2, "Changed watermark triggers a pass")
     }
 
-    func testFreeSpaceRemovesOldestMailFirstAndResetsCoverage() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MailMCPFreeSpaceTests-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let store = MailboxCacheStore(directoryURL: tempDir)
-        let account = MailAccount(provider: .imap, email: "free@example.com")
-        let bigBody = String(repeating: "lorem ipsum dolor ", count: 2_000)
-        let firstDate = MailSearchQuery.parseDate("2026-01-01")!
-
-        for index in 0..<40 {
-            let summary = makeSummary("\(index)", account: account, subject: "Message \(index)")
-            store.saveMessage(MailMessage(
-                id: summary.id, accountID: account.id, accountEmail: account.email, threadID: nil,
-                from: summary.from, to: summary.to, cc: [], bcc: [], subject: summary.subject,
-                date: firstDate.addingTimeInterval(Double(index) * 86_400), body: bigBody, bodyHTML: nil,
-                isUnread: false, labels: [], attachments: [], mailbox: "INBOX", mailboxKind: "inbox"
-            ))
-        }
-        // Opening the oldest message must not protect it.
-        XCTAssertNotNil(store.getMessage(accountID: account.id, id: "0"))
-        store.updateFolderSyncState(
-            accountID: account.id, folderName: "INBOX", watermark: "w",
-            syncedCount: 40, oldestSyncedAt: Date.distantPast, isFullySynced: true
-        )
-        let spec = FolderSearchSpec(query: "Message", mailboxes: ["INBOX"], after: nil, before: nil, limit: 10)
-        store.recordLazyQuery(accountID: account.id, request: spec, watermark: nil)
-
-        let before = store.usedBytes()
-        XCTAssertGreaterThan(before, 1_000_000)
-
-        let result = store.freeSpace(bytes: 500_000)
-        XCTAssertGreaterThan(result.messagesRemoved, 0)
-        XCTAssertLessThan(result.messagesRemoved, 40, "Frees roughly the requested amount, not everything")
-        XCTAssertGreaterThan(result.bytesFreed, 0)
-        XCTAssertLessThan(store.usedBytes(), before)
-        XCTAssertEqual(result.accountIDs, [account.id])
-        XCTAssertNil(store.getMessage(accountID: account.id, id: "0"), "Oldest mail goes first, even if recently opened")
-        XCTAssertNotNil(store.getMessage(accountID: account.id, id: "39"), "Newest mail is kept")
-        XCTAssertFalse(store.hasLazyQueryCached(accountID: account.id, request: spec), "Query cache is invalidated")
-        XCTAssertFalse(
-            store.cachedFolders(accountID: account.id).contains { $0.isFullySynced },
-            "Sync coverage is reset so reads go to the server"
-        )
-        store.close()
-    }
-
-    func testRecentSyncMirrorsInboxBodiesWithoutTrimming() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MailMCPRecentTests-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let store = MailboxCacheStore(directoryURL: tempDir)
-        let coordinator = MailboxSyncCoordinator()
-        let mock = MockMailProvider()
-        let account = MailAccount(provider: .imap, email: "recent@example.com", syncRecentCount: 2)
-        mock.folders = [
-            MailFolderCount(name: "INBOX", messages: 3, unseen: 0, selectable: true),
-            MailFolderCount(name: "Trash", messages: 1, unseen: 0, selectable: true)
-        ]
-        for (id, day) in [("1", "2026-10-01"), ("2", "2026-10-02"), ("3", "2026-10-03")] {
-            var summary = makeSummary(id, account: account, subject: "Inbox \(id)")
-            summary.date = MailSearchQuery.parseDate(day)
-            mock.store(summary, mailbox: "INBOX", body: "Body \(id)")
-        }
-        mock.store(makeSummary("9", account: account, subject: "Trashed"), mailbox: "Trash", body: "Trash body")
-
-        // An older Inbox message cached earlier by a lazy read must survive the sync.
-        var old = makeSummary("0", account: account, subject: "Old lazy read")
-        old.date = MailSearchQuery.parseDate("2025-01-01")
-        old.id = MessageLocator.imap(folder: "INBOX", uid: "0").wire
-        store.saveSummaries([old])
-
-        await coordinator.syncNow(account: account, provider: mock, policy: .default, store: store)
-
-        let stats = store.accountStats(accountID: account.id)
-        XCTAssertEqual(stats.envelopeCount, 4, "3 Inbox headers plus the older lazy copy; Trash is skipped")
-        XCTAssertEqual(stats.bodyCount, 2, "Bodies for the newest 2 Inbox messages")
-        XCTAssertEqual(mock.getMessageCalls, 2)
-        XCTAssertEqual(
-            store.search(accountID: account.id, mailboxes: ["INBOX"], query: "Old lazy", after: nil, before: nil, limit: 5).count,
-            1,
-            "Recent windows never trim older cached mail"
-        )
-        store.close()
-    }
-
-    func testNewAccountsDefaultToRecentThousand() {
+    func testNewAccountsDefaultToHeadersOnly() {
         let account = MailAccount(provider: .gmail, email: "new@example.com")
-        XCTAssertEqual(account.syncScope, .recent)
-        XCTAssertEqual(account.syncRecentCount, 1000)
+        XCTAssertEqual(account.syncScope, .headers)
         XCTAssertNotEqual(account.syncSchedule, .manual)
-        XCTAssertEqual(CacheSyncPolicy.default.cacheLimitMB, 10_000)
-        XCTAssertEqual(AccountSyncScope.off.title, "Off (lazy sync only)")
+        XCTAssertEqual(AccountSyncScope.allCases.map(\.title), ["Headers only", "Everything except attachments", "Everything"])
+        XCTAssertEqual(AccountSyncScope.allCases.map(\.level), [.headers, .text, .full])
     }
 
-    func testLegacyCacheOverrideMigratesToSyncScope() throws {
-        func decode(_ legacy: String?) throws -> MailAccount {
-            var json: [String: Any] = [
-                "id": UUID().uuidString,
-                "provider": "imap",
-                "email": "legacy@example.com"
-            ]
-            if let legacy { json["cacheOverride"] = legacy }
-            let data = try JSONSerialization.data(withJSONObject: json)
-            return try JSONDecoder().decode(MailAccount.self, from: data)
+    func testOlderSyncPoliciesMigrateToHeadersOnly() throws {
+        func decode(_ fields: [String: Any]) throws -> MailAccount {
+            var json: [String: Any] = ["id": UUID().uuidString, "provider": "imap", "email": "legacy@example.com"]
+            json.merge(fields) { $1 }
+            return try JSONDecoder().decode(MailAccount.self, from: JSONSerialization.data(withJSONObject: json))
         }
-        // Mailboxes that were Off before policy v2 move to the Recent 1,000 default.
-        XCTAssertEqual(try decode(nil).syncScope, .recent)
-        XCTAssertEqual(try decode(nil).syncRecentCount, 1000)
-        XCTAssertEqual(try decode(nil).syncSchedule, MailAccount.defaultSyncSchedule)
-        XCTAssertEqual(try decode("useDefault").syncScope, .recent)
-        XCTAssertEqual(try decode("lazy").syncScope, .recent)
-        XCTAssertEqual(try decode("rollingWindow").syncScope, .recent)
-        XCTAssertEqual(try decode("timeWindow").syncScope, .days)
-        XCTAssertEqual(try decode("fullSync").syncScope, .everything)
-        XCTAssertEqual(try decode("fullSync").syncSchedule, .manual)
+        XCTAssertEqual(try decode([:]).syncScope, .headers)
+        XCTAssertEqual(try decode(["syncScope": "recent", "syncPolicyVersion": 2]).syncScope, .headers)
+        XCTAssertEqual(try decode(["syncScope": "off", "syncPolicyVersion": 2]).syncScope, .headers)
+        XCTAssertEqual(try decode(["syncScope": "everything", "syncPolicyVersion": 2]).syncScope, .headers)
+        XCTAssertEqual(try decode(["syncSchedule": "manual", "syncPolicyVersion": 2]).syncSchedule, .manual)
+        XCTAssertEqual(try decode(["syncSchedule": "manual"]).syncSchedule, MailAccount.defaultSyncSchedule)
+
+        XCTAssertEqual(try decode(["syncScope": "noAttachments", "syncPolicyVersion": 3]).syncScope, .noAttachments)
+        XCTAssertEqual(try decode(["syncScope": "everything", "syncPolicyVersion": 3]).syncScope, .headers, "1.6’s Everything without bodies")
+
+        let current = try decode(["syncOption": "everything", "syncScope": "everything", "syncPolicyVersion": 4])
+        XCTAssertEqual(current.syncScope, .everything)
+        let encoded = try JSONEncoder().encode(current)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(json["syncOption"] as? String, "everything")
+        XCTAssertEqual(json["syncScope"] as? String, "everything", "A value MailMCP 1.6 can still decode")
+        XCTAssertEqual(try JSONDecoder().decode(MailAccount.self, from: encoded).syncScope, .everything)
+
+        // MailMCP 1.6 re-saving the vault drops `syncOption`; the mailbox falls back to Headers only.
+        XCTAssertEqual(try decode(["syncScope": "everything", "syncPolicyVersion": 4]).syncScope, .headers)
     }
 
-    func testExplicitOffChoiceSurvivesPolicyMigration() throws {
-        var account = MailAccount(provider: .imap, email: "off@example.com")
-        account.syncScope = .off
-        let data = try JSONEncoder().encode(account)
-        let decoded = try JSONDecoder().decode(MailAccount.self, from: data)
-        XCTAssertEqual(decoded.syncScope, .off)
+    func testKeepRemovedMailDefaultsOffAndSurvivesSaving() throws {
+        XCTAssertFalse(CacheSyncPolicy.default.keepRemovedMail)
+        let legacy = try JSONDecoder().decode(CacheSyncPolicy.self, from: Data(#"{"cooldownSeconds": 30}"#.utf8))
+        XCTAssertFalse(legacy.keepRemovedMail)
+        let on = CacheSyncPolicy(keepRemovedMail: true)
+        XCTAssertTrue(try JSONDecoder().decode(CacheSyncPolicy.self, from: JSONEncoder().encode(on)).keepRemovedMail)
+    }
+}
 
-        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        legacy.removeValue(forKey: "syncPolicyVersion")
-        legacy["syncRecentCount"] = 500
-        let migrated = try JSONDecoder().decode(MailAccount.self, from: JSONSerialization.data(withJSONObject: legacy))
-        XCTAssertEqual(migrated.syncScope, .recent)
-        XCTAssertEqual(migrated.syncRecentCount, 1000)
+final class TextQueryTests: XCTestCase {
+    func testAlternativesPhrasesAndExclusions() {
+        let query = TextQuery.parse(#"invoice OR receipt "order confirmation" -draft"#)
+        XCTAssertEqual(query.groups, [["invoice", "receipt"], ["order confirmation"]])
+        XCTAssertEqual(query.excluded, ["draft"])
+        XCTAssertEqual(query.ftsExpression, #"("invoice" OR "receipt") AND "order confirmation" NOT "draft""#)
+    }
+
+    func testBracketGroupsAndPipes() {
+        XCTAssertEqual(TextQuery.parse("(flight trip journey) Tokyo").groups, [["flight", "trip", "journey"], ["Tokyo"]])
+        XCTAssertEqual(TextQuery.parse("{refund reimbursement}").groups, [["refund", "reimbursement"]])
+        XCTAssertEqual(TextQuery.parse("cancel | cancellation").groups, [["cancel", "cancellation"]])
+        XCTAssertNil(TextQuery.parse("-spam").ftsExpression)
+        XCTAssertTrue(TextQuery.parse("   ").isEmpty)
+    }
+
+    func testCacheSearchMatchesAnyAlternative() {
+        let (store, dir): (MailboxCacheStore, URL) = {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("TextQueryTests-\(UUID().uuidString)", isDirectory: true)
+            return (MailboxCacheStore(directoryURL: dir), dir)
+        }()
+        defer { store.close(); try? FileManager.default.removeItem(at: dir) }
+        let account = MailAccount(provider: .imap, email: "q@example.com")
+        let subjects = ["Your flight to Tokyo", "Trip itinerary: Osaka", "Hotel booking Tokyo", "Draft trip Tokyo notes"]
+        store.saveSummaries(subjects.enumerated().map { index, subject in
+            MailSummary(
+                id: MessageLocator.imap(folder: "INBOX", uid: "\(index + 1)").wire, accountID: account.id, accountEmail: account.email,
+                from: "a@example.com", to: [account.email], subject: subject,
+                date: Date(timeIntervalSince1970: 1_700_000_000 + Double(index)), snippet: "", isUnread: false,
+                labels: [], mailbox: "INBOX", mailboxKind: "inbox"
+            )
+        })
+        let hits = store.search(accountID: account.id, mailboxes: ["INBOX"], query: "(flight trip) Tokyo -draft", after: nil, before: nil, limit: 10)
+        XCTAssertEqual(hits.map(\.subject), ["Your flight to Tokyo"])
+        let either = store.search(accountID: account.id, mailboxes: ["INBOX"], query: "Osaka OR hotel", after: nil, before: nil, limit: 10)
+        XCTAssertEqual(Set(either.map(\.subject)), ["Trip itinerary: Osaka", "Hotel booking Tokyo"])
+    }
+}
+
+final class EMLTests: XCTestCase {
+    private let raw = Data("""
+    From: Ann <ann@example.com>\r
+    To: me@example.com\r
+    Subject: =?UTF-8?B?Q2Fmw6k=?= plans\r
+    Date: Tue, 3 Nov 2026 09:15:00 +0000 (UTC)\r
+    Message-ID: <abc@example.com>\r
+    References: <root@example.com> <abc-parent@example.com>\r
+    MIME-Version: 1.0\r
+    Content-Type: multipart/mixed; boundary="b1"\r
+    \r
+    --b1\r
+    Content-Type: text/plain; charset=utf-8\r
+    \r
+    See you at the café.\r
+    --b1\r
+    Content-Type: application/pdf; name="menu.pdf"\r
+    Content-Disposition: attachment; filename="menu.pdf"\r
+    Content-Transfer-Encoding: base64\r
+    \r
+    \(Data(repeating: 0x41, count: 3_000).base64EncodedString(options: .lineLength76Characters))\r
+    --b1--\r
+
+    """.utf8)
+
+    func testEnvelopeAndThreadKey() {
+        let envelope = EML.envelope(of: raw)
+        XCTAssertEqual(envelope.subject, "Café plans")
+        XCTAssertEqual(envelope.messageID, "<abc@example.com>")
+        XCTAssertEqual(envelope.threadKey, "<root@example.com>")
+        XCTAssertNotNil(envelope.date)
+        XCTAssertEqual(EML.storedLevel(raw), .full)
+    }
+
+    func testDowngradeKeepsHeadersAndTextAndDropsAttachmentBytes() {
+        let text = EML.downgrade(raw, to: .text)
+        XCTAssertEqual(EML.storedLevel(text), .text)
+        XCTAssertLessThan(text.count, raw.count / 2)
+        let parsed = MIMEParser.parse(raw: text)
+        XCTAssertTrue(parsed.text.contains("See you at the café."))
+        XCTAssertEqual(parsed.attachments.map(\.filename), ["menu.pdf"], "Attachments stay listed as placeholders")
+        XCTAssertEqual(EML.envelope(of: text).subject, "Café plans")
+
+        let headers = EML.downgrade(raw, to: .headers)
+        XCTAssertEqual(EML.storedLevel(headers), .headers)
+        XCTAssertEqual(EML.envelope(of: headers).messageID, "<abc@example.com>")
+        XCTAssertEqual(EML.downgrade(text, to: .text), text, "Downgrading to the same level is a no-op")
+    }
+
+    func testContentKeyIsSharedByCopiesOfOneMessage() {
+        let a = MailboxCacheStore.contentKey(rfcMessageID: "<abc@example.com>", fallback: "imap|INBOX|1")
+        let b = MailboxCacheStore.contentKey(rfcMessageID: "<abc@example.com>", fallback: "imap|Archive|7")
+        XCTAssertEqual(a, b)
+        XCTAssertTrue(a.hasPrefix("m:"))
+        XCTAssertEqual(MailboxCacheStore.contentKey(rfcMessageID: nil, fallback: "graph-1"), "id:graph-1")
+    }
+
+    func testStoredFilesAreExcludedFromSpotlight() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("EMLStore-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = EMLStore(root: dir.appendingPathComponent("mail.noindex", isDirectory: true))
+        let account = UUID()
+        let written = try store.write(raw, accountID: account, contentKey: "m:abc")
+        XCTAssertEqual(store.read(written.path), raw)
+        XCTAssertTrue(written.path.hasSuffix(".eml"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("mail.noindex/.metadata_never_index").path))
+        store.deleteAccount(account)
+        XCTAssertNil(store.read(written.path))
+    }
+}
+
+final class IMAPMirrorParsingTests: XCTestCase {
+    func testFetchRecordWithLiteralsFlagsAndSections() throws {
+        let header = Data("Message-ID: <x@y>\r\n\r\n".utf8)
+        let line = IMAPResponseLine(segments: [
+            .text(#"* 3 FETCH (UID 42 FLAGS (\Seen \Flagged) RFC822.SIZE 1234 MODSEQ (77) INTERNALDATE "03-Nov-2026 09:15:00 +0000" BODY[HEADER.FIELDS (MESSAGE-ID)] {\#(header.count)}"#),
+            .literal(header),
+            .text(")")
+        ])
+        let record = try XCTUnwrap(IMAPFetchRecord.parse(line))
+        XCTAssertEqual(record.sequence, 3)
+        XCTAssertEqual(record.uid, 42)
+        XCTAssertEqual(record.flags, [#"\Seen"#, #"\Flagged"#])
+        XCTAssertEqual(record.size, 1234)
+        XCTAssertEqual(record.modSeq, 77)
+        XCTAssertEqual(record.sections["HEADER.FIELDS (MESSAGE-ID)"], header)
+        XCTAssertNotNil(RFC822.date(from: record.internalDate))
+    }
+
+    func testBodyStructureLeavesAndAttachments() throws {
+        var parser = IMAPValueParser(text: #"(("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 120 4 NIL NIL NIL)("TEXT" "HTML" ("CHARSET" "utf-8") NIL NIL "QUOTED-PRINTABLE" 900 20 NIL NIL NIL) "ALTERNATIVE")"#)
+        let alternative = try XCTUnwrap(parser.parseAll().first)
+        var outer = IMAPValueParser(text: #"("APPLICATION" "PDF" ("NAME" "a.pdf") NIL NIL "BASE64" 4000 NIL ("ATTACHMENT" ("FILENAME" "a.pdf")) NIL)"#)
+        let pdf = try XCTUnwrap(outer.parseAll().first)
+        let mixed = IMAPValue.list([alternative, pdf, .string(Data("MIXED".utf8))])
+
+        let leaves = IMAPBodyPart.leaves(of: mixed)
+        XCTAssertEqual(leaves.map(\.section), ["1.1", "1.2", "2"])
+        XCTAssertEqual(leaves.map(\.mimeType).map { $0.lowercased() }, ["text/plain", "text/html", "application/pdf"])
+        XCTAssertEqual(leaves.map(\.isAttachment), [false, false, true])
+        XCTAssertEqual(leaves[2].filename, "a.pdf")
+        XCTAssertEqual(leaves[2].decodedSize, 3000)
+    }
+
+    func testModifiedUTF7MailboxNames() {
+        XCTAssertEqual(IMAPMailboxName.decode("INBOX"), "INBOX")
+        XCTAssertEqual(IMAPMailboxName.decode("&ZeVnLIqe-"), "日本語")
+        XCTAssertEqual(IMAPMailboxName.decode("Caf&AOk-"), "Café")
+        XCTAssertEqual(IMAPMailboxName.decode("A&-B"), "A&B")
+        for name in ["日本語", "Café", "A&B", "[Gmail]/Sent Mail"] {
+            XCTAssertEqual(IMAPMailboxName.decode(IMAPMailboxName.encode(name)), name)
+        }
     }
 }
 
@@ -760,6 +763,11 @@ final class MockMailProvider: MailProviding, @unchecked Sendable {
     var watermarkCalls = 0
     var searchCalls = 0
     var getMessageCalls = 0
+    var mirrorCalls = 0
+    var rawFetches = 0
+    /// Attachment name and size, keyed by the id passed to `store` (shared by every folder copy).
+    var attachments: [String: (name: String, bytes: Int)] = [:]
+    private var originalIDs: [String: String] = [:]
 
     func fetchWatermark() async throws -> String {
         if unreachable { throw MailMCPError.network("unreachable") }
@@ -767,10 +775,18 @@ final class MockMailProvider: MailProviding, @unchecked Sendable {
         return currentWatermark
     }
 
+    /// Deletes the message stored under `id` from `mailbox`, as if it was deleted on the server.
+    func remove(_ id: String, mailbox: String) {
+        let wire = MessageLocator.imap(folder: mailbox, uid: id).wire
+        messagesByMailbox[mailbox]?.removeAll { $0.id == wire }
+    }
+
+    /// Lists `summary` in `mailbox`. Copies stored under the same id in several folders share one Message-ID.
     func store(_ summary: MailSummary, mailbox: String, body: String) {
         var row = summary
         row.id = MessageLocator.imap(folder: mailbox, uid: summary.id).wire
         row.mailbox = mailbox
+        originalIDs[row.id] = summary.id
         messagesByMailbox[mailbox, default: []].append(row)
         bodies[row.id] = MailMessage(
             id: row.id,
@@ -867,6 +883,79 @@ final class MockMailProvider: MailProviding, @unchecked Sendable {
     func deleteDraft(id: String) async throws {}
     func fileMessage(id: String, folder: String?, addLabels: [String], removeLabels: [String]) async throws {}
     func frequentContacts(limit: Int) async throws -> [MailContact] { [] }
+
+    /// The message as RFC 822 source, with a base64 attachment when one is registered.
+    func rawMessage(id: String) -> Data? {
+        guard let message = bodies[id] else { return nil }
+        let original = originalIDs[id] ?? id
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "EEE, d MMM yyyy HH:mm:ss Z"
+        var lines = [
+            "From: \(message.from)",
+            "To: \(message.to.joined(separator: ", "))",
+            "Subject: \(message.subject)",
+            "Message-ID: <\(original)@mock.example>",
+            "MIME-Version: 1.0"
+        ]
+        if let date = message.date { lines.append("Date: \(formatter.string(from: date))") }
+        if let attachment = attachments[original] {
+            let payload = Data(repeating: 0x41, count: attachment.bytes).base64EncodedString(options: .lineLength76Characters)
+            lines += [
+                "Content-Type: multipart/mixed; boundary=\"mock\"", "",
+                "--mock", "Content-Type: text/plain; charset=utf-8", "", message.body,
+                "--mock", "Content-Type: application/octet-stream; name=\"\(attachment.name)\"",
+                "Content-Disposition: attachment; filename=\"\(attachment.name)\"",
+                "Content-Transfer-Encoding: base64", "", payload,
+                "--mock--", ""
+            ]
+        } else {
+            lines += ["Content-Type: text/plain; charset=utf-8", "", message.body, ""]
+        }
+        return Data(lines.joined(separator: "\r\n").utf8)
+    }
+}
+
+extension MockMailProvider: MailMirrorSource {
+    /// Lists every folder as fully synced, stores headers, then brings content up to the context's level.
+    func mirror(_ context: MirrorContext) async throws -> Bool {
+        if unreachable { throw MailMCPError.network("unreachable") }
+        mirrorCalls += 1
+        let account = context.account
+        context.store.saveFolders(folders, accountID: account.id)
+        for folder in folders {
+            var rows: [MirrorRow] = []
+            var headers: [(key: String, header: Data, rawSize: Int?)] = []
+            for summary in messagesByMailbox[folder.name] ?? [] {
+                guard let raw = rawMessage(id: summary.id) else { continue }
+                let header = EML.headerBlock(of: raw)
+                let row = MailMirror.row(
+                    account: account, id: summary.id, mailbox: folder.name, uid: nil,
+                    header: header, flags: summary.labels, isUnread: summary.isUnread
+                )
+                rows.append(row)
+                headers.append((row.contentKey, header, raw.count))
+            }
+            context.store.saveMirrorRows(rows)
+            MailMirror.saveHeaderContent(headers, context: context)
+            context.store.updateFolderSyncState(
+                accountID: account.id, folderName: folder.name, watermark: currentWatermark,
+                syncedCount: rows.count, oldestSyncedAt: rows.compactMap(\.summary.date).min(), isFullySynced: true
+            )
+        }
+        let listed = Set(folders.flatMap { messagesByMailbox[$0.name] ?? [] }.map(\.id))
+        let local = context.store.accountRowIDs(accountID: account.id)
+        context.store.deleteRows(accountID: account.id, ids: local.keys.filter { !listed.contains($0) })
+        guard context.level > .headers else { return true }
+        return try await MailMirror.upgradeByRaw(context, source: self)
+    }
+
+    func fetchRaw(id: String) async throws -> Data {
+        if unreachable { throw MailMCPError.network("unreachable") }
+        rawFetches += 1
+        guard let raw = rawMessage(id: id) else { throw MailMCPError.provider("not found") }
+        return raw
+    }
 }
 
 final class OAuthLoopbackTests: XCTestCase {

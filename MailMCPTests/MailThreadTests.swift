@@ -117,28 +117,6 @@ final class MailThreadTests: XCTestCase {
         XCTAssertEqual(other.localizedDescription, "Bad UID")
     }
 
-    func testThreadRefreshForgetsIMAPWatermarksOnce() {
-        let (store, dir) = makeStore()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let gmail = MailAccount(provider: .gmail, email: "g@example.com")
-        store.saveSummaries([summary("imap|INBOX|1", thread: "<own@x>", from: "Ann", minutesAgo: 1)])
-        store.saveAccountWatermark(accountID: account.id, watermark: "uidnext:5", syncedAt: Date())
-        store.saveAccountWatermark(accountID: gmail.id, watermark: "history:1", syncedAt: Date())
-
-        store.refreshIMAPThreadIDsIfNeeded()
-        XCTAssertEqual(store.accountWatermark(accountID: account.id).watermark, "uidnext:5", "waits for the preview backfill")
-
-        store.backfillPreviewsIfNeeded()
-        store.refreshIMAPThreadIDsIfNeeded()
-        XCTAssertNil(store.accountWatermark(accountID: account.id).watermark)
-        XCTAssertEqual(store.accountWatermark(accountID: gmail.id).watermark, "history:1")
-
-        store.saveAccountWatermark(accountID: account.id, watermark: "uidnext:6", syncedAt: Date())
-        store.refreshIMAPThreadIDsIfNeeded()
-        XCTAssertEqual(store.accountWatermark(accountID: account.id).watermark, "uidnext:6")
-        store.close()
-    }
-
     // MARK: - IMAP UIDs are per folder
 
     private func message(_ id: String, folder: String, body: String, unread: Bool = true) -> MailMessage {
@@ -153,29 +131,23 @@ final class MailThreadTests: XCTestCase {
         let (store, dir) = makeStore()
         defer { store.close(); try? FileManager.default.removeItem(at: dir) }
         store.saveMessages([message("imap|INBOX|9", folder: "INBOX", body: "Newsletter")])
-        store.saveSummaries([summary("imap|%5BGmail%5D%2FSpam|9", thread: nil, from: "Lainey", minutesAgo: 1, folder: "[Gmail]/Spam")])
+        store.saveSummaries([summary("imap|%5BGmail%5D%2FSpam|9", thread: nil, from: "Promo Sender", minutesAgo: 1, folder: "[Gmail]/Spam")])
 
         XCTAssertNil(store.getMessage(accountID: account.id, id: "imap|%5BGmail%5D%2FSpam|9"), "uncached body must go to the server")
         store.applyModify(accountID: account.id, id: "imap|%5BGmail%5D%2FSpam|9", action: .markRead, label: nil)
         XCTAssertEqual(store.getMessage(accountID: account.id, id: "imap|INBOX|9")?.isUnread, true)
     }
 
-    func testIMAPMoveDropsTheStaleRowAndRepairRemovesMislabeledOnes() {
+    func testIMAPMoveDropsTheStaleRow() {
         let (store, dir) = makeStore()
         defer { store.close(); try? FileManager.default.removeItem(at: dir) }
         store.saveMessages([message("imap|INBOX|9", folder: "INBOX", body: "Newsletter")])
         store.saveSummaries([
-            summary("imap|%5BGmail%5D%2FSpam|9", thread: nil, from: "Lainey", minutesAgo: 1, folder: "[Gmail]/Spam"),
-            summary("imap|%5BGmail%5D%2FSpam|5", thread: nil, from: "Old", minutesAgo: 2, folder: "INBOX")
+            summary("imap|%5BGmail%5D%2FSpam|9", thread: nil, from: "Promo Sender", minutesAgo: 1, folder: "[Gmail]/Spam")
         ])
         let inbox = { store.search(accountID: self.account.id, mailboxes: ["INBOX"], query: "", after: nil, before: nil, limit: 10).map(\.id) }
 
         store.applyFileMessage(accountID: account.id, id: "imap|%5BGmail%5D%2FSpam|9", folder: "INBOX", addLabels: [], removeLabels: [])
-        XCTAssertEqual(Set(inbox()), ["imap|INBOX|9", "imap|%5BGmail%5D%2FSpam|5"])
-
-        store.backfillPreviewsIfNeeded()
-        store.refreshIMAPThreadIDsIfNeeded()
-        store.dropMislabeledIMAPRowsIfNeeded()
         XCTAssertEqual(inbox(), ["imap|INBOX|9"])
     }
 }

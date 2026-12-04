@@ -43,6 +43,15 @@ enum MessageLocator: Hashable, Sendable {
         return nil
     }
 
+    /// Gmail labels the server lists but refuses to open are mirrored through All Mail. Their ids keep the label as
+    /// folder and carry All Mail's UID behind this prefix, so nothing takes it for a UID inside the label.
+    static let allMailUIDPrefix = "all:"
+
+    var allMailUID: UInt32? {
+        guard case .imap(_, let uid) = self, uid.hasPrefix(Self.allMailUIDPrefix) else { return nil }
+        return UInt32(uid.dropFirst(Self.allMailUIDPrefix.count))
+    }
+
     var isIMAP: Bool {
         if case .imap = self { return true }
         return false

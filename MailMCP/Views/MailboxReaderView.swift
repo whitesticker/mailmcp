@@ -54,6 +54,7 @@ enum ReaderFolders {
     }
 
     private static func icon(for name: String, kind: MailboxKind) -> String {
+        if name == MailboxCacheStore.removedFolder { return "externaldrive.badge.xmark" }
         switch name.uppercased() {
         case "STARRED": return "star"
         case "IMPORTANT": return "tag"
@@ -72,6 +73,7 @@ enum ReaderFolders {
     }
 
     private static func rank(_ folder: ReaderFolder) -> Int {
+        if folder.name == MailboxCacheStore.removedFolder { return 9 }
         switch folder.name.uppercased() {
         case "STARRED": return 1
         case "IMPORTANT": return 2
@@ -252,8 +254,11 @@ final class MailboxReaderModel: ObservableObject {
         return appState.settings(for: account).cachePolicy.effective(for: account).cacheActive
     }
 
+    /// The local folder of kept copies; nothing in it can go back to the server.
+    var isRemovedFolder: Bool { folder == MailboxCacheStore.removedFolder }
+
     var canArchive: Bool {
-        guard let account else { return false }
+        guard let account, !isRemovedFolder else { return false }
         if account.provider == .gmail { return folderKind == .inbox }
         return ![.archive, .all, .trash, .drafts].contains(folderKind)
     }
@@ -261,9 +266,9 @@ final class MailboxReaderModel: ObservableObject {
     var canTrash: Bool { folderKind != .trash }
 
     func moveDestinations() -> [ReaderFolder] {
-        guard let appState, let account else { return [] }
+        guard let appState, let account, !isRemovedFolder else { return [] }
         return ReaderFolders.visible(appState.mailFolders(for: account))
-            .filter { $0.name != folder && $0.kind != .drafts && $0.kind != .sent }
+            .filter { $0.name != folder && $0.name != MailboxCacheStore.removedFolder && $0.kind != .drafts && $0.kind != .sent }
     }
 
     func start(appState: AppState) {
@@ -407,7 +412,7 @@ final class MailboxReaderModel: ObservableObject {
     }
 
     func cacheDidChange() {
-        guard cacheActive, activeQuery.isEmpty, !isRefreshing, account?.syncScope != .off else { return }
+        guard cacheActive, activeQuery.isEmpty, !isRefreshing, account != nil else { return }
         let held = Set(incoming.map(\.id))
         let cached = cachedPage(limit: max(messages.count, Self.pageSize) + incoming.count + Self.pageSize)
         guard !cached.isEmpty else { return }
@@ -735,6 +740,15 @@ final class MailboxReaderModel: ObservableObject {
         }
     }
 
+    /// `isUnread(_:)` for a row's context menu; the row already knows its conversation's state, so only the
+    /// selected message is looked up.
+    func isUnread(_ id: String, in row: ConversationRow) -> Bool {
+        if !showsConversation, id == selectedID, let message = messages.first(where: { $0.id == id }) {
+            return message.isUnread
+        }
+        return row.isUnread
+    }
+
     /// Whether any listed message in `id`'s conversation is unread.
     func isUnread(_ id: String?) -> Bool {
         guard let id else { return false }
@@ -865,7 +879,8 @@ final class MailboxReaderModel: ObservableObject {
 
     // MARK: - Attachments
 
-    /// Attachments are only written where the user chooses; MailMCP keeps no copy (docs/sync-retention.md).
+    /// Attachments are written where the user chooses, or briefly to a private temporary folder to preview or open
+    /// them (docs/sync-retention.md).
     func saveAttachment(_ attachment: MailAttachmentMeta, in message: MailMessage) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = Self.safeFilename(attachment.filename)
@@ -881,31 +896,70 @@ final class MailboxReaderModel: ObservableObject {
         }
     }
 
+    /// Every attachment into a folder the user picks; names that already exist there get a number.
+    func saveAllAttachments(in message: MailMessage) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Save"
+        panel.message = "Choose where to save \(message.attachments.count) attachments"
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            var used = Set<String>()
+            for attachment in message.attachments {
+                let url = Self.unusedURL(in: folder, name: Self.safeFilename(attachment.filename), taken: &used)
+                do {
+                    try await self.writeAttachment(attachment, messageID: message.id, to: url)
+                } catch {
+                    self.actionError = error.localizedDescription
+                    return
+                }
+            }
+        }
+    }
+
+    /// Opens a temporary copy in the attachment's default app, as Mail does.
+    func openAttachment(_ attachment: MailAttachmentMeta, in message: MailMessage) {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let url = try await self.temporaryCopy(of: attachment, in: message, purpose: .open)
+                NSWorkspace.shared.open(url)
+            } catch {
+                self.actionError = error.localizedDescription
+            }
+        }
+    }
+
+    /// A copy for Quick Look or another app. Preview copies go when the preview closes; the rest when MailMCP next starts.
+    func temporaryCopy(of attachment: MailAttachmentMeta, in message: MailMessage, purpose: AttachmentFiles.Purpose) async throws -> URL {
+        let folder = try AttachmentFiles.newFolder(for: purpose)
+        let url = folder.appendingPathComponent(Self.safeFilename(attachment.filename))
+        try await writeAttachment(attachment, messageID: message.id, to: url)
+        return url
+    }
+
+    private static func unusedURL(in folder: URL, name: String, taken: inout Set<String>) -> URL {
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        var candidate = name
+        var number = 2
+        while taken.contains(candidate.lowercased()) || FileManager.default.fileExists(atPath: folder.appendingPathComponent(candidate).path) {
+            candidate = ext.isEmpty ? "\(base) \(number)" : "\(base) \(number).\(ext)"
+            number += 1
+        }
+        taken.insert(candidate.lowercased())
+        return folder.appendingPathComponent(candidate)
+    }
+
     private func writeAttachment(_ attachment: MailAttachmentMeta, messageID: String, to url: URL) async throws {
-        let payload = try await provider().getAttachment(messageID: messageID, attachmentID: attachment.id)
-        var base64 = payload.dataBase64
-        if base64.count % 4 != 0 {
-            base64 += String(repeating: "=", count: 4 - base64.count % 4)
-        }
-        guard let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) else {
-            throw MailMCPError.invalidInput("The attachment “\(attachment.filename)” could not be decoded.")
-        }
-        try data.write(to: url, options: .atomic)
-        var values = URLResourceValues()
-        values.quarantineProperties = [
-            kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String,
-            kLSQuarantineAgentNameKey as String: "MailMCP"
-        ]
-        var mutableURL = url
-        try? mutableURL.setResourceValues(values)
+        try await AttachmentFiles.write(attachment.id, filename: attachment.filename, messageID: messageID, from: provider(), to: url)
     }
 
     private static func safeFilename(_ name: String) -> String {
-        let cleaned = name
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty || cleaned.hasPrefix(".") ? "attachment" + cleaned : cleaned
+        AttachmentFiles.safeFilename(name)
     }
 }
 
@@ -991,7 +1045,7 @@ struct MailboxReaderView: View {
             Button {
                 model.remove(id: model.selectedID, .trash)
             } label: {
-                Label("Move to Trash", systemImage: "trash")
+                Label(model.isRemovedFolder ? "Delete Kept Copy" : "Move to Trash", systemImage: "trash")
             }
             .help("Move to Trash")
             .keyboardShortcut(.delete, modifiers: .command)
@@ -1098,7 +1152,9 @@ private struct MessageListPane: View {
     }
 
     private var messageList: some View {
-        List(selection: selection) {
+        // Menus are built with every row on every redraw, not when opened, so shared work happens once here.
+        let destinations = model.moveDestinations()
+        return List(selection: selection) {
                     ForEach(model.rows) { row in
                         MessageRow(
                             row: row,
@@ -1110,13 +1166,13 @@ private struct MessageListPane: View {
                         .listRowBackground(
                             model.freshIDs.contains(row.id) ? Color.accentColor.opacity(0.14) : Color.clear
                         )
-                        .contextMenu { rowMenu(row.latest) }
+                        .contextMenu { rowMenu(row.latest, in: row, destinations: destinations) }
                         if model.expandedKeys.contains(row.key) {
                             ForEach(model.children(of: row)) { child in
                                 ConversationChildRow(message: child, folder: model.folder, ownAddress: model.account?.email)
                                     .tag(Self.childTag(child.id) as String?)
                                     .id(Self.childTag(child.id))
-                                    .contextMenu { rowMenu(child) }
+                                    .contextMenu { rowMenu(child, in: row, destinations: destinations) }
                             }
                         }
                     }
@@ -1190,8 +1246,8 @@ private struct MessageListPane: View {
     }
 
     @ViewBuilder
-    private func rowMenu(_ message: MailSummary) -> some View {
-        Button(model.isUnread(message.id) ? "Mark as Read" : "Mark as Unread") {
+    private func rowMenu(_ message: MailSummary, in row: ConversationRow, destinations: [ReaderFolder]) -> some View {
+        Button(model.isUnread(message.id, in: row) ? "Mark as Read" : "Mark as Unread") {
             model.toggleRead(id: message.id)
         }
         Button("Copy Link") { model.copyLink(id: message.id) }
@@ -1200,9 +1256,8 @@ private struct MessageListPane: View {
             Button("Archive") { model.remove(id: message.id, .archive) }
         }
         if model.canTrash {
-            Button("Move to Trash") { model.remove(id: message.id, .trash) }
+            Button(model.isRemovedFolder ? "Delete Kept Copy" : "Move to Trash") { model.remove(id: message.id, .trash) }
         }
-        let destinations = model.moveDestinations()
         if !destinations.isEmpty {
             Menu("Move to") {
                 ForEach(destinations) { destination in
@@ -1473,6 +1528,10 @@ private struct MessageDetail: View {
                     allowRemoteContent: allowRemote
                 )
             }
+            if !message.attachments.isEmpty {
+                Divider()
+                AttachmentStrip(message: message, model: model)
+            }
         }
     }
 
@@ -1508,13 +1567,6 @@ private struct MessageDetail: View {
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if stacked { copyLinkButton }
-            }
-            if !message.attachments.isEmpty {
-                FlowLayout(spacing: 6) {
-                    ForEach(message.attachments) { attachment in
-                        attachmentChip(attachment)
-                    }
-                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1576,25 +1628,6 @@ private struct MessageDetail: View {
             .foregroundStyle(.secondary)
             .lineLimit(2)
             .help(addresses.joined(separator: ", "))
-    }
-
-    private func attachmentChip(_ attachment: MailAttachmentMeta) -> some View {
-        Button {
-            model.saveAttachment(attachment, in: message)
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "arrow.down.circle")
-                Text(attachment.filename)
-                    .lineLimit(1)
-                if let size = attachment.size {
-                    Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .font(.caption)
-        }
-        .buttonStyle(.bordered)
-        .help("Save \(attachment.filename) to a folder you choose")
     }
 
     /// Earlier messages quoted in a reply stay folded away, since the conversation shows them as their own sheets.

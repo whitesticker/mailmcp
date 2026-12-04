@@ -440,6 +440,86 @@ final class GraphProvider: MailProviding, @unchecked Sendable {
     }
 }
 
+extension GraphProvider: MailMirrorSource {
+    private static let listFields = "id,internetMessageId,isRead,categories,subject,from,toRecipients,ccRecipients,receivedDateTime,bodyPreview,conversationId"
+
+    /// Lists every folder but Drafts, drops rows the server no longer has, adds new ones (headers rebuilt from
+    /// the listing, keyed by Message-ID because Graph ids change when mail moves), refreshes read state, then
+    /// stores content up to the account's level.
+    func mirror(_ context: MirrorContext) async throws -> Bool {
+        let store = context.store
+        context.progress("Checking folders…")
+        let folders = try await listFolders(includeCounts: false)
+        store.saveFolders(folders, accountID: account.id)
+
+        let local = store.accountRowIDs(accountID: account.id)
+        var seen = Set<String>()
+        var updates: [(id: String, isUnread: Bool, labels: [String], mailbox: String?)] = []
+        for folder in folders where MailboxMatcher.kind(ofName: folder.name) != .drafts {
+            guard let folderID = folder.remoteID else { continue }
+            var next: String? = "me/mailFolders/\(folderID)/messages?$top=100&$select=\(Self.listFields)"
+            var rows: [MirrorRow] = []
+            var contents: [(key: String, header: Data, rawSize: Int?)] = []
+            while let path = next {
+                if context.shouldStop || Task.isCancelled { return false }
+                context.progress("Listing \(folder.name) (\(seen.count.formatted()))…")
+                let json = try await getJSON(path: path)
+                let items = json["value"] as? [[String: Any]] ?? []
+                context.countBytes(items.count * 700)
+                for item in items {
+                    guard let id = item["id"] as? String else { continue }
+                    seen.insert(id)
+                    let labels = item["categories"] as? [String] ?? []
+                    let unread = (item["isRead"] as? Bool) == false
+                    if local[id] != nil {
+                        updates.append((id, unread, labels, folder.name))
+                        continue
+                    }
+                    let header = EML.synthesizedHeaderBlock(
+                        from: address(item["from"]),
+                        to: addresses(item["toRecipients"]),
+                        cc: addresses(item["ccRecipients"]),
+                        subject: item["subject"] as? String ?? "",
+                        date: ISO8601DateFormatter().date(from: item["receivedDateTime"] as? String ?? ""),
+                        messageID: item["internetMessageId"] as? String
+                    )
+                    let row = MailMirror.row(
+                        account: account,
+                        id: id,
+                        mailbox: folder.name,
+                        uid: nil,
+                        header: header,
+                        flags: labels,
+                        isUnread: unread,
+                        snippet: item["bodyPreview"] as? String ?? "",
+                        threadID: item["conversationId"] as? String
+                    )
+                    rows.append(row)
+                    contents.append((row.contentKey, header, nil))
+                }
+                MailMirror.saveHeaderContent(contents, context: context)
+                store.saveMirrorRows(rows)
+                rows = []
+                contents = []
+                next = (json["@odata.nextLink"] as? String).map {
+                    $0.replacingOccurrences(of: "https://graph.microsoft.com/v1.0/", with: "")
+                }
+            }
+        }
+        store.updateRowState(accountID: account.id, updates)
+        store.deleteRows(accountID: account.id, ids: local.keys.filter { !seen.contains($0) })
+
+        if context.level > .headers {
+            return try await MailMirror.upgradeByRaw(context, source: self)
+        }
+        return true
+    }
+
+    func fetchRaw(id: String) async throws -> Data {
+        try await authorized(path: "me/messages/\(id)/$value", method: "GET", body: nil)
+    }
+}
+
 enum GraphUserInfo {
     static func email(tokens: OAuthTokens) async throws -> String {
         guard let url = URL(string: "https://graph.microsoft.com/v1.0/me") else {

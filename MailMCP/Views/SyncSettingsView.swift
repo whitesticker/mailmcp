@@ -4,11 +4,8 @@ import SwiftUI
 struct SyncSettingsView: View {
     @EnvironmentObject private var appState: AppState
     @State private var bulkScope = MailAccount.defaultSyncScope
-    @State private var bulkRecentCount = MailAccount.defaultSyncRecentCount
-    @State private var bulkDaysBack = 90
     @State private var bulkSchedule = MailAccount.defaultSyncSchedule
     @State private var confirmApply = false
-    @State private var isSyncingAll = false
     @State private var status: String?
 
     var body: some View {
@@ -17,20 +14,19 @@ struct SyncSettingsView: View {
         Form {
             Section {
                 Toggle("Pause auto-sync on battery or Low Power Mode", isOn: pauseOnBatteryBinding)
-                Button(isSyncingAll || !appState.syncingAccountIDs.isEmpty ? "Syncing…" : "Sync All Mailboxes") {
+                Button("Sync All Mailboxes") {
                     syncAll()
                 }
-                .disabled(isSyncingAll || !appState.syncingAccountIDs.isEmpty || !appState.isUnlocked
-                          || !vaults.flatMap(\.accounts).contains { $0.syncScope != .off })
-                if let status {
-                    Text(status)
+                .disabled(!appState.isUnlocked || mailboxCount == 0)
+                if let syncStatus = syncAllStatus {
+                    Text(syncStatus)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             } header: {
                 Text("All Mailboxes")
             } footer: {
-                Text("Sync All runs every mailbox whose policy isn’t Off, one after another.")
+                Text("Sync All starts every mailbox that isn’t already syncing, a few at a time.")
             }
 
             Section("Server & Bandwidth") {
@@ -49,22 +45,25 @@ struct SyncSettingsView: View {
             }
 
             Section {
-                SyncPolicyPickers(scope: $bulkScope, recentCount: $bulkRecentCount, daysBack: $bulkDaysBack)
-                if bulkScope != .off {
-                    Picker("When to sync", selection: $bulkSchedule) {
-                        ForEach(AccountSyncSchedule.allCases) { schedule in
-                            Text(schedule.title).tag(schedule)
-                        }
+                SyncPolicyPickers(scope: $bulkScope)
+                Picker("When to sync", selection: $bulkSchedule) {
+                    ForEach(AccountSyncSchedule.allCases) { schedule in
+                        Text(schedule.title).tag(schedule)
                     }
                 }
                 Button("Apply to All Mailboxes…") {
                     confirmApply = true
                 }
                 .disabled(mailboxCount == 0)
+                if let status {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             } header: {
                 Text("Apply to All")
             } footer: {
-                Text("Sets this policy and schedule on every mailbox in your unlocked vaults. Each mailbox keeps its own setting for downloading bodies with Everything.")
+                Text("Sets this sync option and schedule on every mailbox in your unlocked vaults.")
             }
 
             if vaults.isEmpty {
@@ -100,40 +99,28 @@ struct SyncSettingsView: View {
     }
 
     private var bulkSummary: String {
-        let scope: String
-        switch bulkScope {
-        case .off: return "Off (lazy sync only)"
-        case .recent: scope = "the recent \(bulkRecentCount.formatted()) Inbox messages"
-        case .days: scope = "the recent \(bulkDaysBack) days of Inbox"
-        case .everything: scope = "Everything"
-        }
-        return "\(scope), \(bulkSchedule.title.lowercased())"
+        "\(bulkScope.title), \(bulkSchedule.title.lowercased())"
     }
 
     private func applyToAll(count: Int) {
-        let scope = bulkScope, recentCount = bulkRecentCount, daysBack = bulkDaysBack, schedule = bulkSchedule
+        let scope = bulkScope, schedule = bulkSchedule
         appState.updateAllAccountsSync { account in
             account.syncScope = scope
-            switch scope {
-            case .recent: account.syncRecentCount = recentCount
-            case .days: account.syncDaysBack = daysBack
-            case .off, .everything: break
-            }
-            if scope != .off {
-                account.syncSchedule = schedule
-            }
+            account.syncSchedule = schedule
         }
         status = "Applied to \(count) mailbox\(count == 1 ? "" : "es")."
     }
 
     private func syncAll() {
-        isSyncingAll = true
-        status = nil
-        Task {
-            await appState.syncMailboxCacheNow()
-            isSyncingAll = false
-            status = "All mailboxes synced."
-        }
+        appState.syncAllIdleMailboxes()
+    }
+
+    /// While any mailbox is syncing or waiting: how many.
+    private var syncAllStatus: String? {
+        let syncing = appState.syncingAccountIDs.count
+        let waiting = appState.queuedSyncAccountIDs.count
+        guard syncing + waiting > 0 else { return nil }
+        return waiting > 0 ? "\(syncing) syncing · \(waiting) waiting" : "\(syncing) syncing"
     }
 
     private var pauseOnBatteryBinding: Binding<Bool> {
@@ -197,6 +184,18 @@ struct SyncMailboxRow: View {
                     syncButton(syncing: syncing)
                 }
             }
+            if syncing {
+                Group {
+                    if let fraction = appState.syncFraction(for: account) {
+                        ProgressView(value: fraction)
+                    } else {
+                        ProgressView()
+                    }
+                }
+                .progressViewStyle(.linear)
+                .controlSize(.small)
+                .animation(.easeOut(duration: 0.3), value: appState.syncFraction(for: account))
+            }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if !showsIdentity {
                     MailboxStatusIndicator(status: status)
@@ -207,7 +206,7 @@ struct SyncMailboxRow: View {
                     Text(statusLine(now: context.date, syncing: syncing))
                         .font(.caption)
                         .monospacedDigit()
-                        .foregroundStyle(!syncing && account.lastError?.isEmpty == false ? Color.red : Color.secondary)
+                        .foregroundStyle(statusColor(syncing: syncing))
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -227,71 +226,32 @@ struct SyncMailboxRow: View {
             Button("Sync Now") {
                 Task { await appState.syncMailboxCacheNow(account: account) }
             }
-            .disabled(account.syncScope == .off)
-            .help(account.syncScope == .off ? "Background sync is off for this mailbox" : "Sync this mailbox now")
+            .help("Sync this mailbox now")
         }
     }
 
     private var controls: some View {
         FlowLayout(spacing: 8) {
-            Picker("Policy", selection: binding(\.syncScope)) {
+            Picker("Sync option", selection: binding(\.syncScope)) {
                 ForEach(AccountSyncScope.allCases) { scope in
-                    Text(Self.scopeTitle(scope)).tag(scope)
+                    Text(scope.title).tag(scope)
                 }
             }
             .labelsHidden()
             .fixedSize()
             .help(SyncPolicyPickers.explanation(for: account.syncScope))
-            switch account.syncScope {
-            case .recent:
-                Picker("Inbox messages", selection: binding(\.syncRecentCount)) {
-                    ForEach(SyncPolicyPickers.recentCounts, id: \.self) { count in
-                        Text("\(count.formatted()) messages").tag(count)
-                    }
+            Picker("When to sync", selection: binding(\.syncSchedule)) {
+                ForEach(AccountSyncSchedule.allCases) { schedule in
+                    Text(schedule.title).tag(schedule)
                 }
-                .labelsHidden()
-                .fixedSize()
-            case .days:
-                Picker("Days", selection: binding(\.syncDaysBack)) {
-                    ForEach(SyncPolicyPickers.dayCounts, id: \.self) { days in
-                        Text("\(days) days").tag(days)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
-            case .off, .everything:
-                EmptyView()
             }
-            if account.syncScope != .off {
-                Picker("When to sync", selection: binding(\.syncSchedule)) {
-                    ForEach(AccountSyncSchedule.allCases) { schedule in
-                        Text(schedule.title).tag(schedule)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
-            }
-            if account.syncScope == .everything {
-                Toggle("Download bodies", isOn: binding(\.fullSyncBodies))
-                    .toggleStyle(.checkbox)
-                    .fixedSize()
-                    .padding(.vertical, 3)
-                    .help("Download and index every message’s text and HTML, not just headers")
-            }
+            .labelsHidden()
+            .fixedSize()
         }
     }
 
     private var hasNickname: Bool {
         !account.displayName.isEmpty && account.displayName != account.email
-    }
-
-    private static func scopeTitle(_ scope: AccountSyncScope) -> String {
-        switch scope {
-        case .off: return "Off (lazy only)"
-        case .recent: return "Recent messages"
-        case .days: return "Recent days"
-        case .everything: return "Everything"
-        }
     }
 
     private func binding<Value>(_ keyPath: WritableKeyPath<MailAccount, Value>) -> Binding<Value> {
@@ -303,36 +263,66 @@ struct SyncMailboxRow: View {
         )
     }
 
+    private func statusColor(syncing: Bool) -> Color {
+        if syncing { return .secondary }
+        if account.lastError?.isEmpty == false { return .red }
+        if let issue = appState.syncIssue(for: account) { return issue.hasPrefix("Sync stopped") ? .red : .orange }
+        return .secondary
+    }
+
     private func statusLine(now: Date, syncing: Bool) -> String {
         if syncing {
-            return appState.syncProgressMessage(for: account) ?? "Syncing…"
+            let message = appState.syncProgressMessage(for: account) ?? "Syncing…"
+            guard let fraction = appState.syncFraction(for: account) else { return message }
+            return "\(message) · \(fraction.formatted(.percent.precision(.fractionLength(0))))"
+        }
+        if appState.isQueuedForSync(account) {
+            return "Waiting to sync…"
         }
         if let error = account.lastError, !error.isEmpty {
             return error
         }
         let stats = appState.cacheStats(for: account)
         var parts: [String] = []
+        if let issue = appState.syncIssue(for: account) {
+            parts.append(issue)
+            parts.append(Self.storageSummary(stats, scope: account.syncScope))
+            return parts.joined(separator: " · ")
+        }
         if let synced = stats.lastSyncedAt {
             parts.append("Synced \(RelativeDateTimeFormatter().localizedString(for: synced, relativeTo: now))")
         } else {
             parts.append("Not synced yet")
         }
-        parts.append("\(stats.envelopeCount.formatted()) headers · \(stats.bodyCount.formatted()) bodies")
+        parts.append(Self.storageSummary(stats, scope: account.syncScope))
         parts.append(nextSyncText(now: now))
         return parts.joined(separator: " · ")
     }
 
-    private func nextSyncText(now: Date) -> String {
-        if account.syncScope == .off {
-            return "Caches only what you or agents open"
+    /// e.g. "27,450 messages, 3,120 with text · 412 MB".
+    static func storageSummary(_ stats: AccountCacheStats, scope: AccountSyncScope) -> String {
+        var counts = "\(stats.contentCount.formatted()) messages"
+        switch scope.level {
+        case .headers:
+            if stats.fullCount > 0 { counts += ", \(stats.fullCount.formatted()) opened" }
+        case .text:
+            counts += ", \(stats.bodyCount.formatted()) with text"
+        case .full:
+            counts += ", \(stats.fullCount.formatted()) complete"
         }
+        return "\(counts) · \(ByteCountFormatter.string(fromByteCount: stats.storageBytes, countStyle: .file))"
+    }
+
+    private func nextSyncText(now: Date) -> String {
         if account.syncSchedule == .manual {
             return "Manual"
         }
         if appState.settings(for: account).cachePolicy.pauseAutoSyncOnBattery, let reason = appState.autoSyncPausedReason {
             return "Auto-sync paused (\(reason))"
         }
-        guard let next = appState.nextAutoSyncDate(for: account) else { return "Manual" }
+        guard let next = appState.nextAutoSyncDate(for: account, lastSyncedAt: appState.cacheStats(for: account).lastSyncedAt) else {
+            return "Manual"
+        }
         if next.timeIntervalSince(now) < 60 {
             return "Next sync due now"
         }

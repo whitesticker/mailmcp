@@ -141,3 +141,32 @@ Attachment metadata is stored with the message. Bytes are not: the reader chip o
 - [ ] **Keep bytes on disk** under the cache directory, keyed by account + message + attachment id, so a second preview or `get_attachment` does not fetch again. Evict only when the user frees space or clears that mailbox, same rule as messages. Do not put attachment files in the mail vault until the vault itself exists; then make "include attachments" its own switch, off by default, because of size.
 - [ ] **Agent path:** `get_attachment` returns the cached bytes when present and still writes through when it had to fetch. Preview and the browser are app-only.
 - [ ] **OCR for agent search.** `search_messages` only matches the FTS index of subject and body. Text inside attachments is invisible, including scans, photos of receipts, and PDF pages that are images. After the bytes are on disk, extract text locally with Vision (no upload) from images and from PDF pages that have no text layer. PDFs and office files that already have a text layer are extracted without OCR. Store that text next to the message and add it to `messages_fts`, tagged with the filename, so an agent search hits it the same way it hits a body. Re-run only when the attachment bytes change. Skip files over the auto-download size cap. The extracted text follows the message when the user frees space or clears the mailbox. It is not a separate thing agents have to request.
+
+## Cross-platform CLI (headless Linux / Unix + macOS side-by-side)
+
+A headless `mailmcp` CLI that runs without a GUI across Unix/Linux environments (remote devboxes, Linux desktops, SSH sessions, containers) while also working side by side with `MailMCP.app` on macOS without splitting the vault, cache, OAuth token refresh, or `mcp.sock`.
+
+### Open decisions
+
+- **Implementation language / target matrix:**
+  - *Cross-platform Swift (`MailMCPCore` SwiftPM package + static Linux SDK)* — reuses `VaultFile`, `VaultMerge`, `MailboxCacheStore`, providers, `RFC822`, and `MailMCPTools`, with `MailMCP.app` consuming the same package. Best if Linux (`x86_64`/`arm64`) + macOS are the primary targets; weak on BSDs.
+  - *Go or Rust CLI* — runs on virtually every Unix/Linux variant (glibc/musl, FreeBSD, OpenBSD, RISC-V) with tiny static binaries, but requires re-implementing or migrating the mail engine and keeping vault/SQLite/socket formats in sync.
+- **macOS side-by-side ownership:**
+  - *Shared daemon (`mailmcpd` / `mailmcp daemon`)* — one headless daemon owns the unlocked vault, SQLite writer, sync scheduler, and Unix socket; both the CLI and `MailMCP.app` act as thin clients.
+  - *Host-or-client handoff* — `MailMCP.app` stays self-contained; CLI proxies to the app's socket when running and runs standalone/headless when it isn't.
+
+### Work items
+
+- [ ] **Extract UI-free `MailMCPCore` engine:** decouple vault, cache, sync, providers, and `MailMCPTools` from `@MainActor` `AppState`, `AppKit`, and `SwiftUI` (overlaps with *Several agents at once* above).
+- [ ] **Replace Apple-only dependencies in core:**
+  - `VaultCrypto` / `FileHash` (`CommonCrypto`, `CryptoKit`, `SecRandomCopyBytes`) → `swift-crypto`.
+  - `TLSSocket` (`Security` SecureTransport, used by legacy `IMAPClient` Gmail raw search and `SMTPClient`) → NIOSSL / `SwiftMail`.
+  - `OAuthClient` (`NSWorkspace`, `NWListener`, custom `mailmcp://` scheme) → portable loopback server + `xdg-open` / URL print + headless paste-callback or Device Code flow for SSH.
+  - `MCPStdioServer` / `MCPCallLog` (`Darwin`, `SO_NOSIGPIPE`, `LOCAL_PEERPID`, `proc_pidpath`) → POSIX/Linux equivalents (`MSG_NOSIGNAL`, `SO_PEERCRED`, `/proc/<pid>`).
+  - `VaultSyncWatcher` (`O_EVTONLY` / `DispatchSource`) → `inotify` or lightweight polling on Linux.
+  - `KeychainWrap` (`Security` / `LocalAuthentication`) & `PowerState` (`IOKit.ps`) → behind platform protocols (macOS Keychain / IOKit vs. passphrase-only or `libsecret` / `/sys/class/power_supply` on Linux).
+  - `Paths` → keep `~/Library/Application Support/MailMCP` on macOS (shared with the app) and XDG paths (`~/.config/mailmcp`, `~/.local/share/mailmcp`, `$XDG_RUNTIME_DIR/mailmcp.sock`) on Linux/Unix.
+- [ ] **Daemon & socket protocol:** single socket owner holding unlocked keys in memory (with optional idle auto-lock), serving both MCP JSON-RPC (`mailmcp mcp` stdio proxy) and CLI/app control commands.
+- [ ] **Headless CLI commands:** `daemon`, `mcp`, `unlock`/`lock`/`status`, `vault` (create, sync, interactive merge), `account` (add, list, remove, probe), `search`/`read`/`thread`/`folders`/`sync`, `pending` (list, show, approve, reject, plus optional notify hook), `tools`/`config`, and `install` for agent configs.
+- [ ] **Headless MCP instructions:** omit or adapt `mailmcp://message?…` instructions when no macOS GUI app is attached.
+

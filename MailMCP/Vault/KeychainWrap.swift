@@ -24,6 +24,13 @@ enum KeychainWrap {
         }
     }
 
+    /// Touch ID or the Mac password, asked again before a stored secret leaves the app even though the vault is unlocked.
+    static func confirmOwner(reason: String) async -> Bool {
+        let context = LAContext()
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { return false }
+        return (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) ?? false
+    }
+
     /// Device-local convenience wrap. Failure must not block vault create/unlock.
     @discardableResult
     static func storeKey(_ key: Data, vaultID: UUID, requirePresence: Bool = true) -> Bool {

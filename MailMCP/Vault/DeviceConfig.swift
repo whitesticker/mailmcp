@@ -225,6 +225,10 @@ enum Paths {
         applicationSupport.appendingPathComponent("cache", isDirectory: true)
     }
 
+    static var removedMailDirectory: URL {
+        applicationSupport.appendingPathComponent("removed-mail.noindex", isDirectory: true)
+    }
+
     static func localVaultURL(id: UUID) -> URL {
         applicationSupport
             .appendingPathComponent("vaults", isDirectory: true)

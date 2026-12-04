@@ -5,6 +5,33 @@ struct IMAPImportDraft: Sendable, Equatable {
     var password: String
     var nickname: String
     var username: String
+    /// `host:port`; blank picks the provider's known servers.
+    var imapServer: String = ""
+    var smtpServer: String = ""
+}
+
+/// Writes IMAP mailboxes as tab-separated rows that `IMAPAccountImporter` reads back.
+enum IMAPAccountExporter {
+    static func export(_ accounts: [MailAccount]) -> String {
+        var lines = [
+            "# MailMCP app passwords. Plain text: keep this file private and delete it once imported.",
+            "# email\tapp password\tnickname\tusername\tIMAP server\tSMTP server"
+        ]
+        for account in accounts {
+            guard let imap = account.imap else { continue }
+            let nickname = account.displayName == account.email ? "" : account.displayName
+            let fields = [
+                account.email,
+                imap.password,
+                nickname,
+                imap.username == account.email ? "" : imap.username,
+                "\(imap.imapHost):\(imap.imapPort)",
+                "\(imap.smtpHost):\(imap.smtpPort)"
+            ]
+            lines.append(fields.map { $0.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ") }.joined(separator: "\t"))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
 }
 
 struct IMAPImportResult: Sendable {
@@ -36,7 +63,9 @@ enum IMAPAccountImporter {
                     email: email,
                     password: password,
                     nickname: nickname,
-                    username: draft.username.trimmingCharacters(in: .whitespacesAndNewlines)
+                    username: draft.username.trimmingCharacters(in: .whitespacesAndNewlines),
+                    imapServer: draft.imapServer.trimmingCharacters(in: .whitespacesAndNewlines),
+                    smtpServer: draft.smtpServer.trimmingCharacters(in: .whitespacesAndNewlines)
                 )
             )
         }
@@ -66,13 +95,15 @@ enum IMAPAccountImporter {
     }
 
     static func account(from draft: IMAPImportDraft) throws -> MailAccount {
+        let imap = server(draft.imapServer, defaultPort: 993)
+        let smtp = server(draft.smtpServer, defaultPort: 465)
         let settings = try IMAPSettings(
-            imapHost: "",
-            imapPort: 993,
-            imapStartTLS: false,
-            smtpHost: "",
-            smtpPort: 465,
-            smtpStartTLS: false,
+            imapHost: imap.host,
+            imapPort: imap.port,
+            imapStartTLS: imap.port == 143,
+            smtpHost: smtp.host,
+            smtpPort: smtp.port,
+            smtpStartTLS: smtp.port == 587 || smtp.port == 25,
             username: draft.username.isEmpty ? draft.email : draft.username,
             password: draft.password
         ).resolvingBlankHosts(for: draft.email)
@@ -87,15 +118,14 @@ enum IMAPAccountImporter {
         )
     }
 
+    /// `email, password[, nickname, username, IMAP host:port, SMTP host:port]`, separated by tabs or commas.
     private static func parseCSVRows(_ lines: [String]) -> [IMAPImportDraft]? {
         let rows = lines.compactMap { line -> [String]? in
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { return nil }
-            if trimmed.contains("\t") {
-                return trimmed.split(separator: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
-            }
-            if trimmed.contains(",") {
-                return trimmed.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            let trimmed = line.trimmingCharacters(in: .newlines)
+            let content = trimmed.trimmingCharacters(in: .whitespaces)
+            if content.isEmpty || content.hasPrefix("#") { return nil }
+            for separator in ["\t", ","] where trimmed.contains(separator) {
+                return trimmed.components(separatedBy: separator).map { $0.trimmingCharacters(in: .whitespaces) }
             }
             return nil
         }
@@ -104,10 +134,24 @@ enum IMAPAccountImporter {
         }
         return rows.compactMap { cols in
             guard let email = firstEmail(in: cols[0]) else { return nil }
-            let password = cols[1]
-            let nickname = cols.count > 2 ? cols[2] : ""
-            return IMAPImportDraft(email: email, password: password, nickname: nickname, username: "")
+            func column(_ index: Int) -> String { cols.count > index ? cols[index] : "" }
+            return IMAPImportDraft(
+                email: email,
+                password: column(1),
+                nickname: column(2),
+                username: column(3),
+                imapServer: column(4),
+                smtpServer: column(5)
+            )
         }
+    }
+
+    private static func server(_ value: String, defaultPort: Int) -> (host: String, port: Int) {
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        guard let colon = trimmed.lastIndex(of: ":"), let port = Int(trimmed[trimmed.index(after: colon)...]) else {
+            return (trimmed, defaultPort)
+        }
+        return (String(trimmed[..<colon]), port)
     }
 
     private static func parseBlock(_ lines: [String]) -> IMAPImportDraft? {

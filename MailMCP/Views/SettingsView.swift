@@ -76,7 +76,15 @@ struct SettingsView: View {
     @State private var showMergeImporter = false
     @State private var unlockTarget: UUID?
     @State private var unlockPassphrase = ""
-    @State private var cacheStats = MailboxCacheStore.shared.stats()
+    @State private var cacheStats = MailboxCacheStats()
+    @State private var attachments: [CachedAttachmentRecord] = []
+    @State private var storageReload: Task<Void, Never>?
+    @State private var attachmentFilter: UUID?
+    @State private var confirmClearCache = false
+    @State private var confirmClearAttachments = false
+    @State private var clearingAttachments = false
+    @State private var confirmDeleteRemoved = false
+    @State private var confirmRemoveVault = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -134,26 +142,18 @@ struct SettingsView: View {
     }
 
     private var cacheForm: some View {
-        let usedBytes = appState.cacheUsedBytes()
-        let limitBytes = appState.settings.cachePolicy.cacheLimitBytes
-        let isOver = limitBytes.map { usedBytes > $0 } ?? false
+        let accounts = appState.unlockedVaults.flatMap(\.accounts)
         return Form {
-            Section("Storage") {
+            Section {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 10)], spacing: 10) {
                     SettingsTile(
-                        title: "In use",
-                        value: FreeSpaceControls.format(usedBytes),
-                        detail: limitBytes.map { "of \(FreeSpaceControls.format($0))" } ?? "No limit",
-                        tint: isOver ? .orange : nil,
-                        progress: limitBytes.map { min(Double(usedBytes) / Double(max($0, 1)), 1) }
+                        title: "On this Mac",
+                        value: Self.bytes(cacheStats.sizeBytes),
+                        detail: "messages + search index"
                     )
-                    SettingsTile(title: "Headers", value: cacheStats.messageCount.formatted())
-                    SettingsTile(title: "Bodies", value: cacheStats.bodyCount.formatted())
-                    SettingsTile(
-                        title: "On disk",
-                        value: FreeSpaceControls.format(cacheStats.sizeBytes),
-                        detail: "incl. search index"
-                    )
+                    SettingsTile(title: "Messages", value: cacheStats.contentCount.formatted(), detail: "\(cacheStats.bodyCount.formatted()) with text")
+                    SettingsTile(title: "Message files", value: Self.bytes(cacheStats.emlBytes), detail: ".eml, not in Spotlight")
+                    SettingsTile(title: "Search index", value: Self.bytes(cacheStats.indexBytes))
                     SettingsTile(
                         title: "Last synced",
                         value: cacheStats.lastSyncAt?.formatted(date: .omitted, time: .shortened) ?? "Never",
@@ -161,35 +161,142 @@ struct SettingsView: View {
                     )
                 }
                 .padding(.vertical, 4)
-                Picker("Cache size limit", selection: cacheLimitBinding) {
-                    Text("2 GB").tag(2_000)
-                    Text("5 GB").tag(5_000)
-                    Text("10 GB (Default)").tag(10_000)
-                    Text("20 GB").tag(20_000)
-                    Text("50 GB").tag(50_000)
-                    Text("No limit").tag(0)
-                }
-                Text("Headers and bodies of everything you or an agent open, plus each mailbox’s background sync. Attachments are never stored. Nothing is deleted automatically; over the limit, MailMCP asks how much to free.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            } header: {
+                Text("Storage")
+            } footer: {
+                Text("Each message is one .eml file, stored once even when it is filed in several folders. Each mailbox’s sync option, in Settings › Sync, decides how much is kept; lowering it trims stored files after the next sync. Messages you open are always kept complete.")
             }
 
-            Section("Free Up Space") {
-                FreeSpaceControls(onClearAll: {
-                    appState.clearMailboxCache()
-                    cacheStats = MailboxCacheStore.shared.stats()
-                    localStatus = "Mailbox cache cleared."
-                })
+            Section {
+                if accounts.count > 1 {
+                    Picker("Mailbox", selection: $attachmentFilter) {
+                        Text("All mailboxes").tag(UUID?.none)
+                        ForEach(accounts) { account in
+                            Text(account.email).tag(UUID?.some(account.id))
+                        }
+                    }
+                }
+                if attachments.isEmpty {
+                    Text("No attachments indexed yet. Sizes appear once messages sync with text or everything, or when you open them.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(attachments) { attachment in
+                    LargestAttachmentRow(attachment: attachment, showsAccount: accounts.count > 1 && attachmentFilter == nil) { freed in
+                        localStatus = freed > 0 ? "Removed \(attachment.filename) (\(Self.bytes(freed))) from this Mac." : "\(attachment.filename) wasn't stored on this Mac."
+                        reloadStorage()
+                    }
+                }
+            } header: {
+                Text("Largest Attachments")
+            } footer: {
+                Text("The \(Self.attachmentLimit) largest attachments of mirrored messages. “On this Mac” ones take up space here; the rest stay on the server until opened. Drag one out to save it.")
+            }
+
+            Section {
+                Toggle("Keep mail removed from the server", isOn: keepRemovedBinding)
+                if cacheStats.removedCount > 0 {
+                    LabeledContent("Kept copies") {
+                        Text("\(cacheStats.removedCount.formatted()) messages · \(Self.bytes(cacheStats.removedBytes))")
+                            .monospacedDigit()
+                    }
+                    Button("Delete Kept Copies…", role: .destructive) {
+                        confirmDeleteRemoved = true
+                    }
+                }
+            } header: {
+                Text("Mail Removed from the Server")
+            } footer: {
+                Text("When a message is deleted on the server, or leaves every folder MailMCP syncs, its stored copy moves to a local “\(MailboxCacheStore.removedFolder)” folder instead of being deleted. A copy holds what was stored at that moment: only the headers under Headers only, unless you had opened the message. If the message shows up on the server again, it goes back to its folder.")
+            }
+
+            Section {
+                HStack {
+                    Button("Clear All Mail Storage…", role: .destructive) {
+                        confirmClearCache = true
+                    }
+                    .disabled(cacheStats.contentCount == cacheStats.removedCount && cacheStats.messageCount == cacheStats.removedCount)
+                    Button(clearingAttachments ? "Clearing Attachments…" : "Clear All Attachments…", role: .destructive) {
+                        confirmClearAttachments = true
+                    }
+                    .disabled(clearingAttachments || cacheStats.storedAttachmentBytes == 0)
+                }
+            } footer: {
+                Text("Clear All Mail Storage deletes every stored message and the search index from this Mac; the next sync downloads them again. Clear All Attachments removes only attachment files and keeps the mail text; an attachment downloads again when you open it. Both leave mail on the server and kept copies of removed mail alone.")
             }
         }
         .formStyle(.grouped)
-        .onAppear {
-            cacheStats = MailboxCacheStore.shared.stats()
+        .confirmationDialog("Clear all attachments?", isPresented: $confirmClearAttachments, titleVisibility: .visible) {
+            Button("Remove \(Self.bytes(cacheStats.storedAttachmentBytes)) of Attachments", role: .destructive) {
+                clearingAttachments = true
+                Task {
+                    let freed = await appState.clearStoredAttachments()
+                    clearingAttachments = false
+                    localStatus = "Removed \(Self.bytes(freed)) of attachments from this Mac."
+                    reloadStorage()
+                }
+            }
+        } message: {
+            Text("Mail text stays on this Mac, and attachments stay on the server. Sync won't download them again; opening one does.")
         }
-        .onChange(of: appState.cacheRevision) { _, _ in
-            cacheStats = MailboxCacheStore.shared.stats()
+        .confirmationDialog("Clear all mail storage?", isPresented: $confirmClearCache, titleVisibility: .visible) {
+            Button("Clear All", role: .destructive) {
+                appState.clearMailboxCache()
+                localStatus = "Mail storage cleared."
+            }
+        } message: {
+            Text("Every mailbox syncs again from the server.")
+        }
+        .confirmationDialog("Delete kept copies of removed mail?", isPresented: $confirmDeleteRemoved, titleVisibility: .visible) {
+            Button("Delete \(cacheStats.removedCount.formatted()) Messages", role: .destructive) {
+                appState.deleteRemovedMail()
+                localStatus = "Kept copies deleted."
+            }
+        } message: {
+            Text("The server no longer has these messages, so they can't be downloaded again.")
+        }
+        .onAppear { reloadStorage() }
+        .onDisappear { storageReload?.cancel() }
+        .onChange(of: appState.cacheRevision) { _, _ in reloadStorage(after: .seconds(2)) }
+        .onChange(of: attachmentFilter) { _, _ in reloadStorage() }
+    }
+
+    private static let attachmentLimit = 100
+
+    private var keepRemovedBinding: Binding<Bool> {
+        Binding(
+            get: { appState.settings.cachePolicy.keepRemovedMail },
+            set: { value in try? appState.updateSettings { $0.cachePolicy.keepRemovedMail = value } }
+        )
+    }
+
+    fileprivate static func bytes(_ count: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+    }
+
+    /// Runs off the main thread. A sync changes the cache every second, so a delayed reload already waiting covers
+    /// later changes too.
+    private func reloadStorage(after delay: Duration = .zero) {
+        if delay > .zero, storageReload != nil { return }
+        storageReload?.cancel()
+        let filter = attachmentFilter
+        storageReload = Task {
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled else { return }
+            }
+            let (stats, rows) = await Task.detached(priority: .userInitiated) {
+                (MailboxCacheStore.shared.stats(),
+                 MailboxCacheStore.shared.largestAttachments(accountID: filter, limit: Self.attachmentLimit))
+            }.value
+            guard !Task.isCancelled else { return }
+            storageReload = nil
+            guard filter == attachmentFilter else { return }
+            cacheStats = stats
+            if rows != attachments { attachments = rows }
         }
     }
+
 
     private var oauthForm: some View {
         Form {
@@ -207,35 +314,60 @@ struct SettingsView: View {
                     vaultRow(vault)
                 }
                 if let unlockTarget {
-                    SecureField(
-                        "Passphrase for \(appState.registry.descriptor(id: unlockTarget)?.name ?? "vault")",
-                        text: $unlockPassphrase
-                    )
-                    .onSubmit { unlockVault(unlockTarget) }
-                }
-                TextField("Name", text: $vaultName)
-                FlowLayout {
-                    Button("Rename") { renameVault() }
-                    Button("Export…") { exportVault() }
-                    if let unlockTarget {
+                    HStack(spacing: 8) {
+                        SecureField(
+                            "Passphrase for \(appState.registry.descriptor(id: unlockTarget)?.name ?? "vault")",
+                            text: $unlockPassphrase
+                        )
+                        .onSubmit { unlockVault(unlockTarget) }
                         Button("Unlock") { unlockVault(unlockTarget) }
-                    }
-                    Button("Lock this vault") {
-                        if let id = appState.activeVaultID {
-                            appState.lockVault(id)
-                        }
-                    }
-                    Button("Lock all") { appState.lock() }
-                    Button("Remove from this Mac", role: .destructive) {
-                        if let id = appState.activeVaultID {
-                            appState.removeVaultReference(id)
+                            .keyboardShortcut(.defaultAction)
+                        Button("Cancel") {
+                            self.unlockTarget = nil
+                            unlockPassphrase = ""
                         }
                     }
                 }
             } header: {
                 Text("Vaults")
             } footer: {
-                Text("Rename labels the active vault. Export writes a portable copy. Unlock opens another vault this session; Make active selects which one mailboxes and settings use. Lock forgets the in-memory key. Remove drops it from this Mac without deleting the file.")
+                Text("Mailboxes and settings come from the active vault. Unlock another to copy mailboxes between them or make it active.")
+            }
+
+            Section {
+                vaultAction("Name", detail: "Shown in the vault list above.") {
+                    TextField("Name", text: $vaultName)
+                        .labelsHidden()
+                        .frame(maxWidth: 180)
+                        .onSubmit { renameVault() }
+                    Button("Rename") { renameVault() }
+                        .disabled(vaultName.trimmingCharacters(in: .whitespaces).isEmpty || vaultName == appState.activeName)
+                }
+                vaultAction("Backup copy", detail: "An encrypted .vault file to back up or open on another Mac.") {
+                    Button("Export…") { exportVault() }
+                }
+                vaultAction("App passwords", detail: "IMAP sign-ins as a plain-text file. Export asks for Touch ID first.") {
+                    Button("Import…") { importAppPasswords() }
+                        .help("Add IMAP mailboxes from an exported file, or any text file of email and app password pairs")
+                    Button("Export…") {
+                        Task { await exportAppPasswords() }
+                    }
+                    .disabled(appState.appPasswordAccounts.isEmpty)
+                    .help(appState.appPasswordAccounts.isEmpty ? "No mailbox in this vault signs in with an app password" : "Save every IMAP mailbox’s app password to a text file MailMCP can import")
+                }
+                vaultAction("Lock", detail: "Forgets the key until you unlock with your passphrase or Touch ID.") {
+                    Button("Lock") {
+                        if let id = appState.activeVaultID {
+                            appState.lockVault(id)
+                        }
+                    }
+                    Button("Lock All") { appState.lock() }
+                }
+                vaultAction("Remove from this Mac", detail: "Stops listing the vault here. The file stays where it is.") {
+                    Button("Remove…", role: .destructive) { confirmRemoveVault = true }
+                }
+            } header: {
+                Text("Active Vault · \(appState.activeName)")
             }
 
             Section {
@@ -288,6 +420,30 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .confirmationDialog("Remove \(appState.activeName) from this Mac?", isPresented: $confirmRemoveVault, titleVisibility: .visible) {
+            Button("Remove", role: .destructive) {
+                if let id = appState.activeVaultID {
+                    appState.removeVaultReference(id)
+                }
+            }
+        } message: {
+            Text("The vault file isn’t deleted. You can add it back with its passphrase.")
+        }
+    }
+
+    /// One vault action: what it does on the left, its buttons on the right.
+    private func vaultAction<Controls: View>(_ title: String, detail: String, @ViewBuilder controls: () -> Controls) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            controls()
+        }
     }
 
     @ViewBuilder
@@ -443,13 +599,6 @@ struct SettingsView: View {
         )
     }
 
-    private var cacheLimitBinding: Binding<Int> {
-        Binding(
-            get: { appState.settings.cachePolicy.cacheLimitMB },
-            set: { value in try? appState.updateSettings { $0.cachePolicy.cacheLimitMB = value } }
-        )
-    }
-
     private var googleBinding: Binding<String> {
         Binding(
             get: { appState.settings.googleClientID },
@@ -548,6 +697,44 @@ struct SettingsView: View {
         do {
             try appState.exportVault(to: url)
             localStatus = "Exported to \(url.path)"
+        } catch {
+            localStatus = error.localizedDescription
+        }
+    }
+
+    private func exportAppPasswords() async {
+        let count = appState.appPasswordAccounts.count
+        guard await KeychainWrap.confirmOwner(reason: "export \(count) app password\(count == 1 ? "" : "s") from \(appState.activeName)") else {
+            localStatus = "App passwords not exported."
+            return
+        }
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "MailMCP app passwords.txt"
+        panel.allowedContentTypes = [.plainText]
+        panel.message = "The file is not encrypted. Keep it private and delete it once you’ve imported it."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let written = try appState.exportAppPasswords(to: url)
+            localStatus = "Exported \(written) app password\(written == 1 ? "" : "s") to \(url.path). Delete the file once you’ve imported it."
+        } catch {
+            localStatus = error.localizedDescription
+        }
+    }
+
+    private func importAppPasswords() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a file of email and app password pairs. Mailboxes already in \(appState.activeName) are skipped."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let result = try appState.importIMAPAccounts(fromFile: url)
+            var parts = ["Added \(result.added.count) mailbox\(result.added.count == 1 ? "" : "es")"]
+            if !result.skipped.isEmpty { parts.append("skipped \(result.skipped.count) already here") }
+            if !result.errors.isEmpty { parts.append("\(result.errors.count) failed: \(result.errors.joined(separator: "; "))") }
+            localStatus = parts.joined(separator: ", ") + "."
         } catch {
             localStatus = error.localizedDescription
         }
@@ -692,6 +879,117 @@ struct AgentsView: View {
         case .notAdded: return "Add"
         case .agentMissing: return "Add"
         }
+    }
+}
+
+/// Settings › Storage: one attachment in the largest-attachments list.
+struct LargestAttachmentRow: View {
+    @EnvironmentObject private var appState: AppState
+    let attachment: CachedAttachmentRecord
+    var showsAccount = false
+    /// Called with the bytes freed after the attachment is removed from this Mac.
+    var onRemove: (Int64) -> Void = { _ in }
+    @State private var removing = false
+
+    var body: some View {
+        content
+            .contentShape(Rectangle())
+            .onDrag(dragItem)
+            .contextMenu {
+                Button("Show Email") { showEmail() }
+                Button("Remove from This Mac") { remove() }
+                    .disabled(!canRemove)
+            }
+    }
+
+    private var canRemove: Bool {
+        attachment.isStored && !attachment.isRemoved && !removing
+    }
+
+    private var content: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: attachment.isStored ? "internaldrive" : "icloud")
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+                .help(attachment.isStored ? "On this Mac" : "On the server only")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(attachment.filename)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(SettingsView.bytes(attachment.size))
+                .monospacedDigit()
+                .foregroundStyle(attachment.isStored ? .primary : .secondary)
+                .fixedSize()
+            Button {
+                remove()
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .disabled(!canRemove)
+            .opacity(attachment.isStored ? 1 : 0)
+            .help(attachment.isRemoved
+                  ? "This is a kept copy of mail removed from the server, so it can't be downloaded again"
+                  : "Remove this attachment from this Mac. The email’s text stays, and opening the attachment downloads it again.")
+            Button("Show") { showEmail() }
+                .help("Open the email this attachment belongs to")
+        }
+    }
+
+    private func showEmail() {
+        _ = appState.handleMessageURL(MessageLink(accountID: attachment.accountID, messageID: attachment.messageID).url)
+    }
+
+    private func remove() {
+        guard canRemove else { return }
+        removing = true
+        Task {
+            let freed = await appState.removeStoredAttachment(attachment)
+            removing = false
+            onRemove(freed)
+        }
+    }
+
+    private func dragItem() -> NSItemProvider {
+        let attachment = attachment
+        let appState = appState
+        return AttachmentFiles.dragItem(filename: attachment.filename, mimeType: attachment.mimeType) {
+            AttachmentFiles.storedCopy(
+                accountID: attachment.accountID,
+                messageID: attachment.messageID,
+                attachmentID: attachment.partID,
+                filename: attachment.filename
+            )
+        } later: {
+            guard let account = appState.account(id: attachment.accountID) else {
+                throw MailMCPError.invalidInput("This mailbox is no longer available.")
+            }
+            let url = try AttachmentFiles.newFolder(for: .open).appendingPathComponent(AttachmentFiles.safeFilename(attachment.filename))
+            try await AttachmentFiles.write(
+                attachment.partID,
+                filename: attachment.filename,
+                messageID: attachment.messageID,
+                from: appState.provider(for: account),
+                to: url
+            )
+            return url
+        }
+    }
+
+    private var detail: String {
+        var parts: [String] = []
+        if !attachment.subject.isEmpty { parts.append(attachment.subject) }
+        if !attachment.from.isEmpty { parts.append(attachment.from) }
+        if let date = attachment.date { parts.append(date.formatted(date: .abbreviated, time: .omitted)) }
+        if showsAccount, let account = appState.account(id: attachment.accountID) { parts.append(account.email) }
+        return parts.joined(separator: " · ")
     }
 }
 
