@@ -68,6 +68,9 @@ struct ContentView: View {
     /// Folder to open once a change of `selected` lands; that change otherwise resets the pane to Inbox.
     @State private var pendingPane: MailboxPane?
     @State private var pendingID: UUID?
+    @State private var tagScope: TagScope?
+    @State private var renamingTag: TagSummary?
+    @State private var deletingTag: TagSummary?
     var body: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
             VStack(spacing: 0) {
@@ -79,6 +82,7 @@ struct ContentView: View {
                                 .tag(ContentSelection.pending)
                         }
                     }
+                    SidebarTagSection(renaming: $renamingTag, deleting: $deletingTag)
                     ForEach(appState.unlockedVaults) { vault in
                         Section(vault.name) {
                             ForEach(vault.accounts) { account in
@@ -99,6 +103,16 @@ struct ContentView: View {
                 .frame(height: 44)
                 .listStyle(.sidebar)
             }
+            .modifier(TagManagement(
+                renaming: $renamingTag,
+                deleting: $deletingTag,
+                renamed: { old, new in
+                    if case .tag(let shown) = selected, TagName.key(shown) == TagName.key(old) { selected = .tag(new) }
+                },
+                deleted: { name in
+                    if case .tag(let shown) = selected, TagName.key(shown) == TagName.key(name) { selected = nil }
+                }
+            ))
             .navigationSplitViewColumnWidth(min: 220, ideal: 255, max: 360)
             .background(SidebarConfigurator(minWidth: 220, maxWidth: 360))
             .toolbar(removing: .sidebarToggle)
@@ -126,6 +140,8 @@ struct ContentView: View {
                     } else {
                         Color.clear
                     }
+                case .tag(let name):
+                    TagAccountList(tag: name, scope: $tagScope)
                 case nil:
                     Color.clear
                 }
@@ -145,6 +161,14 @@ struct ContentView: View {
                     } else {
                         placeholder
                     }
+                case .tag(let name):
+                    if case .account(let id) = tagScope, let account = appState.account(id: id) {
+                        MailboxReaderView(account: account, folder: "", tag: name)
+                            .id("\(id)|tag|\(TagName.key(name))")
+                    } else {
+                        TaggedMailView(tag: name)
+                            .id("all|tag|\(TagName.key(name))")
+                    }
                 case nil:
                     placeholder
                 }
@@ -158,6 +182,7 @@ struct ContentView: View {
             }
             mailboxPane = pendingPane
             pendingPane = nil
+            tagScope = nil
         }
         .onAppear {
             consumeSettingsRequest()
@@ -195,6 +220,8 @@ struct ContentView: View {
         case .account(let id):
             guard let account = appState.account(id: id) else { return "" }
             return account.displayName.isEmpty ? account.email : account.displayName
+        case .tag(let name):
+            return name
         case nil:
             return ""
         }
@@ -787,6 +814,37 @@ enum ContentSelection: Hashable {
     case settings
     case pending
     case account(UUID)
+    /// One local tag's mail across accounts.
+    case tag(String)
+}
+
+/// Local tags in the sidebar, above the mailboxes: tags belong to this Mac, not to one account.
+struct SidebarTagSection: View {
+    @EnvironmentObject private var appState: AppState
+    @Binding var renaming: TagSummary?
+    @Binding var deleting: TagSummary?
+
+    var body: some View {
+        let _ = appState.cacheRevision
+        let tags = MailboxCacheStore.shared.tagList().filter { $0.messages + $0.conversations > 0 }
+        if !tags.isEmpty {
+            Section("Tags") {
+                ForEach(tags) { tag in
+                    Label {
+                        Text(tag.name).lineLimit(1)
+                    } icon: {
+                        Image(systemName: "tag.fill")
+                            .foregroundStyle(tag.color?.color ?? .secondary)
+                    }
+                    .help("Mail tagged \(tag.name) in every account. Tags stay on this Mac.")
+                    .tag(ContentSelection.tag(tag.name))
+                    .contextMenu {
+                        TagManageMenu(tag: tag, rename: { renaming = tag }, delete: { deleting = tag })
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The folder column for one mailbox, followed by either the reader (message list and message) or the mailbox's settings.
@@ -807,7 +865,6 @@ struct MailboxFolderList: View {
     let account: MailAccount
     @Binding var pane: MailboxPane?
     @State private var renaming: TagSummary?
-    @State private var newName = ""
     @State private var deleting: TagSummary?
 
     var body: some View {
@@ -850,10 +907,7 @@ struct MailboxFolderList: View {
                             .contextMenu {
                                 TagManageMenu(
                                     tag: tag,
-                                    rename: {
-                                        newName = tag.name
-                                        renaming = tag
-                                    },
+                                rename: { renaming = tag },
                                     delete: { deleting = tag }
                                 )
                             }
@@ -865,41 +919,18 @@ struct MailboxFolderList: View {
             .scrollContentBackground(.hidden)
         }
         .background(Color(nsColor: .controlBackgroundColor))
-        .alert(
-            "Rename Tag",
-            isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })
-        ) {
-            TextField("Name", text: $newName)
-            Button("Rename") { rename() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Tags nested under it are renamed too. A name that already exists merges the two.")
-        }
-        .confirmationDialog(
-            "Delete the tag “\(deleting?.name ?? "")”?",
-            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Delete Tag", role: .destructive) { delete() }
-        } message: {
-            Text("It is removed from every message. The mail itself is not changed.")
-        }
+        .modifier(TagManagement(
+            renaming: $renaming,
+            deleting: $deleting,
+            renamed: { old, new in
+                if case .tag(let shown) = pane, TagName.key(shown) == TagName.key(old) { pane = .tag(new) }
+            },
+            deleted: { name in
+                if case .tag(let shown) = pane, TagName.key(shown) == TagName.key(name) { pane = nil }
+            }
+        ))
         .onAppear { appState.refreshFolders(for: account) }
         .onChange(of: account.id) { _, _ in appState.refreshFolders(for: account) }
-    }
-
-    private func rename() {
-        guard let tag = renaming, let name = try? TagName.validated(newName) else { return }
-        if case .tag(let shown) = pane, TagName.key(shown) == tag.id { pane = .tag(name) }
-        let old = tag.name
-        Task.detached(priority: .userInitiated) { MailboxCacheStore.shared.renameTag(old, to: name) }
-    }
-
-    private func delete() {
-        guard let tag = deleting else { return }
-        if case .tag(let shown) = pane, TagName.key(shown) == tag.id { pane = nil }
-        let name = tag.name
-        Task.detached(priority: .userInitiated) { MailboxCacheStore.shared.deleteTag(name) }
     }
 
     private func folderHelp(_ folder: ReaderFolder) -> String {

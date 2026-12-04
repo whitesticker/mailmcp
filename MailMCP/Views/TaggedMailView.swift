@@ -1,0 +1,265 @@
+import Combine
+import SwiftUI
+
+/// Which mail a sidebar tag shows: every account at once, or one account's.
+enum TagScope: Hashable {
+    case all
+    case account(UUID)
+}
+
+/// The middle column for a sidebar tag: all accounts, then each account with mail carrying the tag.
+struct TagAccountList: View {
+    @EnvironmentObject private var appState: AppState
+    let tag: String
+    @Binding var scope: TagScope?
+
+    var body: some View {
+        let _ = appState.cacheRevision
+        let tagged = MailboxCacheStore.shared.accountsWithTag(tag)
+        let accounts = appState.unlockedVaults.flatMap(\.accounts).filter { tagged.contains($0.id) }
+        List(selection: Binding(get: { scope ?? .all }, set: { scope = $0 })) {
+            Section {
+                Label("All Accounts", systemImage: "tray.2")
+                    .help("Mail tagged \(tag) in every account and folder. Tags stay on this Mac.")
+                    .tag(TagScope.all)
+            }
+            if !accounts.isEmpty {
+                Section("Accounts") {
+                    ForEach(accounts) { account in
+                        Label(TaggedMailModel.label(for: account), systemImage: "person.crop.circle")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(account.email)
+                            .tag(TagScope.account(account.id))
+                    }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
+        .background(Color(nsColor: .controlBackgroundColor))
+    }
+}
+
+/// One tag's mail across accounts: a reader model per account that has the tag, merged into one list newest first.
+/// Message ids repeat across accounts (IMAP ids are folder and UID), so list tags carry the account.
+@MainActor
+final class TaggedMailModel: ObservableObject {
+    struct Entry: Identifiable {
+        let reader: MailboxReaderModel
+        let row: ConversationRow
+        var id: String { TaggedMailModel.listTag(reader.accountID, row.id) }
+    }
+
+    let tag: String
+    @Published private(set) var readers: [MailboxReaderModel] = []
+    @Published var searchText = ""
+    /// Stands in for the toolbar and reading pane while nothing is selected.
+    let idle: MailboxReaderModel
+    private weak var appState: AppState?
+    private var observers: [AnyCancellable] = []
+
+    private nonisolated static let childMark = "child|"
+
+    init(tag: String) {
+        self.tag = tag
+        idle = MailboxReaderModel(accountID: UUID(), folder: "", tag: tag)
+    }
+
+    static func label(for account: MailAccount) -> String {
+        account.displayName.isEmpty ? account.email : account.displayName
+    }
+
+    nonisolated static func listTag(_ accountID: UUID, _ id: String, child: Bool = false) -> String {
+        accountID.uuidString + "|" + (child ? childMark : "") + id
+    }
+
+    func start(appState: AppState) {
+        guard self.appState == nil else { return }
+        self.appState = appState
+        addTaggedAccounts()
+    }
+
+    func stop() {
+        for reader in readers { reader.stop() }
+    }
+
+    /// Accounts that gain the tag join the list; ones that lose it keep an empty reader until the view closes.
+    func addTaggedAccounts() {
+        guard let appState else { return }
+        let tagged = MailboxCacheStore.shared.accountsWithTag(tag)
+        for account in appState.unlockedVaults.flatMap(\.accounts)
+        where tagged.contains(account.id) && !readers.contains(where: { $0.accountID == account.id }) {
+            let reader = MailboxReaderModel(accountID: account.id, folder: "", tag: tag)
+            reader.searchText = searchText
+            observers.append(reader.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() })
+            readers.append(reader)
+            reader.start(appState: appState)
+        }
+    }
+
+    func cacheDidChange() {
+        addTaggedAccounts()
+        for reader in readers { reader.cacheDidChange() }
+    }
+
+    func searchTextChanged() {
+        for reader in readers {
+            reader.searchText = searchText
+            reader.searchTextChanged()
+        }
+    }
+
+    var entries: [Entry] {
+        readers.flatMap { reader in reader.rows.map { Entry(reader: reader, row: $0) } }
+            .sorted { ($0.row.latest.date ?? .distantPast) > ($1.row.latest.date ?? .distantPast) }
+    }
+
+    var selected: MailboxReaderModel? { readers.first { $0.selectedID != nil } }
+    /// The reader whose alert is up, else the selected one.
+    var alerting: MailboxReaderModel {
+        readers.first { $0.actionError != nil || $0.newTagRequest != nil } ?? selected ?? idle
+    }
+
+    var reachedEnd: Bool { readers.allSatisfy(\.reachedEnd) }
+    var hasLoadedOnce: Bool { readers.allSatisfy(\.hasLoadedOnce) }
+
+    func loadMore() {
+        for reader in readers where !reader.reachedEnd { reader.loadMore() }
+    }
+
+    func reader(for account: UUID) -> MailboxReaderModel? {
+        readers.first { $0.accountID == account }
+    }
+
+    var selection: String? {
+        guard let reader = selected, let id = reader.selectedID, let row = reader.selectedRow else { return nil }
+        let single = !reader.showsConversation && reader.expandedKeys.contains(row.key)
+        return Self.listTag(reader.accountID, single ? id : row.id, child: single)
+    }
+
+    func select(_ value: String?) {
+        guard let value, let bar = value.firstIndex(of: "|"),
+              let account = UUID(uuidString: String(value[..<bar])), let reader = reader(for: account) else {
+            for reader in readers { reader.select(nil) }
+            return
+        }
+        for other in readers where other !== reader { other.select(nil) }
+        let rest = String(value[value.index(after: bar)...])
+        if rest.hasPrefix(Self.childMark) {
+            reader.selectSingle(String(rest.dropFirst(Self.childMark.count)))
+        } else {
+            reader.selectRow(rest)
+        }
+    }
+}
+
+/// Every account's mail with one tag, laid out like the folder reader.
+struct TaggedMailView: View {
+    @EnvironmentObject private var appState: AppState
+    let tag: String
+    @StateObject private var model: TaggedMailModel
+    @AppStorage("reader.listColumnWidth") private var listWidth: Double = 340
+
+    private static let listRange: ClosedRange<Double> = 240...600
+    private static let readerMinWidth: Double = 300
+
+    init(tag: String) {
+        self.tag = tag
+        _model = StateObject(wrappedValue: TaggedMailModel(tag: tag))
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let available = Double(geometry.size.width) - Double(ColumnResizeHandle.hitWidth)
+            let width = max(Self.listRange.lowerBound, min(listWidth, available - Self.readerMinWidth))
+            HStack(spacing: 0) {
+                TaggedMessageList(model: model)
+                    .frame(width: width)
+                ColumnResizeHandle(width: $listWidth, range: Self.listRange)
+                MessageReadingPane(model: model.selected ?? model.idle)
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+            }
+        }
+        .navigationTitle(tag)
+        .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search \(tag)")
+        .onChange(of: model.searchText) { _, _ in model.searchTextChanged() }
+        .onChange(of: appState.cacheRevision) { _, _ in model.cacheDidChange() }
+        .onAppear { model.start(appState: appState) }
+        .onDisappear { model.stop() }
+        .toolbar { ReaderToolbar(model: model.selected ?? model.idle) }
+        .modifier(ReaderAlerts(model: model.alerting))
+    }
+}
+
+private struct TaggedMessageList: View {
+    @ObservedObject var model: TaggedMailModel
+
+    var body: some View {
+        let entries = model.entries
+        if entries.isEmpty {
+            emptyState
+        } else {
+            let showsAccount = model.readers.count > 1
+            let destinations = Dictionary(uniqueKeysWithValues: model.readers.map { ($0.accountID, $0.moveDestinations()) })
+            List(selection: Binding(get: { model.selection }, set: { model.select($0) })) {
+                ForEach(entries) { entry in
+                    let reader = entry.reader
+                    let expanded = reader.expandedKeys.contains(entry.row.key)
+                    MessageRow(
+                        row: entry.row,
+                        showsRecipients: false,
+                        isExpanded: expanded,
+                        tagColor: reader.tagColor,
+                        accountLabel: showsAccount ? reader.account.map(TaggedMailModel.label(for:)) : nil,
+                        toggle: { reader.toggleExpanded(entry.row) }
+                    )
+                    .tag(entry.id as String?)
+                    .contextMenu {
+                        ReaderRowMenu(
+                            model: reader, message: entry.row.latest, row: entry.row,
+                            destinations: destinations[reader.accountID] ?? [], conversation: true
+                        )
+                    }
+                    if expanded {
+                        ForEach(reader.children(of: entry.row)) { child in
+                            ConversationChildRow(message: child, folder: "", ownAddress: reader.account?.email)
+                                .tag(TaggedMailModel.listTag(reader.accountID, child.id, child: true) as String?)
+                                .contextMenu {
+                                    ReaderRowMenu(
+                                        model: reader, message: child, row: entry.row,
+                                        destinations: destinations[reader.accountID] ?? [], conversation: false
+                                    )
+                                }
+                        }
+                    }
+                }
+                if !model.reachedEnd {
+                    HStack {
+                        Spacer()
+                        ProgressView().controlSize(.small)
+                        Spacer()
+                    }
+                    .onAppear { model.loadMore() }
+                }
+            }
+            .listStyle(.inset)
+            .onDeleteCommand {
+                if let reader = model.selected, reader.canTrash { reader.remove(id: reader.selectedID, .trash) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if !model.hasLoadedOnce {
+            ProgressView("Loading messages…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if !model.searchText.trimmingCharacters(in: .whitespaces).isEmpty {
+            ContentUnavailableView.search(text: model.searchText)
+        } else {
+            ContentUnavailableView("No Messages", systemImage: "tag", description: Text("No stored mail has the tag \(model.tag)."))
+        }
+    }
+}

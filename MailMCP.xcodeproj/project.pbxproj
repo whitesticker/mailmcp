@@ -95,6 +95,7 @@
 		B3C79ECC14DBA034231C0C47 /* MailboxReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 800B3521CF94481D96152FCC /* MailboxReaderView.swift */; };
 		B979848082BB8D69C2E68B32 /* SMTPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EF1460F889B7F803879D478 /* SMTPClient.swift */; };
 		BA60E758801AF59330A1C516 /* MailMCPApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9E1EDCF3D4A4CEC04CD8533 /* MailMCPApp.swift */; };
+		BBF333D120C72861F51FC87E /* TaggedMailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1C783E6A60E3D16C1468163 /* TaggedMailView.swift */; };
 		C3E7D37C5F324673533AF8D5 /* IMAPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFC0463F3FC8CB879FF4719B /* IMAPClient.swift */; };
 		CADF3875942D134972736562 /* MailThreadTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CC5CDFC8CA8F5A1F7CDD5C6 /* MailThreadTests.swift */; };
 		CCAC62793F0E85B7637740BF /* MessageLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4ED81B602CC461177228A0A8 /* MessageLink.swift */; };
@@ -214,6 +215,7 @@
 		E9E1EDCF3D4A4CEC04CD8533 /* MailMCPApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailMCPApp.swift; sourceTree = "<group>"; };
 		EDDEA58E481D7B96F1B94FCB /* ToolHistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolHistoryView.swift; sourceTree = "<group>"; };
 		F04A3CFE7CDEF1274917E90C /* MergeVaultView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MergeVaultView.swift; sourceTree = "<group>"; };
+		F1C783E6A60E3D16C1468163 /* TaggedMailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaggedMailView.swift; sourceTree = "<group>"; };
 		F4A1ACCCFF88F025F29274F1 /* VaultStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultStore.swift; sourceTree = "<group>"; };
 		F719DAD2FABC2E471067145D /* MailMCP.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MailMCP.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F7AF4369C0377A7216112AB9 /* MailMirror.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailMirror.swift; sourceTree = "<group>"; };
@@ -325,6 +327,7 @@
 				42E6B4613682F17398F336A3 /* PendingSendsView.swift */,
 				6F9A065F732E15D7E1EC7A05 /* SettingsView.swift */,
 				247E717DB1C0C619F611BAAF /* SyncSettingsView.swift */,
+				F1C783E6A60E3D16C1468163 /* TaggedMailView.swift */,
 				BEFA3D67A8336BE32C8AE538 /* TagViews.swift */,
 				EDDEA58E481D7B96F1B94FCB /* ToolHistoryView.swift */,
 			);
@@ -717,6 +720,7 @@
 				F5205E5DFE70AD659DAD6FE6 /* SyncSettingsView.swift in Sources */,
 				034983CB25CBD25214A9E5BC /* TLSSocket.swift in Sources */,
 				E2BDA686C277963152FCAFAB /* TagViews.swift in Sources */,
+				BBF333D120C72861F51FC87E /* TaggedMailView.swift in Sources */,
 				D7BF7C0D5468E23C5A7A3FB7 /* ToolHistoryView.swift in Sources */,
 				667A2538DFB1901DD588DB3A /* VaultCrypto.swift in Sources */,
 				FBA5B2A71386AB5658A7E5F6 /* VaultFile.swift in Sources */,
@@ -871,13 +875,13 @@
 				CODE_SIGN_ENTITLEMENTS = MailMCP/MailMCP.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				ENABLE_HARDENED_RUNTIME = NO;
 				INFOPLIST_FILE = MailMCP/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.8.0;
+				MARKETING_VERSION = 1.8.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.mailmcp.app;
 				PRODUCT_NAME = MailMCP;
 				SDKROOT = macosx;
@@ -893,13 +897,13 @@
 				CODE_SIGN_ENTITLEMENTS = MailMCP/MailMCP.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				ENABLE_HARDENED_RUNTIME = NO;
 				INFOPLIST_FILE = MailMCP/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.8.0;
+				MARKETING_VERSION = 1.8.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.mailmcp.app;
 				PRODUCT_NAME = MailMCP;
 				SDKROOT = macosx;

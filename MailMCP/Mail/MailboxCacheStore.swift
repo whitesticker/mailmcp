@@ -1666,6 +1666,33 @@ final class MailboxCacheStore: @unchecked Sendable {
         }
     }
 
+    /// Accounts with stored mail or a conversation carrying the tag or one nested under it.
+    func accountsWithTag(_ name: String) -> Set<UUID> {
+        let key = TagName.key(name)
+        let nested = key.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_") + "/%"
+        return read([]) { db in
+            let sql = """
+            SELECT mt.account_id FROM tagdb.message_tags mt
+            WHERE (mt.tag_key = ?1 OR mt.tag_key LIKE ?2 ESCAPE '\\')
+              AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id = mt.account_id AND m.content_key = mt.content_key)
+            UNION
+            SELECT tt.account_id FROM tagdb.thread_tags tt WHERE tt.tag_key = ?1 OR tt.tag_key LIKE ?2 ESCAPE '\\';
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, key)
+            bindText(stmt, index: 2, nested)
+            var accounts = Set<UUID>()
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let id = columnText(stmt, 0).flatMap(UUID.init(uuidString:)) { accounts.insert(id) }
+            }
+            return accounts
+        }
+    }
+
     /// Creates the tag if needed and sets its color (nil clears it).
     func setTagColor(_ name: String, color: TagColor?) {
         write(()) { db in

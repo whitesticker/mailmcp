@@ -1074,7 +1074,6 @@ struct MailboxReaderView: View {
     let tag: String?
     @StateObject private var model: MailboxReaderModel
     @AppStorage("reader.listColumnWidth") private var listWidth: Double = 340
-    @State private var newTagName = ""
 
     private static let listRange: ClosedRange<Double> = 240...600
     private static let readerMinWidth: Double = 300
@@ -1112,30 +1111,8 @@ struct MailboxReaderView: View {
             consumeOpenRequest()
         }
         .onDisappear { model.stop() }
-        .toolbar { toolbarContent }
-        .alert(
-            "Couldn’t complete that",
-            isPresented: Binding(get: { model.actionError != nil }, set: { if !$0 { model.actionError = nil } })
-        ) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(model.actionError ?? "")
-        }
-        .alert(
-            "New Tag",
-            isPresented: Binding(get: { model.newTagRequest != nil }, set: { if !$0 { model.newTagRequest = nil } })
-        ) {
-            TextField("Name", text: $newTagName)
-            Button("Add") {
-                if let request = model.newTagRequest {
-                    model.setTag(newTagName, true, id: request.messageID, conversation: request.conversation)
-                }
-                newTagName = ""
-            }
-            Button("Cancel", role: .cancel) { newTagName = "" }
-        } message: {
-            Text("Tags stay on this Mac. Use / to nest, like travel/2026.")
-        }
+        .toolbar { ReaderToolbar(model: model) }
+        .modifier(ReaderAlerts(model: model))
     }
 
     private func consumeOpenRequest() {
@@ -1144,9 +1121,46 @@ struct MailboxReaderView: View {
         appState.messageOpenRequest = nil
         model.openLinked(request)
     }
+}
 
-    @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
+/// The action and new-tag alerts of one reader model.
+struct ReaderAlerts: ViewModifier {
+    @ObservedObject var model: MailboxReaderModel
+    @State private var newTagName = ""
+
+    func body(content: Content) -> some View {
+        content
+            .alert(
+                "Couldn’t complete that",
+                isPresented: Binding(get: { model.actionError != nil }, set: { if !$0 { model.actionError = nil } })
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(model.actionError ?? "")
+            }
+            .alert(
+                "New Tag",
+                isPresented: Binding(get: { model.newTagRequest != nil }, set: { if !$0 { model.newTagRequest = nil } })
+            ) {
+                TextField("Name", text: $newTagName)
+                Button("Add") {
+                    if let request = model.newTagRequest {
+                        model.setTag(newTagName, true, id: request.messageID, conversation: request.conversation)
+                    }
+                    newTagName = ""
+                }
+                Button("Cancel", role: .cancel) { newTagName = "" }
+            } message: {
+                Text("Tags stay on this Mac. Use / to nest, like travel/2026.")
+            }
+    }
+}
+
+/// Get Mail and the triage actions for the selected message of one reader model.
+struct ReaderToolbar: ToolbarContent {
+    @ObservedObject var model: MailboxReaderModel
+
+    var body: some ToolbarContent {
         ToolbarItemGroup {
             Button {
                 model.refresh()
@@ -1301,13 +1315,13 @@ private struct MessageListPane: View {
                         .listRowBackground(
                             model.freshIDs.contains(row.id) ? Color.accentColor.opacity(0.14) : Color.clear
                         )
-                        .contextMenu { rowMenu(row.latest, in: row, destinations: destinations, conversation: true) }
+                        .contextMenu { ReaderRowMenu(model: model, message: row.latest, row: row, destinations: destinations, conversation: true) }
                         if model.expandedKeys.contains(row.key) {
                             ForEach(model.children(of: row)) { child in
                                 ConversationChildRow(message: child, folder: model.folder, ownAddress: model.account?.email)
                                     .tag(Self.childTag(child.id) as String?)
                                     .id(Self.childTag(child.id))
-                                    .contextMenu { rowMenu(child, in: row, destinations: destinations, conversation: false) }
+                                    .contextMenu { ReaderRowMenu(model: model, message: child, row: row, destinations: destinations, conversation: false) }
                             }
                         }
                     }
@@ -1379,9 +1393,17 @@ private struct MessageListPane: View {
             ContentUnavailableView("No Messages", systemImage: "tray")
         }
     }
+}
 
-    @ViewBuilder
-    private func rowMenu(_ message: MailSummary, in row: ConversationRow, destinations: [ReaderFolder], conversation: Bool) -> some View {
+/// A list row's context menu; `conversation` is false for a message under an expanded conversation.
+struct ReaderRowMenu: View {
+    let model: MailboxReaderModel
+    let message: MailSummary
+    let row: ConversationRow
+    let destinations: [ReaderFolder]
+    let conversation: Bool
+
+    var body: some View {
         Button(model.isUnread(message.id, in: row) ? "Mark as Read" : "Mark as Unread") {
             model.toggleRead(id: message.id)
         }
@@ -1408,11 +1430,12 @@ private struct MessageListPane: View {
 
 /// Apple Mail–style row: the newest message's sender, date and subject, with a count badge that expands the
 /// conversation in place.
-private struct MessageRow: View {
+struct MessageRow: View {
     let row: ConversationRow
     let showsRecipients: Bool
     let isExpanded: Bool
     let tagColor: (String) -> TagColor?
+    var accountLabel: String?
     let toggle: () -> Void
 
     private var message: MailSummary { row.latest }
@@ -1448,9 +1471,22 @@ private struct MessageRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
-                if !row.tags.isEmpty {
-                    TagChips(names: row.tags, color: tagColor)
-                        .padding(.top, 1)
+                if accountLabel != nil || !row.tags.isEmpty {
+                    HStack(spacing: 6) {
+                        if !row.tags.isEmpty {
+                            TagChips(names: row.tags, color: tagColor)
+                                .layoutPriority(1)
+                        }
+                        if let accountLabel {
+                            Text(accountLabel)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: 120, alignment: .leading)
+                        }
+                    }
+                    .padding(.top, 1)
                 }
             }
         }
@@ -1492,7 +1528,7 @@ private struct MessageRow: View {
 }
 
 /// One message under an expanded conversation row; mail filed elsewhere (e.g. your reply in Sent) names its folder.
-private struct ConversationChildRow: View {
+struct ConversationChildRow: View {
     let message: MailSummary
     let folder: String
     let ownAddress: String?
@@ -1524,7 +1560,7 @@ private struct ConversationChildRow: View {
     }
 }
 
-private struct MessageReadingPane: View {
+struct MessageReadingPane: View {
     @ObservedObject var model: MailboxReaderModel
 
     var body: some View {

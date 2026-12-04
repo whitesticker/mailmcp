@@ -151,6 +151,31 @@ final class MailQueryTests: XCTestCase {
         XCTAssertEqual(try TagName.validated(" Work /  Big   Client "), "Work/Big Client")
     }
 
+    func testAccountsWithTagIncludeNestedTagsAndConversations() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MailTagAccounts-\(UUID().uuidString)", isDirectory: true)
+        let store = MailboxCacheStore(directoryURL: dir)
+        defer { store.close(); try? FileManager.default.removeItem(at: dir) }
+        let first = MailAccount(provider: .imap, email: "one@example.com")
+        let second = MailAccount(provider: .imap, email: "two@example.com")
+        let third = MailAccount(provider: .imap, email: "three@example.com")
+        func message(_ account: MailAccount) -> MailSummary {
+            MailSummary(
+                id: "imap|INBOX|1", accountID: account.id, accountEmail: account.email, threadID: "<t@\(account.email)>",
+                from: "a@example.com", to: [account.email], subject: "Hello", date: Date(timeIntervalSince1970: 1_790_000_000),
+                snippet: "Hello", isUnread: false, labels: [], mailbox: "INBOX", mailboxKind: "inbox", rfcMessageID: "<t@\(account.email)>"
+            )
+        }
+        store.saveSummaries([message(first), message(second), message(third)])
+        store.applyTags(accountID: first.id, messageIDs: ["imap|INBOX|1"], threadIDs: [], add: ["Travel/2026"], remove: [], source: "user")
+        store.applyTags(accountID: second.id, messageIDs: [], threadIDs: ["<t@two@example.com>"], add: ["travel"], remove: [], source: "user")
+        store.applyTags(accountID: third.id, messageIDs: ["imap|INBOX|1"], threadIDs: [], add: ["travelling"], remove: [], source: "user")
+
+        XCTAssertEqual(store.accountsWithTag("TRAVEL"), [first.id, second.id], "nested tags count; a longer name that only starts the same doesn't")
+        XCTAssertEqual(store.accountsWithTag("travel/2026"), [first.id])
+        store.deleteRows(accountID: first.id, ids: ["imap|INBOX|1"])
+        XCTAssertEqual(store.accountsWithTag("travel/2026"), [], "a removed message's kept tag doesn't list its account")
+    }
+
     func testIndexWrittenBeforeSegmentationIsRewrittenOnce() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MailQuerySegment-\(UUID().uuidString)", isDirectory: true)
         let store = MailboxCacheStore(directoryURL: dir)

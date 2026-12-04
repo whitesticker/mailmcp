@@ -117,3 +117,51 @@ struct TagManageMenu: View {
         }
     }
 }
+
+/// The rename prompt and delete confirmation behind `TagManageMenu`. `renamed` and `deleted` run before the store
+/// changes, so a list showing the tag can follow it.
+struct TagManagement: ViewModifier {
+    @Binding var renaming: TagSummary?
+    @Binding var deleting: TagSummary?
+    var renamed: (_ old: String, _ new: String) -> Void = { _, _ in }
+    var deleted: (_ name: String) -> Void = { _ in }
+    @State private var newName = ""
+
+    func body(content: Content) -> some View {
+        content
+            .alert(
+                "Rename Tag",
+                isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })
+            ) {
+                TextField("Name", text: $newName)
+                Button("Rename") { rename() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Tags nested under it are renamed too. A name that already exists merges the two.")
+            }
+            .confirmationDialog(
+                "Delete the tag “\(deleting?.name ?? "")”?",
+                isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("Delete Tag", role: .destructive) { delete() }
+            } message: {
+                Text("It is removed from every message. The mail itself is not changed.")
+            }
+            .onChange(of: renaming?.id) { _, _ in newName = renaming?.name ?? "" }
+    }
+
+    private func rename() {
+        guard let tag = renaming, let name = try? TagName.validated(newName) else { return }
+        let old = tag.name
+        renamed(old, name)
+        Task.detached(priority: .userInitiated) { MailboxCacheStore.shared.renameTag(old, to: name) }
+    }
+
+    private func delete() {
+        guard let tag = deleting else { return }
+        let name = tag.name
+        deleted(name)
+        Task.detached(priority: .userInitiated) { MailboxCacheStore.shared.deleteTag(name) }
+    }
+}
