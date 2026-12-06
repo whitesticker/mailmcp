@@ -105,6 +105,8 @@ final class AppState: ObservableObject {
     @Published var accountSyncProgress: [UUID: String] = [:]
     @Published var accountSyncFraction: [UUID: Double] = [:]
     @Published var accountSyncIssue: [UUID: String] = [:]
+    @Published var exportStatusByAccount: [UUID: MailboxExportStatus] = [:]
+    private var exportTasks: [UUID: Task<Void, Never>] = [:]
     @Published var cacheRevision: Int = 0
     @Published var autoSyncPausedReason: String?
     /// Set by Settings… (⌘,); the main window consumes it and selects Settings.
@@ -455,6 +457,7 @@ final class AppState: ObservableObject {
         statusMessage = "Vault locked."
         stopAllWatchers()
         stopAutoSyncScheduler()
+        cancelAllExports()
     }
 
     func forgetDeviceKey() throws {
@@ -593,6 +596,7 @@ final class AppState: ObservableObject {
     }
 
     func removeAccount(_ id: UUID) throws {
+        cancelMailboxExport(accountID: id)
         let store = try storeOwning(accountID: id)
         try store.mutate { payload in
             payload.accounts.removeAll { $0.id == id }
@@ -1156,12 +1160,179 @@ final class AppState: ObservableObject {
     }
 
     func clearMailboxCache(account: MailAccount) {
+        guard !isExportingMailbox(account.id) else { return }
         MailboxCacheStore.shared.clearAll(accountID: account.id)
         Task {
             await MailboxSyncCoordinator.shared.resetCooldown(accountID: account.id)
         }
         cacheRevision &+= 1
         statusMessage = "Cleared cache for \(account.email)."
+    }
+
+    // MARK: - Mailbox Export
+
+    func exportStatus(for account: MailAccount) -> MailboxExportStatus {
+        exportStatusByAccount[account.id] ?? .idle
+    }
+
+    func isExportingMailbox(_ accountID: UUID) -> Bool {
+        exportStatusByAccount[accountID]?.isRunning == true
+    }
+
+    func exportSnapshot(for account: MailAccount) -> MailboxExportSnapshot {
+        _ = cacheRevision
+        let effective = settings(for: account).cachePolicy.effective(for: account)
+        return MailboxCacheStore.shared.exportSnapshot(
+            account: account,
+            syncOptionTitle: effective.scope.title,
+            isSyncing: isSyncingCache(for: account),
+            syncProgressText: syncProgressMessage(for: account)
+        )
+    }
+
+    func startMailboxExport(
+        account: MailAccount,
+        options: MailboxExportOptions,
+        destinationURL: URL,
+        syncFirst: Bool
+    ) {
+        let accountID = account.id
+        cancelMailboxExport(accountID: accountID)
+
+        let effective = settings(for: account).cachePolicy.effective(for: account)
+        let isGmail = account.provider == .gmail
+            || account.imap?.imapHost.lowercased().contains("gmail") == true
+            || account.imap?.imapHost.lowercased().contains("googlemail") == true
+
+        exportStatusByAccount[accountID] = .exporting(
+            progress: 0.01,
+            stage: syncFirst ? "Syncing before export…" : "Exporting stored mail…",
+            detail: syncFirst ? "Updating local cache from server…" : "Preparing export…"
+        )
+
+        exportTasks[accountID] = Task { [weak self] in
+            guard let self else { return }
+
+            if syncFirst {
+                let wasAlreadySyncing = self.syncingAccountIDs.contains(accountID)
+                if wasAlreadySyncing {
+                    while self.syncingAccountIDs.contains(accountID) {
+                        if Task.isCancelled {
+                            self.exportStatusByAccount[accountID] = .idle
+                            self.exportTasks.removeValue(forKey: accountID)
+                            return
+                        }
+                        let detail = self.syncProgressMessage(for: account) ?? "Waiting for active sync to finish…"
+                        self.exportStatusByAccount[accountID] = .exporting(
+                            progress: 0.05,
+                            stage: "Syncing before export…",
+                            detail: detail
+                        )
+                        try? await Task.sleep(for: .milliseconds(250))
+                    }
+                } else {
+                    let syncRunner = Task {
+                        await self.syncMailboxCacheNow(account: account)
+                    }
+                    let progressMonitor = Task {
+                        while !syncRunner.isCancelled && self.syncingAccountIDs.contains(accountID) {
+                            let detail = self.syncProgressMessage(for: account) ?? "Syncing mailbox…"
+                            self.exportStatusByAccount[accountID] = .exporting(
+                                progress: 0.06,
+                                stage: "Syncing before export…",
+                                detail: detail
+                            )
+                            try? await Task.sleep(for: .milliseconds(250))
+                        }
+                    }
+                    await syncRunner.value
+                    progressMonitor.cancel()
+                }
+
+                if Task.isCancelled {
+                    self.exportStatusByAccount[accountID] = .idle
+                    self.exportTasks.removeValue(forKey: accountID)
+                    return
+                }
+
+                if let issue = self.syncIssue(for: account), !issue.isEmpty {
+                    self.exportStatusByAccount[accountID] = .failed(
+                        "Sync failed before export: \(issue). You can use Export… to export locally cached mail offline."
+                    )
+                    self.exportTasks.removeValue(forKey: accountID)
+                    return
+                }
+            }
+
+            let freshStats = MailboxCacheStore.shared.accountStats(accountID: accountID)
+            let metadata = MailboxExportMetadata(
+                accountID: accountID,
+                accountEmail: account.email,
+                providerTitle: account.provider.title,
+                isGmail: isGmail,
+                syncOptionTitle: effective.scope.title,
+                exportedAt: Date(),
+                lastSyncedAt: freshStats.lastSyncedAt
+            )
+
+            let exporter = MailboxExporter(source: MailboxCacheStore.shared)
+            let worker = Task.detached(priority: .utility) { () throws -> MailboxExportResult in
+                try exporter.export(
+                    metadata: metadata,
+                    options: options,
+                    destinationURL: destinationURL
+                ) { fraction, stage, detail in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.exportTasks[accountID] != nil else { return }
+                        self.exportStatusByAccount[accountID] = .exporting(
+                            progress: fraction,
+                            stage: stage,
+                            detail: detail
+                        )
+                    }
+                }
+            }
+
+            do {
+                let result = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                guard !Task.isCancelled else {
+                    self.exportStatusByAccount[accountID] = .idle
+                    self.exportTasks.removeValue(forKey: accountID)
+                    return
+                }
+                self.exportStatusByAccount[accountID] = .completed(
+                    outputURL: result.outputURL,
+                    exportedCount: result.exportedCount,
+                    totalBytes: result.totalBytes,
+                    includedSummary: result.includedSummary
+                )
+            } catch MailboxExportError.cancelled {
+                self.exportStatusByAccount[accountID] = .idle
+            } catch is CancellationError {
+                self.exportStatusByAccount[accountID] = .idle
+            } catch {
+                self.exportStatusByAccount[accountID] = .failed(error.localizedDescription)
+            }
+            self.exportTasks.removeValue(forKey: accountID)
+        }
+    }
+
+    func cancelMailboxExport(accountID: UUID) {
+        exportTasks[accountID]?.cancel()
+        exportTasks.removeValue(forKey: accountID)
+        if exportStatusByAccount[accountID]?.isRunning == true {
+            exportStatusByAccount[accountID] = .idle
+        }
+    }
+
+    private func cancelAllExports() {
+        for task in exportTasks.values { task.cancel() }
+        exportTasks.removeAll()
+        exportStatusByAccount.removeAll()
     }
 
     /// Queues every unlocked mailbox that is neither syncing nor queued, and runs the queue a few at a time.

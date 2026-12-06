@@ -511,6 +511,8 @@ struct AccountDetailView: View {
     @State private var nicknameStatus: String?
     @State private var cacheNotice: String?
     @State private var confirmRemove = false
+    @State private var showExportSheet = false
+    @State private var exportOptions = MailboxExportOptions()
 
     init(account: MailAccount) {
         self.account = account
@@ -522,6 +524,9 @@ struct AccountDetailView: View {
     var body: some View {
         let stats = appState.cacheStats(for: account)
         let isSyncing = appState.isSyncingCache(for: account)
+        let isExporting = appState.isExportingMailbox(account.id)
+        let exportSnapshot = appState.exportSnapshot(for: account)
+        let exportStatus = appState.exportStatus(for: account)
         let progressText = appState.syncProgressMessage(for: account)
         let effectivePolicy = appState.settings(for: account).cachePolicy.effective(for: account)
 
@@ -591,6 +596,13 @@ struct AccountDetailView: View {
                     .foregroundStyle(.secondary)
             }
 
+            MailboxExportSection(
+                snapshot: exportSnapshot,
+                status: exportStatus,
+                onOpenExportSheet: { showExportSheet = true },
+                onCancelExport: { appState.cancelMailboxExport(accountID: account.id) }
+            )
+
             Section("Background Sync") {
                 SyncMailboxRow(account: account, showsIdentity: false)
                 if let cacheNotice {
@@ -603,7 +615,7 @@ struct AccountDetailView: View {
                         appState.clearMailboxCache(account: account)
                         cacheNotice = "Cleared cached messages and bodies for \(account.email)."
                     }
-                    .disabled(isSyncing || (stats.envelopeCount == 0 && stats.contentCount == 0 && stats.folderCount == 0))
+                    .disabled(isSyncing || isExporting || (stats.envelopeCount == 0 && stats.contentCount == 0 && stats.folderCount == 0))
                     Button("Sync Settings for All Mailboxes…") {
                         appState.openSettings(.sync)
                     }
@@ -742,6 +754,39 @@ struct AccountDetailView: View {
             AddAccountView(editingAccount: account)
                 .environmentObject(appState)
                 .frame(minWidth: 560, minHeight: 500)
+        }
+        .sheet(isPresented: $showExportSheet) {
+            MailboxExportSheet(
+                snapshot: exportSnapshot,
+                options: $exportOptions,
+                onCancel: { showExportSheet = false },
+                onExport: { chosen in
+                    guard let destination = MailboxExportDestinationPicker.pick(
+                        accountEmail: account.email,
+                        packaging: chosen.packaging
+                    ) else { return }
+                    showExportSheet = false
+                    appState.startMailboxExport(
+                        account: account,
+                        options: chosen,
+                        destinationURL: destination,
+                        syncFirst: false
+                    )
+                },
+                onSyncAndExport: { chosen in
+                    guard let destination = MailboxExportDestinationPicker.pick(
+                        accountEmail: account.email,
+                        packaging: chosen.packaging
+                    ) else { return }
+                    showExportSheet = false
+                    appState.startMailboxExport(
+                        account: account,
+                        options: chosen,
+                        destinationURL: destination,
+                        syncFirst: true
+                    )
+                }
+            )
         }
     }
 

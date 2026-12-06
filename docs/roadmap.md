@@ -17,12 +17,12 @@ Try connecting a Gmail mailbox with Google OAuth instead of an IMAP app password
 
 Per-mailbox export in Mailbox Settings, written to a folder the user picks. Exports are unencrypted (unlike the vault), so the UI should say so. App-only, not an MCP tool. Format not decided yet; options and trade-offs below.
 
-- [ ] **Export stored mail** (local only, no network): the stored `.eml` files plus folder, labels and flags. Lossless for a mailbox on Everything; headers only or without attachments for the other sync options.
+- [x] **Export stored mail** (local only, with optional Sync & Export): deduplicated once per message with `X-Gmail-Labels` / `X-MailMCP-Folders` headers; user-selectable `.eml` folder, `mbox`, `JSON Lines + summary`, and static `HTML` archive; excludes local tags and kept copies of removed mail.
 - [ ] **Export all data** (from the server, lossless, attachments included): original RFC 822 messages for whatever isn't stored completely, streamed straight to the chosen folder.
   - IMAP already fetches raw messages; Gmail API needs `format=raw`; Microsoft Graph uses `/messages/{id}/$value`.
   - Gmail labels: export All Mail once (plus Spam and Trash) with an `X-Gmail-Labels` header like Google Takeout, or one file per label (duplicates messages with several labels).
   - Large mailboxes can hit Gmail's 2.5 GB/day download limit (background sync caps at 1,500 MB/day): decide whether export respects the cap, ignores it, and/or is resumable.
-- [ ] **Packaging:** plain folder, single .zip, or password-protected .zip.
+- [x] **Packaging:** unencrypted `.zip` archive or plain folder (defaulting destination to `~/Downloads`).
 
 ### Format options
 
@@ -87,33 +87,6 @@ SwiftMail's SMTP client sends `EHLO` with `ProcessInfo.processInfo.hostName`. Re
 - [ ] Send a fixed EHLO name (`localhost` or a neutral constant) instead of the host name. SwiftMail is pinned to a remote revision in `project.yml`, so either vendor a patched local copy (no upload) or fork it on GitHub (pushes code; ask first).
 - [ ] Check that Gmail and Outlook SMTP accept the fixed name, and that the Local Network prompt no longer appears on a fresh install.
 
-## UI Polish (from the October UI review)
-
-- [ ] **Responsive Tool History dashboard:** at narrow widths "Calls by Tool" and its description wrap into single letters beside the By Tool / By Mailbox picker, and By Mailbox's fixed label widths push charts and agent stats past the window edge. Stack the header above the picker and let the side column move below the breakdown when narrow.
-- [ ] **OAuth setup help:** step-by-step instructions for creating the Google client ID / secret (and Microsoft), plus a saved / not saved indicator on the OAuth fields.
-- [ ] **Effective permissions summary:** one line under the safety preset listing what agents can actually do once individual MCP tool switches are applied (for example "Agents can read, draft and file; sending is off").
-- [ ] **Failure reasons in tool history:** failed calls show their arguments but not why they failed. Check whether the call log keeps the error text; store it if not, and show it on the failed entry.
-- [ ] **Account filter in the sidebar:** a filter field above the mailbox list (match name or address) for vaults with many accounts.
-
-## Mail vault (cache across devices)
-
-The credential vault already mirrors one encrypted file into a folder the user picks (iCloud Drive, Dropbox, or anything else). If only one side changed it pushes or pulls; if both changed, Settings › Vault opens a merge preview. That file is accounts, tokens, and settings. It is not the mail cache.
-
-Stored mail is a SQLite index plus a folder of `.eml` files, together many gigabytes, and those folder-sync services are not a database. They upload partial files, invent "conflicted copy" duplicates, and report a file as missing while it is still transferring. Putting `mail-index.sqlite` in that folder will corrupt it. Do not sync the live store.
-
-Sync a replica of cached messages beside the credential vault, in a second folder (or a subdirectory of the same one). The mail server stays the source of truth. The vault is only so a second Mac can fill its cache without re-downloading. A later mailbox sync corrects anything the vault got wrong.
-
-- [ ] **Per-message files, not one database.** The stored `.eml` files are already one per message; copy them, content-hashed, plus a small manifest per account with ids, hashes, flags, folders and labels. Messages stored with attachments are large, so "include attachments" is its own switch, off by default.
-- [ ] **Conflict rules for an unreliable folder:**
-  - A file that is missing, truncated, or fails its hash is skipped and retried. Absence is never a delete.
-  - A new id on either side is a union. No prompt.
-  - Bodies are immutable. Same hash means the same message. A hash mismatch keeps the local copy and records the other hash for the next server sync to settle.
-  - Flags, folder, and labels merge per field: newest `updated_at` wins, with a device id so equal timestamps do not bounce.
-  - Deletes are tombstone records. A tombstone loses to a newer copy of the same message. The next server sync resurrects a message that still exists on the server and drops one that does not.
-- [ ] **No merge dialog for mail.** The credential vault still asks, because it holds secrets and a wrong choice locks the user out. Mail is a cache of the server, so the rules above run unattended. Surface a one-line "imported N, skipped N unreadable" in Settings, not a per-message picker.
-- [ ] **When it runs:** after a mailbox sync finishes, and on launch once the vault is unlocked. Manual "Sync mail vault now" next to the existing vault sync. Pause while a mailbox sync is writing the same messages.
-- [ ] **Encryption:** same passphrase as the credential vault, so a cloud folder does not hold readable mail. Decrypt only into the local cache.
-
 ## Attachments
 
 Attachments live inside each message's stored `.eml` (with the Everything sync option, or once a message is opened). The reader previews them with Quick Look and `get_attachment` extracts them locally; `has:attachment` and `filename:` search the stored attachment lists.
@@ -148,4 +121,33 @@ A headless `mailmcp` CLI that runs without a GUI across Unix/Linux environments 
 - [ ] **Daemon & socket protocol:** single socket owner holding unlocked keys in memory (with optional idle auto-lock), serving both MCP JSON-RPC (`mailmcp mcp` stdio proxy) and CLI/app control commands.
 - [ ] **Headless CLI commands:** `daemon`, `mcp`, `unlock`/`lock`/`status`, `vault` (create, sync, interactive merge), `account` (add, list, remove, probe), `search`/`read`/`thread`/`folders`/`sync`, `pending` (list, show, approve, reject, plus optional notify hook), `tools`/`config`, and `install` for agent configs.
 - [ ] **Headless MCP instructions:** omit or adapt `mailmcp://message?…` instructions when no macOS GUI app is attached.
+
+## Less Imminent
+
+### UI Polish (from the October UI review)
+
+- [ ] **Responsive Tool History dashboard:** at narrow widths "Calls by Tool" and its description wrap into single letters beside the By Tool / By Mailbox picker, and By Mailbox's fixed label widths push charts and agent stats past the window edge. Stack the header above the picker and let the side column move below the breakdown when narrow.
+- [ ] **OAuth setup help:** step-by-step instructions for creating the Google client ID / secret (and Microsoft), plus a saved / not saved indicator on the OAuth fields.
+- [ ] **Effective permissions summary:** one line under the safety preset listing what agents can actually do once individual MCP tool switches are applied (for example "Agents can read, draft and file; sending is off").
+- [ ] **Failure reasons in tool history:** failed calls show their arguments but not why they failed. Check whether the call log keeps the error text; store it if not, and show it on the failed entry.
+- [ ] **Account filter in the sidebar:** a filter field above the mailbox list (match name or address) for vaults with many accounts.
+
+### Mail vault (cache across devices)
+
+The credential vault already mirrors one encrypted file into a folder the user picks (iCloud Drive, Dropbox, or anything else). If only one side changed it pushes or pulls; if both changed, Settings › Vault opens a merge preview. That file is accounts, tokens, and settings. It is not the mail cache.
+
+Stored mail is a SQLite index plus a folder of `.eml` files, together many gigabytes, and those folder-sync services are not a database. They upload partial files, invent "conflicted copy" duplicates, and report a file as missing while it is still transferring. Putting `mail-index.sqlite` in that folder will corrupt it. Do not sync the live store.
+
+Sync a replica of cached messages beside the credential vault, in a second folder (or a subdirectory of the same one). The mail server stays the source of truth. The vault is only so a second Mac can fill its cache without re-downloading. A later mailbox sync corrects anything the vault got wrong.
+
+- [ ] **Per-message files, not one database.** The stored `.eml` files are already one per message; copy them, content-hashed, plus a small manifest per account with ids, hashes, flags, folders and labels. Messages stored with attachments are large, so "include attachments" is its own switch, off by default.
+- [ ] **Conflict rules for an unreliable folder:**
+  - A file that is missing, truncated, or fails its hash is skipped and retried. Absence is never a delete.
+  - A new id on either side is a union. No prompt.
+  - Bodies are immutable. Same hash means the same message. A hash mismatch keeps the local copy and records the other hash for the next server sync to settle.
+  - Flags, folder, and labels merge per field: newest `updated_at` wins, with a device id so equal timestamps do not bounce.
+  - Deletes are tombstone records. A tombstone loses to a newer copy of the same message. The next server sync resurrects a message that still exists on the server and drops one that does not.
+- [ ] **No merge dialog for mail.** The credential vault still asks, because it holds secrets and a wrong choice locks the user out. Mail is a cache of the server, so the rules above run unattended. Surface a one-line "imported N, skipped N unreadable" in Settings, not a per-message picker.
+- [ ] **When it runs:** after a mailbox sync finishes, and on launch once the vault is unlocked. Manual "Sync mail vault now" next to the existing vault sync. Pause while a mailbox sync is writing the same messages.
+- [ ] **Encryption:** same passphrase as the credential vault, so a cloud folder does not hold readable mail. Decrypt only into the local cache.
 

@@ -3450,3 +3450,317 @@ final class MailboxCacheStore: @unchecked Sendable {
         return values
     }
 }
+
+// MARK: - Export (Read-Only)
+
+extension MailboxCacheStore: MailboxExportSource {
+    func exportSnapshot(
+        account: MailAccount,
+        syncOptionTitle: String,
+        isSyncing: Bool,
+        syncProgressText: String?
+    ) -> MailboxExportSnapshot {
+        let fallback = MailboxExportSnapshot(
+            accountEmail: account.email,
+            syncOptionTitle: syncOptionTitle,
+            lastSyncedAt: nil,
+            isSyncing: isSyncing,
+            syncProgressText: syncProgressText,
+            totalMessages: 0,
+            fullCount: 0,
+            textOnlyCount: 0,
+            headersOnlyCount: 0,
+            emlBytes: 0
+        )
+        return read(fallback) { db in
+            let id = account.id.uuidString
+            var snap = fallback
+
+            var stmt: OpaquePointer?
+            let sql = """
+            SELECT COUNT(*),
+                   COALESCE(SUM(CASE WHEN c.level = 3 THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN c.level = 2 THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN c.level = 1 THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(c.eml_bytes), 0)
+            FROM contents c
+            WHERE c.account_id = ?1
+              AND c.removed_at IS NULL
+              AND EXISTS (
+                  SELECT 1 FROM messages m
+                  WHERE m.account_id = c.account_id AND m.content_key = c.content_key
+              );
+            """
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                bindText(stmt, index: 1, id)
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    snap.totalMessages = Int(sqlite3_column_int64(stmt, 0))
+                    snap.fullCount = Int(sqlite3_column_int64(stmt, 1))
+                    snap.textOnlyCount = Int(sqlite3_column_int64(stmt, 2))
+                    snap.headersOnlyCount = Int(sqlite3_column_int64(stmt, 3))
+                    snap.emlBytes = sqlite3_column_int64(stmt, 4)
+                }
+                sqlite3_finalize(stmt)
+            }
+
+            var syncStmt: OpaquePointer?
+            if sqlite3_prepare_v2(
+                db,
+                "SELECT last_synced_at FROM account_sync_state WHERE account_id = ?1;",
+                -1,
+                &syncStmt,
+                nil
+            ) == SQLITE_OK, let syncStmt {
+                bindText(syncStmt, index: 1, id)
+                if sqlite3_step(syncStmt) == SQLITE_ROW {
+                    snap.lastSyncedAt = columnOptionalDate(syncStmt, 0)
+                }
+                sqlite3_finalize(syncStmt)
+            }
+            return snap
+        }
+    }
+
+    func totalExportableCount(accountID: UUID) -> Int {
+        read(0) { db in
+            let sql = """
+            SELECT COUNT(*)
+            FROM contents c
+            WHERE c.account_id = ?1
+              AND c.removed_at IS NULL
+              AND EXISTS (
+                  SELECT 1 FROM messages m
+                  WHERE m.account_id = c.account_id AND m.content_key = c.content_key
+              );
+            """
+            return scalarInt(sql, [.text(accountID.uuidString)], on: db)
+        }
+    }
+
+    func fetchExportBatch(accountID: UUID, afterContentKey: String?, limit: Int) -> [ExportMessageRecord] {
+        guard limit > 0 else { return [] }
+        return read([]) { db in
+            let accountStr = accountID.uuidString
+
+            struct ContentMeta {
+                var contentKey: String
+                var level: EMLLevel
+                var emlPath: String
+                var emlBytes: Int64
+            }
+
+            var contents: [ContentMeta] = []
+            contents.reserveCapacity(limit)
+
+            let contentSQL: String
+            if afterContentKey != nil {
+                contentSQL = """
+                SELECT c.content_key, c.level, c.eml_path, c.eml_bytes
+                FROM contents c
+                WHERE c.account_id = ?1
+                  AND c.removed_at IS NULL
+                  AND c.content_key > ?2
+                  AND EXISTS (
+                      SELECT 1 FROM messages m
+                      WHERE m.account_id = c.account_id AND m.content_key = c.content_key
+                  )
+                ORDER BY c.content_key ASC
+                LIMIT ?3;
+                """
+            } else {
+                contentSQL = """
+                SELECT c.content_key, c.level, c.eml_path, c.eml_bytes
+                FROM contents c
+                WHERE c.account_id = ?1
+                  AND c.removed_at IS NULL
+                  AND EXISTS (
+                      SELECT 1 FROM messages m
+                      WHERE m.account_id = c.account_id AND m.content_key = c.content_key
+                  )
+                ORDER BY c.content_key ASC
+                LIMIT ?2;
+                """
+            }
+
+            var cStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, contentSQL, -1, &cStmt, nil) == SQLITE_OK, let cStmt {
+                bindText(cStmt, index: 1, accountStr)
+                if let afterContentKey {
+                    bindText(cStmt, index: 2, afterContentKey)
+                    sqlite3_bind_int64(cStmt, 3, Int64(limit))
+                } else {
+                    sqlite3_bind_int64(cStmt, 2, Int64(limit))
+                }
+                while sqlite3_step(cStmt) == SQLITE_ROW {
+                    guard let key = columnText(cStmt, 0) else { continue }
+                    let rawLevel = Int(sqlite3_column_int(cStmt, 1))
+                    let level = EMLLevel(rawValue: rawLevel) ?? .headers
+                    contents.append(ContentMeta(
+                        contentKey: key,
+                        level: level,
+                        emlPath: columnText(cStmt, 2) ?? "",
+                        emlBytes: sqlite3_column_int64(cStmt, 3)
+                    ))
+                }
+                sqlite3_finalize(cStmt)
+            }
+
+            guard !contents.isEmpty else { return [] }
+
+            let keys = contents.map(\.contentKey)
+            let placeholders = (0..<keys.count).map { "?\($0 + 2)" }.joined(separator: ",")
+
+            struct RawRow {
+                var contentKey: String
+                var messageID: String
+                var threadID: String?
+                var from: String
+                var to: [String]
+                var cc: [String]
+                var bcc: [String]
+                var subject: String
+                var date: Date?
+                var snippet: String
+                var isUnread: Bool
+                var labels: [String]
+                var mailbox: String?
+                var mailboxKind: String?
+                var rfcMessageID: String?
+            }
+
+            var rowsByKey: [String: [RawRow]] = [:]
+            let msgSQL = """
+            SELECT content_key, message_id, thread_id, from_addr, to_json, cc_json, bcc_json,
+                   subject, date_ts, snippet, is_unread, labels_json, mailbox, mailbox_kind, rfc_message_id
+            FROM messages
+            WHERE account_id = ?1 AND content_key IN (\(placeholders));
+            """
+            var mStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, msgSQL, -1, &mStmt, nil) == SQLITE_OK, let mStmt {
+                bindText(mStmt, index: 1, accountStr)
+                for (i, key) in keys.enumerated() {
+                    bindText(mStmt, index: Int32(i + 2), key)
+                }
+                while sqlite3_step(mStmt) == SQLITE_ROW {
+                    guard let key = columnText(mStmt, 0) else { continue }
+                    let row = RawRow(
+                        contentKey: key,
+                        messageID: columnText(mStmt, 1) ?? "",
+                        threadID: columnText(mStmt, 2),
+                        from: columnText(mStmt, 3) ?? "",
+                        to: decodeStringArray(columnText(mStmt, 4)),
+                        cc: decodeStringArray(columnText(mStmt, 5)),
+                        bcc: decodeStringArray(columnText(mStmt, 6)),
+                        subject: columnText(mStmt, 7) ?? "(no subject)",
+                        date: columnOptionalDate(mStmt, 8),
+                        snippet: columnText(mStmt, 9) ?? "",
+                        isUnread: sqlite3_column_int(mStmt, 10) != 0,
+                        labels: decodeStringArray(columnText(mStmt, 11)),
+                        mailbox: columnText(mStmt, 12),
+                        mailboxKind: columnText(mStmt, 13),
+                        rfcMessageID: columnText(mStmt, 14)
+                    )
+                    rowsByKey[key, default: []].append(row)
+                }
+                sqlite3_finalize(mStmt)
+            }
+
+            var attachmentsByKey: [String: [ExportAttachmentInfo]] = [:]
+            let attSQL = """
+            SELECT content_key, part_id, filename, mime_type, size, stored
+            FROM attachments
+            WHERE account_id = ?1 AND content_key IN (\(placeholders))
+            ORDER BY part_id ASC;
+            """
+            var aStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, attSQL, -1, &aStmt, nil) == SQLITE_OK, let aStmt {
+                bindText(aStmt, index: 1, accountStr)
+                for (i, key) in keys.enumerated() {
+                    bindText(aStmt, index: Int32(i + 2), key)
+                }
+                while sqlite3_step(aStmt) == SQLITE_ROW {
+                    guard let key = columnText(aStmt, 0) else { continue }
+                    attachmentsByKey[key, default: []].append(ExportAttachmentInfo(
+                        partID: columnText(aStmt, 1) ?? "",
+                        filename: columnText(aStmt, 2) ?? "attachment",
+                        mimeType: columnText(aStmt, 3) ?? "application/octet-stream",
+                        size: sqlite3_column_int64(aStmt, 4),
+                        stored: sqlite3_column_int(aStmt, 5) != 0
+                    ))
+                }
+                sqlite3_finalize(aStmt)
+            }
+
+            var records: [ExportMessageRecord] = []
+            records.reserveCapacity(contents.count)
+
+            for item in contents {
+                guard let copies = rowsByKey[item.contentKey], !copies.isEmpty else { continue }
+
+                let memberships: [(name: String, kind: String?)] = copies.compactMap { row in
+                    guard let box = row.mailbox, !box.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                    return (box, row.mailboxKind)
+                }
+                let primaryFolder = ExportFolderHelper.primaryFolder(from: memberships)
+                let primaryRow = copies.first { $0.mailbox == primaryFolder } ?? copies[0]
+
+                var seenFolders = Set<String>()
+                var uniqueFolders: [String] = []
+                for m in memberships {
+                    if seenFolders.insert(m.name.lowercased()).inserted {
+                        uniqueFolders.append(m.name)
+                    }
+                }
+                if uniqueFolders.isEmpty {
+                    uniqueFolders = [primaryFolder]
+                }
+
+                var seenLabels = Set<String>()
+                var mergedLabels: [String] = []
+                var isStarred = false
+                var isUnread = primaryRow.isUnread
+                for copy in copies {
+                    if copy.isUnread { isUnread = true }
+                    for label in copy.labels {
+                        let lower = label.lowercased()
+                        if lower == "\\flagged" || lower == "starred" || lower == "flagged" {
+                            isStarred = true
+                        }
+                        if seenLabels.insert(lower).inserted {
+                            mergedLabels.append(label)
+                        }
+                    }
+                }
+
+                records.append(ExportMessageRecord(
+                    contentKey: item.contentKey,
+                    messageID: primaryRow.messageID,
+                    rfcMessageID: primaryRow.rfcMessageID,
+                    threadID: primaryRow.threadID,
+                    primaryFolder: primaryFolder,
+                    folders: uniqueFolders,
+                    labels: mergedLabels,
+                    from: primaryRow.from,
+                    to: primaryRow.to,
+                    cc: primaryRow.cc,
+                    bcc: primaryRow.bcc,
+                    subject: primaryRow.subject,
+                    date: primaryRow.date,
+                    snippet: primaryRow.snippet,
+                    isUnread: isUnread,
+                    isStarred: isStarred,
+                    level: item.level,
+                    emlPath: item.emlPath,
+                    emlBytes: item.emlBytes,
+                    attachments: attachmentsByKey[item.contentKey] ?? []
+                ))
+            }
+
+            return records
+        }
+    }
+
+    func readRawEML(relativePath: String) -> Data? {
+        emlStore.read(relativePath)
+    }
+}
