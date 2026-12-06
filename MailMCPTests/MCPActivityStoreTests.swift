@@ -1,0 +1,185 @@
+import XCTest
+@testable import MailMCP
+
+final class MCPActivityStoreTests: XCTestCase {
+    private var tempDir: URL!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MailMCPActivityTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let tempDir {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        try super.tearDownWithError()
+    }
+
+    @MainActor
+    func testCoalescesBurstIntoSingleRevisionAndPreservesNewestFirstOrder() {
+        let historyURL = tempDir.appendingPathComponent("tool-history.json")
+        let store = MCPActivityStore(
+            historyURL: historyURL,
+            coalesceInterval: 10.0,
+            saveDebounceInterval: 10.0
+        )
+        store.configurePersistence(persist: false, limit: 500, loadExisting: false)
+
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        for index in 0..<80 {
+            let record = MCPCallLog.makeRecord(
+                agentName: "Cursor",
+                tool: "search_messages",
+                arguments: ["query": "order-\(index)", "account_id": "alice@example.com"],
+                succeeded: index % 10 != 0,
+                date: base.addingTimeInterval(Double(index))
+            )
+            store.enqueue(record)
+        }
+
+        // Still buffered before coalesce window fires
+        XCTAssertEqual(store.historyRevision, 0)
+        XCTAssertTrue(store.toolHistory.isEmpty)
+
+        store.flushPendingUI()
+
+        XCTAssertEqual(store.historyRevision, 1)
+        XCTAssertEqual(store.toolHistory.count, 80)
+        XCTAssertEqual(store.toolHistory.first?.date, base.addingTimeInterval(79))
+        XCTAssertEqual(store.toolHistory.last?.date, base)
+        XCTAssertEqual(store.lastActivity, base.addingTimeInterval(79))
+        XCTAssertEqual(store.toolHistory.first?.mailboxTokens, ["alice@example.com"])
+    }
+
+    @MainActor
+    func testPersistenceFlushAndLegacyBackwardCompatibility() throws {
+        let historyURL = tempDir.appendingPathComponent("tool-history.json")
+        // Write a legacy JSON record without `mailboxTokens`
+        let legacyJSON = """
+        [
+          {
+            "agentName": "Cursor",
+            "argumentsJSON": "{\\n  \\"account_id\\" : \\"alice@example.com, bob@example.com\\"\\n}",
+            "date": "2026-01-01T00:00:00Z",
+            "id": "11111111-1111-1111-1111-111111111111",
+            "succeeded": true,
+            "tool": "search_messages"
+          }
+        ]
+        """
+        try Data(legacyJSON.utf8).write(to: historyURL)
+
+        let loaded = ToolHistoryStore.load(from: historyURL)
+        XCTAssertEqual(loaded.count, 1)
+        XCTAssertEqual(loaded[0].mailboxTokens, ["alice@example.com", "bob@example.com"])
+
+        let store = MCPActivityStore(
+            historyURL: historyURL,
+            coalesceInterval: 10.0,
+            saveDebounceInterval: 10.0
+        )
+        store.configurePersistence(persist: true, limit: 50, loadExisting: false)
+        for index in 0..<60 {
+            store.enqueue(MCPCallLog.makeRecord(
+                agentName: "Claude Code",
+                tool: "list_accounts",
+                arguments: [:],
+                succeeded: true,
+                date: Date(timeIntervalSince1970: 1_700_000_000 + Double(index))
+            ))
+        }
+        store.flushPendingSaveSync()
+
+        XCTAssertEqual(store.toolHistory.count, 50)
+        let persisted = ToolHistoryStore.load(from: historyURL)
+        XCTAssertEqual(persisted.count, 50)
+
+        // Turning persistence off deletes the file
+        store.updatePersistence(persist: false, limit: 50)
+        store.waitForDiskIO()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: historyURL.path))
+    }
+
+    @MainActor
+    func testAgentLifecycleAndConnectionSummary() {
+        let store = MCPActivityStore(
+            historyURL: tempDir.appendingPathComponent("tool-history.json"),
+            coalesceInterval: 0,
+            saveDebounceInterval: 10.0
+        )
+        XCTAssertEqual(store.connectionSummary(isUnlocked: false), "Unlock to serve agents")
+        XCTAssertEqual(store.connectionSummary(isUnlocked: true), "No agent connected")
+
+        let id1 = UUID()
+        let id2 = UUID()
+        store.agentDidConnect(id: id1)
+        store.agentDidIdentify(id: id1, name: "Cursor", version: "1.0")
+        XCTAssertEqual(store.agentCount, 1)
+        XCTAssertEqual(store.agents.first?.displayName, "Cursor")
+        XCTAssertEqual(store.connectionSummary(isUnlocked: false), "1 agent connected · vault locked")
+        XCTAssertEqual(store.connectionSummary(isUnlocked: true), "1 agent connected")
+
+        store.agentDidConnect(id: id2)
+        XCTAssertEqual(store.agentCount, 2)
+        XCTAssertEqual(store.connectionSummary(isUnlocked: true), "2 agents connected")
+
+        store.agentDidDisconnect(id: id1)
+        store.agentDidDisconnect(id: id2)
+        XCTAssertEqual(store.agentCount, 0)
+    }
+
+    func testAggregateUsesPreExtractedMailboxTokensAndAccountLookup() {
+        let accountID = UUID()
+        let account = MailAccount(
+            id: accountID,
+            provider: .imap,
+            email: "alice@example.com",
+            displayName: "Work",
+            oauth: nil,
+            imap: nil
+        )
+        let rec1 = MCPCallLog.makeRecord(
+            agentName: "Cursor",
+            tool: "search_messages",
+            arguments: ["account_id": accountID.uuidString],
+            succeeded: true
+        )
+        let rec2 = MCPCallLog.makeRecord(
+            agentName: "Cursor",
+            tool: "get_message",
+            arguments: ["account_ids": ["Work", "bob@example.com"]],
+            succeeded: false
+        )
+
+        let stats = MCPCallLog.aggregate([rec1, rec2], accounts: [account])
+        XCTAssertEqual(stats.total, 2)
+        XCTAssertEqual(stats.failed, 1)
+        XCTAssertEqual(stats.byMailbox.first(where: { $0.name == "alice@example.com" })?.count, 2)
+        XCTAssertEqual(stats.byMailbox.first(where: { $0.name == "bob@example.com" })?.count, 1)
+    }
+
+    func testMailboxFreshnessHydratesSyncedAtOffMainActor() {
+        let cacheDir = tempDir.appendingPathComponent("cache", isDirectory: true)
+        let store = MailboxCacheStore(directoryURL: cacheDir)
+        let accountID = UUID()
+        let syncedAt = Date(timeIntervalSince1970: 1_700_001_234)
+        store.saveAccountWatermark(accountID: accountID, watermark: "wm-1", checkedAt: syncedAt, syncedAt: syncedAt)
+
+        let snapshot = MailboxFreshness(
+            syncedAt: nil,
+            syncState: "idle",
+            syncProgress: nil,
+            syncIssue: nil,
+            syncOption: AccountSyncScope.noAttachments.rawValue,
+            bodiesSearchable: true
+        )
+        let hydrated = snapshot.withSyncedAt(accountID: accountID, store: store)
+        XCTAssertNotNil(hydrated.syncedAt)
+        XCTAssertEqual(hydrated.syncedAt!.timeIntervalSince1970, syncedAt.timeIntervalSince1970, accuracy: 1.0)
+        XCTAssertEqual(hydrated.syncState, "idle")
+        store.close()
+    }
+}

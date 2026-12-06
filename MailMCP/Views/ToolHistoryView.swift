@@ -23,7 +23,7 @@ final class RecentCallsWindowController {
 
     private var window: NSWindow?
 
-    func show(appState: AppState) {
+    func show(appState: AppState, mcpActivity: MCPActivityStore = .shared) {
         if let existing = window {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -32,6 +32,7 @@ final class RecentCallsWindowController {
 
         let contentView = RecentCallsPopoutView()
             .environmentObject(appState)
+            .environmentObject(mcpActivity)
         let hosting = NSHostingController(rootView: contentView)
 
         let win = NSWindow(contentViewController: hosting)
@@ -64,24 +65,39 @@ final class RecentCallsWindowController {
 }
 
 struct ToolHistoryView: View {
+    private struct AggregationKey: Equatable {
+        var revision: UInt64
+        var timeRange: ToolHistoryTimeRange
+        var accountCount: Int
+    }
+
     @EnvironmentObject private var appState: AppState
+    @EnvironmentObject private var mcpActivity: MCPActivityStore
     @State private var breakdownTab: BreakdownTab = .byTool
     @State private var timeRange: ToolHistoryTimeRange = .all
+    @State private var filteredCount = 0
+    @State private var stats = MCPToolHistoryAggregate(
+        total: 0,
+        failed: 0,
+        byAgent: [],
+        byTool: [],
+        byMailbox: [],
+        byKind: [],
+        timeline: []
+    )
 
     var body: some View {
-        let allCalls = appState.mcpToolHistory
-        let filteredCalls = timeRange.filter(allCalls)
-        let stats = MCPCallLog.aggregate(filteredCalls, accounts: appState.accounts)
+        let totalAllTime = mcpActivity.toolHistory.count
 
         VStack(spacing: 0) {
-            if allCalls.isEmpty {
+            if totalAllTime == 0 {
                 persistControlsBar
                 Divider()
                 emptyState
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        headerControlCard(totalAllTime: allCalls.count, filteredCount: filteredCalls.count)
+                        headerControlCard(totalAllTime: totalAllTime, filteredCount: filteredCount)
 
                         kpiGrid(stats)
 
@@ -108,6 +124,35 @@ struct ToolHistoryView: View {
             }
         }
         .navigationTitle("Tool history")
+        .task(id: AggregationKey(
+            revision: mcpActivity.historyRevision,
+            timeRange: timeRange,
+            accountCount: appState.accounts.count
+        )) {
+            let calls = mcpActivity.toolHistory
+            let range = timeRange
+            let accounts = appState.accounts
+            guard !calls.isEmpty else {
+                filteredCount = 0
+                stats = MCPToolHistoryAggregate(
+                    total: 0,
+                    failed: 0,
+                    byAgent: [],
+                    byTool: [],
+                    byMailbox: [],
+                    byKind: [],
+                    timeline: []
+                )
+                return
+            }
+            let computed = await Task.detached(priority: .userInitiated) { () -> (Int, MCPToolHistoryAggregate) in
+                let filtered = range.filter(calls)
+                return (filtered.count, MCPCallLog.aggregate(filtered, accounts: accounts))
+            }.value
+            guard !Task.isCancelled else { return }
+            filteredCount = computed.0
+            stats = computed.1
+        }
     }
 
     // MARK: - Persistence & Time Filter Card
@@ -192,7 +237,7 @@ struct ToolHistoryView: View {
     @ViewBuilder
     private var historyButtons: some View {
         Button("Recent Calls…") {
-            RecentCallsWindowController.shared.show(appState: appState)
+            RecentCallsWindowController.shared.show(appState: appState, mcpActivity: mcpActivity)
         }
         .fixedSize()
         .help("Open the list of individual tool calls")
@@ -633,7 +678,18 @@ struct ToolHistoryView: View {
 // MARK: - Pop-Out Window View for Recent Tool Calls
 
 struct RecentCallsPopoutView: View {
+    private struct FilterKey: Equatable {
+        var revision: UInt64
+        var searchText: String
+        var statusFilter: CallStatusFilter
+        var timeRange: ToolHistoryTimeRange
+        var selectedTool: String
+        var selectedMailbox: String
+        var accountCount: Int
+    }
+
     @EnvironmentObject private var appState: AppState
+    @EnvironmentObject private var mcpActivity: MCPActivityStore
     @State private var searchText = ""
     @State private var statusFilter: CallStatusFilter = .all
     @State private var timeRange: ToolHistoryTimeRange = .all
@@ -641,12 +697,13 @@ struct RecentCallsPopoutView: View {
     @State private var selectedMailbox: String = "__all__"
     @State private var expandedCallIDs: Set<UUID> = []
     @State private var copiedCallID: UUID?
+    @State private var availableTools: [String] = []
+    @State private var availableMailboxes: [String] = []
+    @State private var filtered: [MCPToolCallRecord] = []
+    @State private var accountLookup = MCPCallLog.AccountLookup(accounts: [])
 
     var body: some View {
-        let allCalls = appState.mcpToolHistory
-        let availableTools = Array(Set(allCalls.map(\.tool))).sorted()
-        let availableMailboxes = collectAvailableMailboxes(allCalls)
-        let filtered = filteredCalls(allCalls)
+        let totalCalls = mcpActivity.toolHistory.count
 
         VStack(spacing: 0) {
             // Header & Filter Bar
@@ -703,7 +760,7 @@ struct RecentCallsPopoutView: View {
                     HStack(spacing: 12) {
                         filterPickers
                         Spacer(minLength: 8)
-                        resultSummary(filtered: filtered, total: allCalls.count)
+                        resultSummary(filtered: filtered, total: totalCalls)
                     }
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 12) {
@@ -711,7 +768,7 @@ struct RecentCallsPopoutView: View {
                         }
                         HStack(spacing: 12) {
                             Spacer(minLength: 0)
-                            resultSummary(filtered: filtered, total: allCalls.count)
+                            resultSummary(filtered: filtered, total: totalCalls)
                         }
                     }
                     VStack(alignment: .leading, spacing: 8) {
@@ -719,7 +776,7 @@ struct RecentCallsPopoutView: View {
                         HStack(spacing: 12) {
                             statusPicker
                             Spacer(minLength: 8)
-                            resultSummary(filtered: filtered, total: allCalls.count)
+                            resultSummary(filtered: filtered, total: totalCalls)
                         }
                     }
                 }
@@ -734,7 +791,7 @@ struct RecentCallsPopoutView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 26))
                         .foregroundStyle(.secondary)
-                    Text(allCalls.isEmpty ? "No recorded calls." : "No calls match your filter.")
+                    Text(totalCalls == 0 ? "No recorded calls." : "No calls match your filter.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -751,6 +808,43 @@ struct RecentCallsPopoutView: View {
             }
         }
         .frame(minWidth: 640, minHeight: 400)
+        .task(id: FilterKey(
+            revision: mcpActivity.historyRevision,
+            searchText: searchText,
+            statusFilter: statusFilter,
+            timeRange: timeRange,
+            selectedTool: selectedTool,
+            selectedMailbox: selectedMailbox,
+            accountCount: appState.accounts.count
+        )) {
+            let calls = mcpActivity.toolHistory
+            let accounts = appState.accounts
+            let query = searchText
+            let status = statusFilter
+            let range = timeRange
+            let tool = selectedTool
+            let mailbox = selectedMailbox
+            let result = await Task.detached(priority: .userInitiated) { () -> ([String], [String], [MCPToolCallRecord], MCPCallLog.AccountLookup) in
+                let lookup = MCPCallLog.AccountLookup(accounts: accounts)
+                let tools = Array(Set(calls.map(\.tool))).sorted()
+                let mailboxes = Self.collectAvailableMailboxes(calls, accounts: accounts, lookup: lookup)
+                let matching = Self.filteredCalls(
+                    calls,
+                    timeRange: range,
+                    searchText: query,
+                    statusFilter: status,
+                    selectedTool: tool,
+                    selectedMailbox: mailbox,
+                    lookup: lookup
+                )
+                return (tools, mailboxes, matching, lookup)
+            }.value
+            guard !Task.isCancelled else { return }
+            availableTools = result.0
+            availableMailboxes = result.1
+            filtered = result.2
+            accountLookup = result.3
+        }
     }
 
     @ViewBuilder
@@ -810,7 +904,7 @@ struct RecentCallsPopoutView: View {
         let hasArgs = call.argumentsJSON != "{}" && !call.argumentsJSON.isEmpty
         let audienceTitle = MCPToolCatalog.audience(forTool: call.tool)?.title ?? "Other"
         let scopeColor = ToolHistoryPalette.colorForKind(audienceTitle)
-        let callMailboxes = MCPCallLog.mailboxes(for: call, accounts: appState.accounts)
+        let callMailboxes = MCPCallLog.mailboxes(for: call, lookup: accountLookup)
         let agentLabel = MCPCallLog.displayName(clientName: call.agentName)
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -928,13 +1022,17 @@ struct RecentCallsPopoutView: View {
         )
     }
 
-    private func collectAvailableMailboxes(_ calls: [MCPToolCallRecord]) -> [String] {
+    private nonisolated static func collectAvailableMailboxes(
+        _ calls: [MCPToolCallRecord],
+        accounts: [MailAccount],
+        lookup: MCPCallLog.AccountLookup
+    ) -> [String] {
         var set = Set<String>()
-        for acc in appState.accounts {
+        for acc in accounts {
             set.insert(acc.email.lowercased())
         }
         for call in calls {
-            for box in MCPCallLog.mailboxes(for: call, accounts: appState.accounts) {
+            for box in MCPCallLog.mailboxes(for: call, lookup: lookup) {
                 set.insert(box.lowercased())
             }
         }
@@ -951,7 +1049,15 @@ struct RecentCallsPopoutView: View {
         return emailKey
     }
 
-    private func filteredCalls(_ calls: [MCPToolCallRecord]) -> [MCPToolCallRecord] {
+    private nonisolated static func filteredCalls(
+        _ calls: [MCPToolCallRecord],
+        timeRange: ToolHistoryTimeRange,
+        searchText: String,
+        statusFilter: CallStatusFilter,
+        selectedTool: String,
+        selectedMailbox: String,
+        lookup: MCPCallLog.AccountLookup
+    ) -> [MCPToolCallRecord] {
         let timeFiltered = timeRange.filter(calls)
         let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
@@ -960,7 +1066,7 @@ struct RecentCallsPopoutView: View {
                 return false
             }
             if selectedMailbox != "__all__" {
-                let boxes = MCPCallLog.mailboxes(for: call, accounts: appState.accounts)
+                let boxes = MCPCallLog.mailboxes(for: call, lookup: lookup)
                 if !boxes.contains(where: { $0.caseInsensitiveCompare(selectedMailbox) == .orderedSame }) {
                     return false
                 }
@@ -978,9 +1084,8 @@ struct RecentCallsPopoutView: View {
     }
 
     private func compactSingleLineJSON(_ raw: String) -> String {
-        raw.replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let snippet = raw.count > 240 ? String(raw.prefix(240)) : raw
+        return snippet.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 }
 

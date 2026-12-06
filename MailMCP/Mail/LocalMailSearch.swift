@@ -14,8 +14,9 @@ struct MailboxFreshness: Codable, Sendable {
     /// False for Headers only: words in a body are found only in messages that were opened.
     var bodiesSearchable: Bool
 
+    /// Pure in-memory sync state snapshot taken on `@MainActor` (zero SQLite or disk access).
     @MainActor
-    static func of(_ account: MailAccount, state: AppState = .shared, store: MailboxCacheStore = .shared) -> MailboxFreshness {
+    static func memorySnapshot(_ account: MailAccount, state: AppState = .shared) -> MailboxFreshness {
         let scope = state.settings(for: account).cachePolicy.effective(for: account).scope
         let syncState: String
         if state.isSyncingCache(for: account) {
@@ -26,13 +27,25 @@ struct MailboxFreshness: Codable, Sendable {
             syncState = "idle"
         }
         return MailboxFreshness(
-            syncedAt: store.accountWatermark(accountID: account.id).lastSyncedAt,
+            syncedAt: nil,
             syncState: syncState,
             syncProgress: state.syncProgressMessage(for: account),
             syncIssue: state.syncIssue(for: account),
             syncOption: scope.rawValue,
             bodiesSearchable: scope != .headers
         )
+    }
+
+    /// Populates `syncedAt` from SQLite off the main actor.
+    func withSyncedAt(accountID: UUID, store: MailboxCacheStore = .shared) -> MailboxFreshness {
+        var copy = self
+        copy.syncedAt = store.accountWatermark(accountID: accountID).lastSyncedAt
+        return copy
+    }
+
+    @MainActor
+    static func of(_ account: MailAccount, state: AppState = .shared, store: MailboxCacheStore = .shared) -> MailboxFreshness {
+        memorySnapshot(account, state: state).withSyncedAt(accountID: account.id, store: store)
     }
 }
 

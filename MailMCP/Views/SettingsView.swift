@@ -483,46 +483,7 @@ struct SettingsView: View {
 
     private var mcpForm: some View {
         Form {
-            Section("Agent connection") {
-                if appState.mcpAgents.isEmpty {
-                    LabeledContent("Status", value: appState.mcpConnectionSummary)
-                } else {
-                    ForEach(appState.mcpAgents) { agent in
-                        LabeledContent(agent.displayName) {
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text("Connected")
-                                Text(agent.connectedAt.formatted(date: .omitted, time: .shortened))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                if !agent.version.isEmpty {
-                                    Text(agent.version)
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                        }
-                    }
-                    if let lastMCPActivity = appState.lastMCPActivity {
-                        LabeledContent(
-                            "Last tool call",
-                            value: lastMCPActivity.formatted(date: .omitted, time: .shortened)
-                        )
-                    }
-                }
-                if appState.isUnlocked && appState.mcpAgents.isEmpty {
-                    Text("This window can read mail. Cursor is not attached to this app. Restart the MailMCP MCP in Cursor after MailMCP is open.")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                } else if !appState.isUnlocked {
-                    Text("Unlock the vault in this window. The helper Cursor launches only forwards to this app.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Agents are talking to this running app. Quit MailMCP from the menu bar to disconnect them. Unlock stays in memory until you lock, quit, or the app is restarted — there is no idle timeout.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            MCPAgentConnectionSection(isUnlocked: appState.isUnlocked)
             Section("Quit") {
                 Toggle("Command-Q keeps MailMCP in the menu bar", isOn: keepRunningBinding)
                 Text("On by default so Command-Q does not kill agents. Use Quit in the menu bar icon to shut MailMCP down.")
@@ -1027,5 +988,54 @@ struct SettingsTile: View {
         .padding(10)
         .frame(maxWidth: .infinity, minHeight: 64, alignment: .topLeading)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+/// Isolated subview so MCP connection/activity updates only redraw the MCP settings section.
+private struct MCPAgentConnectionSection: View {
+    let isUnlocked: Bool
+    @EnvironmentObject private var mcpActivity: MCPActivityStore
+
+    var body: some View {
+        Section("Agent connection") {
+            if mcpActivity.agents.isEmpty {
+                LabeledContent("Status", value: mcpActivity.connectionSummary(isUnlocked: isUnlocked))
+            } else {
+                ForEach(mcpActivity.agents) { agent in
+                    LabeledContent(agent.displayName) {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("Connected")
+                            Text(agent.connectedAt.formatted(date: .omitted, time: .shortened))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if !agent.version.isEmpty {
+                                Text(agent.version)
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                }
+                if let lastMCPActivity = mcpActivity.lastActivity {
+                    LabeledContent(
+                        "Last tool call",
+                        value: lastMCPActivity.formatted(date: .omitted, time: .shortened)
+                    )
+                }
+            }
+            if isUnlocked && mcpActivity.agents.isEmpty {
+                Text("This window can read mail. Cursor is not attached to this app. Restart the MailMCP MCP in Cursor after MailMCP is open.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if !isUnlocked {
+                Text("Unlock the vault in this window. The helper Cursor launches only forwards to this app.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Agents are talking to this running app. Quit MailMCP from the menu bar to disconnect them. Unlock stays in memory until you lock, quit, or the app is restarted — there is no idle timeout.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }

@@ -201,26 +201,8 @@ struct OnboardingView: View {
                     .strokeBorder(Color.green.opacity(0.45), lineWidth: 1)
             )
             .transition(.scale.combined(with: .opacity))
-        } else if appState.mcpAgentCount > 0 {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(Color.orange)
-                    .frame(width: 6, height: 6)
-                Text("\(appState.mcpAgentCount) agent\(appState.mcpAgentCount == 1 ? "" : "s") connected")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 3)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.8)
-            )
         } else {
-            Text("Unlock your vault to serve agents")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            OnboardingAgentStatusBadge()
         }
     }
 
@@ -497,6 +479,35 @@ struct OnboardingView: View {
         } catch {
             unlockedPulse = false
             triggerError(error.localizedDescription)
+        }
+    }
+}
+
+/// Isolated subview so MCP agent connect/disconnect only redraws the locked badge pill.
+private struct OnboardingAgentStatusBadge: View {
+    @EnvironmentObject private var mcpActivity: MCPActivityStore
+
+    var body: some View {
+        if mcpActivity.agentCount > 0 {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Color.orange)
+                    .frame(width: 6, height: 6)
+                Text("\(mcpActivity.agentCount) agent\(mcpActivity.agentCount == 1 ? "" : "s") connected")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 3)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.8)
+            )
+        } else {
+            Text("Unlock your vault to serve agents")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 }

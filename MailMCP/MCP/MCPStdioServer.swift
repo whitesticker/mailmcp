@@ -60,14 +60,12 @@ enum MCPProtocol {
             let arguments = params["arguments"] as? [String: Any] ?? [:]
             do {
                 let text = try await MailMCPTools.call(name: name, arguments: arguments)
-                await MainActor.run {
-                    AppState.shared.recordMCPToolCall(
-                        agentName: agentName,
-                        tool: name,
-                        arguments: arguments,
-                        succeeded: true
-                    )
-                }
+                MCPActivityStore.shared.recordToolCall(
+                    agentName: agentName,
+                    tool: name,
+                    arguments: arguments,
+                    succeeded: true
+                )
                 return [
                     "content": [
                         ["type": "text", "text": text]
@@ -75,14 +73,12 @@ enum MCPProtocol {
                     "isError": false
                 ]
             } catch {
-                await MainActor.run {
-                    AppState.shared.recordMCPToolCall(
-                        agentName: agentName,
-                        tool: name,
-                        arguments: arguments,
-                        succeeded: false
-                    )
-                }
+                MCPActivityStore.shared.recordToolCall(
+                    agentName: agentName,
+                    tool: name,
+                    arguments: arguments,
+                    succeeded: false
+                )
                 return [
                     "content": [
                         ["type": "text", "text": error.localizedDescription]
@@ -286,7 +282,7 @@ enum MCPSession {
             session.name = resolvedName
             session.version = version
             Task { @MainActor in
-                AppState.shared.mcpAgentDidIdentify(id: session.id, name: resolvedName, version: version)
+                MCPActivityStore.shared.agentDidIdentify(id: session.id, name: resolvedName, version: version)
             }
         }
 
@@ -445,9 +441,9 @@ final class MCPSocketHost: @unchecked Sendable {
         lock.unlock()
         let initialName = session.name
         Task { @MainActor in
-            AppState.shared.mcpAgentDidConnect(id: session.id)
+            MCPActivityStore.shared.agentDidConnect(id: session.id)
             if !initialName.isEmpty {
-                AppState.shared.mcpAgentDidIdentify(id: session.id, name: initialName, version: "")
+                MCPActivityStore.shared.agentDidIdentify(id: session.id, name: initialName, version: "")
             }
         }
         defer {
@@ -457,7 +453,7 @@ final class MCPSocketHost: @unchecked Sendable {
             inflight.cancelAll()
             Darwin.close(fd)
             Task { @MainActor in
-                AppState.shared.mcpAgentDidDisconnect(id: session.id)
+                MCPActivityStore.shared.agentDidDisconnect(id: session.id)
             }
         }
         let buffer = MCPMessageBuffer()

@@ -93,9 +93,6 @@ final class AppState: ObservableObject {
     @Published var registry = VaultRegistry.empty
     @Published var pendingMerge: VaultMergeSession?
     @Published var lastSyncStatus: String = ""
-    @Published var mcpAgents: [MCPAgentConnection] = []
-    @Published var mcpToolHistory: [MCPToolCallRecord] = []
-    @Published var lastMCPActivity: Date?
     @Published var parkedInMenuBarNotice = false
     @Published var syncingAccountIDs: Set<UUID> = []
     @Published private(set) var queuedSyncAccountIDs: Set<UUID> = []
@@ -125,7 +122,7 @@ final class AppState: ObservableObject {
     private var statsRefreshAgain = false
     @Published private(set) var statsGeneration = 0
 
-    var mcpAgentCount: Int { mcpAgents.count }
+    var mcpAgentCount: Int { MCPActivityStore.shared.agentCount }
 
     var isTerminatingFromMenuBar = false
 
@@ -180,9 +177,11 @@ final class AppState: ObservableObject {
         registry = VaultRegistryStore.load()
         vaultURL = registry.active?.localURL ?? Paths.defaultVaultURL
         pendingSends = PendingSendStore.load()
-        if registry.persistToolHistory {
-            mcpToolHistory = Array(ToolHistoryStore.load().prefix(toolHistoryLimit))
-        }
+        MCPActivityStore.shared.configurePersistence(
+            persist: registry.persistToolHistory,
+            limit: registry.toolHistoryLimit,
+            loadExisting: true
+        )
         cacheObserver = NotificationCenter.default.addObserver(
             forName: .mailboxCacheDidChange,
             object: nil,
@@ -204,47 +203,7 @@ final class AppState: ObservableObject {
     }
 
     var mcpConnectionSummary: String {
-        if mcpAgentCount == 0 {
-            return isUnlocked
-                ? "No agent connected"
-                : "Unlock to serve agents"
-        }
-        let agents = mcpAgentCount == 1 ? "1 agent connected" : "\(mcpAgentCount) agents connected"
-        if !isUnlocked {
-            return "\(agents) · vault locked"
-        }
-        if let lastMCPActivity {
-            return "\(agents) · last call \(lastMCPActivity.formatted(date: .omitted, time: .shortened))"
-        }
-        return agents
-    }
-
-    func mcpAgentDidConnect(id: UUID) {
-        mcpAgents.append(MCPAgentConnection(id: id, name: "", version: "", connectedAt: Date()))
-    }
-
-    func mcpAgentDidIdentify(id: UUID, name: String, version: String) {
-        guard let index = mcpAgents.firstIndex(where: { $0.id == id }) else { return }
-        mcpAgents[index].name = name
-        mcpAgents[index].version = version
-    }
-
-    func mcpAgentDidDisconnect(id: UUID) {
-        mcpAgents.removeAll { $0.id == id }
-    }
-
-    func recordMCPToolCall(agentName: String, tool: String, arguments: [String: Any], succeeded: Bool) {
-        lastMCPActivity = Date()
-        let record = MCPToolCallRecord(
-            id: UUID(),
-            date: Date(),
-            agentName: MCPCallLog.displayName(clientName: agentName),
-            tool: tool,
-            argumentsJSON: MCPCallLog.prettyJSON(arguments),
-            succeeded: succeeded
-        )
-        mcpToolHistory.insert(record, at: 0)
-        trimMCPToolHistory()
+        MCPActivityStore.shared.connectionSummary(isUnlocked: isUnlocked)
     }
 
     var persistToolHistory: Bool {
@@ -252,14 +211,7 @@ final class AppState: ObservableObject {
         set {
             registry.persistToolHistory = newValue
             persistRegistry()
-            if newValue {
-                trimMCPToolHistory()
-            } else {
-                ToolHistoryStore.remove()
-                if mcpToolHistory.count > MCPCallLog.defaultHistoryLimit {
-                    mcpToolHistory = Array(mcpToolHistory.prefix(MCPCallLog.defaultHistoryLimit))
-                }
-            }
+            MCPActivityStore.shared.updatePersistence(persist: newValue, limit: registry.toolHistoryLimit)
             objectWillChange.send()
         }
     }
@@ -269,26 +221,13 @@ final class AppState: ObservableObject {
         set {
             registry.toolHistoryLimit = MCPCallLog.clampedLimit(newValue)
             persistRegistry()
-            trimMCPToolHistory()
+            MCPActivityStore.shared.updateHistoryLimit(registry.toolHistoryLimit)
             objectWillChange.send()
         }
     }
 
     func clearMCPToolHistory() {
-        mcpToolHistory.removeAll()
-        if persistToolHistory {
-            ToolHistoryStore.remove()
-        }
-    }
-
-    private func trimMCPToolHistory() {
-        let limit = toolHistoryLimit
-        if mcpToolHistory.count > limit {
-            mcpToolHistory.removeLast(mcpToolHistory.count - limit)
-        }
-        if persistToolHistory {
-            ToolHistoryStore.save(mcpToolHistory)
-        }
+        MCPActivityStore.shared.clearHistory()
     }
 
     func noteCommandQParked() {

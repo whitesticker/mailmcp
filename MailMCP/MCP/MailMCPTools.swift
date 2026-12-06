@@ -289,10 +289,9 @@ enum MailMCPTools {
         )
     ]
 
-    @MainActor
     static func call(name: String, arguments: [String: Any]) async throws -> String {
-        let state = AppState.shared
-        guard state.isUnlocked else {
+        let isUnlocked = await MainActor.run { AppState.shared.isUnlocked }
+        guard isUnlocked else {
             throw MailMCPError.vaultLocked
         }
         if !ToolGateStore.isEnabled(name) {
@@ -301,23 +300,32 @@ enum MailMCPTools {
 
         switch name {
         case "list_accounts":
-            let rows = state.accounts.map {
-                [
-                    "id": $0.id.uuidString,
-                    "email": $0.email,
-                    "provider": $0.provider.rawValue,
-                    "display_name": $0.displayName,
-                    "last_error": $0.lastError ?? "",
-                    "vault_id": state.vaultID(for: $0)?.uuidString ?? "",
-                    "vault_name": state.vaultName(for: $0)
-                ]
+            let rows = await MainActor.run {
+                let state = AppState.shared
+                return state.accounts.map {
+                    [
+                        "id": $0.id.uuidString,
+                        "email": $0.email,
+                        "provider": $0.provider.rawValue,
+                        "display_name": $0.displayName,
+                        "last_error": $0.lastError ?? "",
+                        "vault_id": state.vaultID(for: $0)?.uuidString ?? "",
+                        "vault_name": state.vaultName(for: $0)
+                    ]
+                }
             }
             return try encode(rows)
 
         case "list_folders":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
+            let accountRef = string(arguments["account_id"])
+            let (account, snapshot) = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                return (account, MailboxFreshness.memorySnapshot(account, state: state))
+            }
             let folders = MailboxCacheStore.shared.cachedFolders(accountID: account.id)
                 .map { MailFolderCount(name: $0.name, messages: $0.messages, unseen: $0.unseen, selectable: $0.selectable, remoteID: $0.remoteID) }
+            let freshness = snapshot.withSyncedAt(accountID: account.id)
             return try encode(FolderCensus(
                 account: account.email,
                 folderCount: folders.count,
@@ -325,23 +333,26 @@ enum MailMCPTools {
                     ? "No folders are stored for this account yet. Call sync_accounts, then list again."
                     : "From the local copy; counts are as of each folder's last sync and can overlap (Gmail All Mail includes Inbox, Sent, etc.).",
                 folders: folders,
-                freshness: MailboxFreshness.of(account, state: state)
+                freshness: freshness
             ))
 
         case "probe_accounts":
-            return try await probeAccounts(state: state, arguments: arguments)
+            return try await probeAccounts(arguments: arguments)
 
         case "search_messages":
-            return try await searchMessages(state: state, arguments: arguments)
+            return try await searchMessages(arguments: arguments)
 
         case "sync_accounts":
-            return try await syncAccounts(state: state, arguments: arguments)
+            return try await syncAccounts(arguments: arguments)
 
         case "tag_messages":
-            return try await tagMessages(state: state, arguments: arguments)
+            return try await tagMessages(arguments: arguments)
 
         case "list_tags":
-            let account = try string(arguments["account_id"]).flatMap { $0.isEmpty ? nil : $0 }.map { try state.resolveAccount(idOrEmail: $0) }
+            let accountRef = string(arguments["account_id"]).flatMap { $0.isEmpty ? nil : $0 }
+            let account: MailAccount? = try await MainActor.run {
+                try accountRef.map { try AppState.shared.resolveAccount(idOrEmail: $0) }
+            }
             return try encode(TagListing(
                 account: account?.email,
                 tags: MailboxCacheStore.shared.tagList(accountID: account?.id),
@@ -349,38 +360,52 @@ enum MailMCPTools {
             ))
 
         case "get_message":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            let mail = try state.provider(for: account)
             guard let id = string(arguments["message_id"]) else {
                 throw MailMCPError.invalidInput("message_id is required")
+            }
+            let accountRef = string(arguments["account_id"])
+            let (account, mail) = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                return (account, try state.provider(for: account))
             }
             var message = try await mail.getMessage(id: id)
             message.tags = MailboxCacheStore.shared.tagsByMessage(accountID: account.id, ids: [message.id])[message.id]
             return try encodeLinked(message)
 
         case "list_threads":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            let freshness = MailboxFreshness.of(account, state: state)
+            let accountRef = string(arguments["account_id"])
             let query = string(arguments["query"]) ?? ""
             let mailbox = string(arguments["mailbox"])?.trimmingCharacters(in: .whitespacesAndNewlines)
             let limit = int(arguments["limit"])
             let cursor = try LocalCursor.threadPosition(string(arguments["cursor"]))
+            let (account, snapshot) = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                return (account, MailboxFreshness.memorySnapshot(account, state: state))
+            }
             let result = try await Task.detached(priority: .userInitiated) {
-                try LocalMailSearch.threads(account: account, freshness: freshness, query: query, mailbox: mailbox, limit: limit, cursor: cursor)
+                let freshness = snapshot.withSyncedAt(accountID: account.id)
+                return try LocalMailSearch.threads(account: account, freshness: freshness, query: query, mailbox: mailbox, limit: limit, cursor: cursor)
             }.value
             return try encode(result)
 
         case "modify_message":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            try state.assertSafety(.drafts, for: account)
-            let mail = try state.provider(for: account)
             guard let id = string(arguments["message_id"]) else {
                 throw MailMCPError.invalidInput("message_id is required")
             }
             guard let actionRaw = string(arguments["action"]), let action = MailModifyAction(rawValue: actionRaw) else {
                 throw MailMCPError.invalidInput("action must be archive, trash, markRead, markUnread, addLabel, or removeLabel")
             }
-            try await mail.modify(id: id, action: action, label: string(arguments["label"]))
+            let accountRef = string(arguments["account_id"])
+            let label = string(arguments["label"])
+            let (account, mail) = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                try state.assertSafety(.drafts, for: account)
+                return (account, try state.provider(for: account))
+            }
+            try await mail.modify(id: id, action: action, label: label)
             var payload: [String: Any] = ["status": "ok", "action": actionRaw, "message_id": id]
             // Archive and trash move IMAP mail, which changes its location-aware id.
             if action != .archive && action != .trash {
@@ -389,23 +414,30 @@ enum MailMCPTools {
             return try encode(payload)
 
         case "create_draft":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            try state.assertSafety(.drafts, for: account)
-            let mail = try state.provider(for: account)
-            let id = try await mail.createDraft(
-                to: strings(arguments["to"]),
-                cc: strings(arguments["cc"]),
-                bcc: strings(arguments["bcc"]),
-                subject: string(arguments["subject"]) ?? "",
-                body: string(arguments["body"]) ?? ""
-            )
+            let accountRef = string(arguments["account_id"])
+            let to = strings(arguments["to"])
+            let cc = strings(arguments["cc"])
+            let bcc = strings(arguments["bcc"])
+            let subject = string(arguments["subject"]) ?? ""
+            let body = string(arguments["body"]) ?? ""
+            let mail = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                try state.assertSafety(.drafts, for: account)
+                return try state.provider(for: account)
+            }
+            let id = try await mail.createDraft(to: to, cc: cc, bcc: bcc, subject: subject, body: body)
             return try encode(["status": "drafted", "id": id])
 
         case "send_message":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            try state.assertSafety(.send, for: account)
+            let accountRef = string(arguments["account_id"])
+            let account = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                try state.assertSafety(.send, for: account)
+                return account
+            }
             return try await enqueueOrSend(
-                state: state,
                 account: account,
                 to: strings(arguments["to"]),
                 cc: strings(arguments["cc"]),
@@ -416,102 +448,136 @@ enum MailMCPTools {
             )
 
         case "get_attachment":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            let mail = try state.provider(for: account)
             guard let messageID = string(arguments["message_id"]), let attachmentID = string(arguments["attachment_id"]) else {
                 throw MailMCPError.invalidInput("message_id and attachment_id are required")
+            }
+            let accountRef = string(arguments["account_id"])
+            let mail = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                return try state.provider(for: account)
             }
             return try encode(try await mail.getAttachment(messageID: messageID, attachmentID: attachmentID))
 
         case "list_pending_sends":
-            return try encode(state.pendingSends)
+            let pending = await MainActor.run { AppState.shared.pendingSends }
+            return try encode(pending)
 
         case "get_thread":
-            return try await getThread(state: state, arguments: arguments)
+            return try await getThread(arguments: arguments)
 
         case "inbox_digest":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
+            let accountRef = string(arguments["account_id"])
             let limit = LocalMailSearch.clampLimit(int(arguments["limit"]))
-            let freshness = MailboxFreshness.of(account, state: state)
-            let snoozedIDs = Set(SnoozeStore.active(accountID: account.id).map(\.messageID))
+            let (account, snapshot) = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                return (account, MailboxFreshness.memorySnapshot(account, state: state))
+            }
             let digest = await Task.detached(priority: .userInitiated) {
-                LocalMailSearch.digest(account: account, limit: limit, snoozed: snoozedIDs, freshness: freshness)
+                let snoozedIDs = Set(SnoozeStore.active(accountID: account.id).map(\.messageID))
+                let freshness = snapshot.withSyncedAt(accountID: account.id)
+                return LocalMailSearch.digest(account: account, limit: limit, snoozed: snoozedIDs, freshness: freshness)
             }.value
             return try encodeLinked(digest)
 
         case "list_contacts":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
+            let accountRef = string(arguments["account_id"])
+            let limit = LocalMailSearch.clampLimit(int(arguments["limit"]))
+            let (account, snapshot) = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                return (account, MailboxFreshness.memorySnapshot(account, state: state))
+            }
             let contacts = MailboxCacheStore.shared.frequentContacts(
                 accountID: account.id,
                 accountEmail: account.email,
-                limit: LocalMailSearch.clampLimit(int(arguments["limit"]))
+                limit: limit
             )
-            return try encode(ContactList(account: account.email, contacts: contacts, freshness: MailboxFreshness.of(account, state: state)))
+            let freshness = snapshot.withSyncedAt(accountID: account.id)
+            return try encode(ContactList(account: account.email, contacts: contacts, freshness: freshness))
 
         case "suggest_recipients":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
+            let accountRef = string(arguments["account_id"])
             let query = (string(arguments["query"]) ?? "").lowercased()
+            let limit = int(arguments["limit"]) ?? 8
+            let (account, snapshot) = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                return (account, MailboxFreshness.memorySnapshot(account, state: state))
+            }
             let contacts = MailboxCacheStore.shared.frequentContacts(accountID: account.id, accountEmail: account.email, limit: 40)
             let filtered = query.isEmpty ? contacts : contacts.filter {
                 $0.address.lowercased().contains(query) || $0.name.lowercased().contains(query)
             }
+            let freshness = snapshot.withSyncedAt(accountID: account.id)
             return try encode(ContactList(
                 account: account.email,
-                contacts: Array(filtered.prefix(int(arguments["limit"]) ?? 8)),
-                freshness: MailboxFreshness.of(account, state: state)
+                contacts: Array(filtered.prefix(limit)),
+                freshness: freshness
             ))
 
         case "list_drafts":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            let mail = try state.provider(for: account)
-            return try encode(try await mail.listDrafts(limit: int(arguments["limit"]) ?? 20))
+            let accountRef = string(arguments["account_id"])
+            let limit = int(arguments["limit"]) ?? 20
+            let mail = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                return try state.provider(for: account)
+            }
+            return try encode(try await mail.listDrafts(limit: limit))
 
         case "update_draft":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            try state.assertSafety(.drafts, for: account)
-            let mail = try state.provider(for: account)
             guard let draftID = string(arguments["draft_id"]) else {
                 throw MailMCPError.invalidInput("draft_id is required")
             }
-            let id = try await mail.updateDraft(
-                id: draftID,
-                to: strings(arguments["to"]),
-                cc: strings(arguments["cc"]),
-                bcc: strings(arguments["bcc"]),
-                subject: string(arguments["subject"]) ?? "",
-                body: string(arguments["body"]) ?? ""
-            )
+            let accountRef = string(arguments["account_id"])
+            let to = strings(arguments["to"])
+            let cc = strings(arguments["cc"])
+            let bcc = strings(arguments["bcc"])
+            let subject = string(arguments["subject"]) ?? ""
+            let body = string(arguments["body"]) ?? ""
+            let mail = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                try state.assertSafety(.drafts, for: account)
+                return try state.provider(for: account)
+            }
+            let id = try await mail.updateDraft(id: draftID, to: to, cc: cc, bcc: bcc, subject: subject, body: body)
             return try encode(["status": "updated", "id": id])
 
         case "delete_draft":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            try state.assertSafety(.drafts, for: account)
-            let mail = try state.provider(for: account)
             guard let draftID = string(arguments["draft_id"]) else {
                 throw MailMCPError.invalidInput("draft_id is required")
+            }
+            let accountRef = string(arguments["account_id"])
+            let mail = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                try state.assertSafety(.drafts, for: account)
+                return try state.provider(for: account)
             }
             try await mail.deleteDraft(id: draftID)
             return try encode(["status": "deleted", "id": draftID])
 
         case "file_message":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            try state.assertSafety(.drafts, for: account)
-            let mail = try state.provider(for: account)
             guard let id = string(arguments["message_id"]) else {
                 throw MailMCPError.invalidInput("message_id is required")
             }
-            try await mail.fileMessage(
-                id: id,
-                folder: string(arguments["folder"]),
-                addLabels: strings(arguments["add_labels"]),
-                removeLabels: strings(arguments["remove_labels"])
-            )
+            let accountRef = string(arguments["account_id"])
+            let folder = string(arguments["folder"])
+            let addLabels = strings(arguments["add_labels"])
+            let removeLabels = strings(arguments["remove_labels"])
+            let mail = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                try state.assertSafety(.drafts, for: account)
+                return try state.provider(for: account)
+            }
+            try await mail.fileMessage(id: id, folder: folder, addLabels: addLabels, removeLabels: removeLabels)
             return try encode(["status": "filed", "message_id": id])
 
         case "file_search":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            try state.assertSafety(.drafts, for: account)
-            let mail = try state.provider(for: account)
             guard let query = string(arguments["query"])?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !query.isEmpty else {
                 throw MailMCPError.invalidInput("query is required; refusing to file the entire mailbox")
@@ -520,8 +586,15 @@ enum MailMCPTools {
                   !folder.isEmpty else {
                 throw MailMCPError.invalidInput("folder is required")
             }
+            let accountRef = string(arguments["account_id"])
             let mailbox = string(arguments["mailbox"])?.trimmingCharacters(in: .whitespacesAndNewlines)
             let limit = int(arguments["limit"])
+            let (account, mail) = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                try state.assertSafety(.drafts, for: account)
+                return (account, try state.provider(for: account))
+            }
             let filed = try await mail.fileMatching(query: query, folder: folder, mailbox: mailbox, limit: limit)
             var payload: [String: Any] = [
                 "status": "filed",
@@ -535,15 +608,19 @@ enum MailMCPTools {
             return try encode(payload)
 
         case "snooze_message":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            try state.assertSafety(.drafts, for: account)
             guard let id = string(arguments["message_id"]) else {
                 throw MailMCPError.invalidInput("message_id is required")
             }
+            let accountRef = string(arguments["account_id"])
             let until = parseUntil(string(arguments["until"]))
+            let (account, mail) = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                try state.assertSafety(.drafts, for: account)
+                return (account, try? state.provider(for: account))
+            }
             var subject = id
-            if let mail = try? state.provider(for: account),
-               let message = try? await mail.getMessage(id: id) {
+            if let mail, let message = try? await mail.getMessage(id: id) {
                 subject = message.subject
             }
             SnoozeStore.snooze(accountID: account.id, messageID: id, until: until, subject: subject)
@@ -555,17 +632,21 @@ enum MailMCPTools {
             ])
 
         case "reply_message":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            try state.assertSafety(.send, for: account)
-            let mail = try state.provider(for: account)
             guard let id = string(arguments["message_id"]) else {
                 throw MailMCPError.invalidInput("message_id is required")
             }
-            let original = try await mail.getMessage(id: id)
+            let accountRef = string(arguments["account_id"])
             let replyAll = bool(arguments["reply_all"])
-            let composed = MailCompose.reply(to: original, accountEmail: account.email, body: string(arguments["body"]) ?? "", replyAll: replyAll)
+            let body = string(arguments["body"]) ?? ""
+            let (account, mail) = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                try state.assertSafety(.send, for: account)
+                return (account, try state.provider(for: account))
+            }
+            let original = try await mail.getMessage(id: id)
+            let composed = MailCompose.reply(to: original, accountEmail: account.email, body: body, replyAll: replyAll)
             return try await enqueueOrSend(
-                state: state,
                 account: account,
                 to: composed.to,
                 cc: composed.cc,
@@ -576,18 +657,22 @@ enum MailMCPTools {
             )
 
         case "forward_message":
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
-            try state.assertSafety(.send, for: account)
-            let mail = try state.provider(for: account)
             guard let id = string(arguments["message_id"]) else {
                 throw MailMCPError.invalidInput("message_id is required")
             }
-            let original = try await mail.getMessage(id: id)
             let to = strings(arguments["to"])
             guard !to.isEmpty else { throw MailMCPError.invalidInput("to is required") }
-            let composed = MailCompose.forward(original: original, to: to, body: string(arguments["body"]) ?? "")
+            let accountRef = string(arguments["account_id"])
+            let body = string(arguments["body"]) ?? ""
+            let (account, mail) = try await MainActor.run {
+                let state = AppState.shared
+                let account = try state.resolveAccount(idOrEmail: accountRef)
+                try state.assertSafety(.send, for: account)
+                return (account, try state.provider(for: account))
+            }
+            let original = try await mail.getMessage(id: id)
+            let composed = MailCompose.forward(original: original, to: to, body: body)
             return try await enqueueOrSend(
-                state: state,
                 account: account,
                 to: to,
                 cc: [],
@@ -601,19 +686,25 @@ enum MailMCPTools {
             guard let raw = string(arguments["pending_id"]), let id = UUID(uuidString: raw) else {
                 throw MailMCPError.invalidInput("pending_id must be a UUID")
             }
-            guard let pending = state.pendingSends.first(where: { $0.id == id }) else {
-                throw MailMCPError.invalidInput("No pending send with that id")
+            let pending = try await MainActor.run {
+                let state = AppState.shared
+                guard let pending = state.pendingSends.first(where: { $0.id == id }) else {
+                    throw MailMCPError.invalidInput("No pending send with that id")
+                }
+                let account = try state.resolveAccount(idOrEmail: pending.accountID.uuidString)
+                try state.assertSafety(.send, for: account)
+                return pending
             }
-            let account = try state.resolveAccount(idOrEmail: pending.accountID.uuidString)
-            try state.assertSafety(.send, for: account)
-            let result = try await state.confirmPendingSend(pending)
+            let result = try await AppState.shared.confirmPendingSend(pending)
             return try encode(["status": "sent", "id": result])
 
         case "import_imap_file":
             guard let path = string(arguments["path"])?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
                 throw MailMCPError.invalidInput("path is required")
             }
-            let result = try state.importIMAPAccounts(fromFile: URL(fileURLWithPath: path))
+            let result = try await MainActor.run {
+                try AppState.shared.importIMAPAccounts(fromFile: URL(fileURLWithPath: path))
+            }
             return try encode([
                 "added": result.added,
                 "replaced": result.replaced,
@@ -732,8 +823,7 @@ enum MailMCPTools {
 
     private static let tagQueryCap = 5000
 
-    @MainActor
-    private static func tagMessages(state: AppState, arguments: [String: Any]) async throws -> String {
+    private static func tagMessages(arguments: [String: Any]) async throws -> String {
         let add = try strings(arguments["add"]).map(TagName.validated)
         let remove = try strings(arguments["remove"]).map(TagName.validated)
         let color = try TagColor.parse(string(arguments["color"]))
@@ -748,7 +838,10 @@ enum MailMCPTools {
         var note: String?
 
         if !messageIDs.isEmpty || !threadIDs.isEmpty {
-            let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
+            let accountRef = string(arguments["account_id"])
+            let account = try await MainActor.run {
+                try AppState.shared.resolveAccount(idOrEmail: accountRef)
+            }
             let change = await Task.detached(priority: .userInitiated) {
                 store.applyTags(accountID: account.id, messageIDs: messageIDs, threadIDs: threadIDs, add: add, remove: remove, color: color, source: "agent")
             }.value
@@ -765,7 +858,10 @@ enum MailMCPTools {
             guard !query.isEmpty else {
                 throw MailMCPError.invalidInput("An empty query would tag every message; pass a query that selects the mail to tag.")
             }
-            let accounts = try state.resolveAccounts(ids: accountIDs(arguments))
+            let ids = accountIDs(arguments)
+            let accounts = try await MainActor.run {
+                try AppState.shared.resolveAccounts(ids: ids)
+            }
             let mailbox = string(arguments["mailbox"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             var capped = false
             for account in accounts {
@@ -809,10 +905,8 @@ enum MailMCPTools {
         return ids.filter { !$0.isEmpty }
     }
 
-    @MainActor
-    private static func searchMessages(state: AppState, arguments: [String: Any]) async throws -> String {
-        let accounts = try state.resolveAccounts(ids: accountIDs(arguments))
-        let scoped = accounts.map { (account: $0, freshness: MailboxFreshness.of($0, state: state)) }
+    private static func searchMessages(arguments: [String: Any]) async throws -> String {
+        let ids = accountIDs(arguments)
         let request = LocalSearchRequest(
             query: string(arguments["query"]) ?? "",
             mailbox: string(arguments["mailbox"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
@@ -821,29 +915,39 @@ enum MailMCPTools {
             limit: int(arguments["limit"]),
             cursor: try LocalCursor.messagePosition(string(arguments["cursor"]))
         )
+        let scopedSnapshots = try await MainActor.run {
+            let state = AppState.shared
+            let accounts = try state.resolveAccounts(ids: ids)
+            return accounts.map { (account: $0, freshness: MailboxFreshness.memorySnapshot($0, state: state)) }
+        }
         let result = try await Task.detached(priority: .userInitiated) {
-            try LocalMailSearch.search(accounts: scoped, request: request)
+            let scoped = scopedSnapshots.map {
+                (account: $0.account, freshness: $0.freshness.withSyncedAt(accountID: $0.account.id))
+            }
+            return try LocalMailSearch.search(accounts: scoped, request: request)
         }.value
         return try encodeLinked(result)
     }
 
-    @MainActor
-    private static func getThread(state: AppState, arguments: [String: Any]) async throws -> String {
-        let account = try state.resolveAccount(idOrEmail: string(arguments["account_id"]))
+    private static func getThread(arguments: [String: Any]) async throws -> String {
         guard let threadID = string(arguments["thread_id"])?.trimmingCharacters(in: .whitespacesAndNewlines), !threadID.isEmpty else {
             throw MailMCPError.invalidInput("thread_id is required")
         }
+        let accountRef = string(arguments["account_id"])
         let limit = LocalMailSearch.clampLimit(int(arguments["limit"]))
         let skip = try LocalCursor.olderThan(string(arguments["cursor"]))
-        let freshness = MailboxFreshness.of(account, state: state)
-        let found = await Task.detached(priority: .userInitiated) {
-            LocalMailSearch.threadMembers(account: account, id: threadID)
+        let (account, snapshot, mail) = try await MainActor.run {
+            let state = AppState.shared
+            let account = try state.resolveAccount(idOrEmail: accountRef)
+            return (account, MailboxFreshness.memorySnapshot(account, state: state), try state.provider(for: account))
+        }
+        let (freshness, found) = await Task.detached(priority: .userInitiated) {
+            (snapshot.withSyncedAt(accountID: account.id), LocalMailSearch.threadMembers(account: account, id: threadID))
         }.value
         guard !found.members.isEmpty else {
             throw MailMCPError.invalidInput("No conversation \(threadID) in the local copy of \(account.email). Use an id from list_threads or search_messages; for mail that arrived since the last sync, call sync_accounts first.")
         }
         let page = LocalMailSearch.threadSlice(found.members, skipNewest: skip, limit: limit)
-        let mail = try state.provider(for: account)
         var messages: [MailMessage] = []
         var unavailable: [String] = []
         for summary in page.slice {
@@ -877,17 +981,25 @@ enum MailMCPTools {
 
     private static let maxSyncWait = 120.0
 
-    @MainActor
-    private static func syncAccounts(state: AppState, arguments: [String: Any]) async throws -> String {
-        let accounts = try state.resolveAccounts(ids: accountIDs(arguments))
+    private static func syncAccounts(arguments: [String: Any]) async throws -> String {
+        let requestedIDs = accountIDs(arguments)
         let wait = min(max(Double(int(arguments["wait_seconds"]) ?? 0), 0), maxSyncWait)
-        let outcomes = state.queueMailboxSync(accounts)
+        let (accounts, outcomes) = try await MainActor.run {
+            let state = AppState.shared
+            let accounts = try state.resolveAccounts(ids: requestedIDs)
+            return (accounts, state.queueMailboxSync(accounts))
+        }
         let ids = accounts.map(\.id)
         let started = Date()
-        while wait > 0, state.isSyncPending(ids), Date().timeIntervalSince(started) < wait {
+        while wait > 0, await MainActor.run(body: { AppState.shared.isSyncPending(ids) }), Date().timeIntervalSince(started) < wait {
             try await Task.sleep(for: .milliseconds(500))
         }
-        let running = state.isSyncPending(ids)
+        let (running, snapshots) = await MainActor.run {
+            let state = AppState.shared
+            let running = state.isSyncPending(ids)
+            let snaps = accounts.map { ($0, MailboxFreshness.memorySnapshot($0, state: state)) }
+            return (running, snaps)
+        }
         let note: String
         if !running {
             note = "Finished. An account with freshness.syncIssue set stopped short; its stored mail is as of that point."
@@ -896,17 +1008,18 @@ enum MailMCPTools {
         } else {
             note = "Started; the syncs run in MailMCP. Pass wait_seconds to wait for them, or check freshness.syncState in later results."
         }
+        let rows = snapshots.map { account, snapshot in
+            SyncRequestRow(
+                account: account.email,
+                accountID: account.id.uuidString,
+                request: (outcomes[account.id] ?? .alreadyQueued).rawValue,
+                freshness: snapshot.withSyncedAt(accountID: account.id)
+            )
+        }
         return try encode(SyncRequestResult(
             status: running ? "running" : "finished",
             waitedSeconds: Int(Date().timeIntervalSince(started).rounded()),
-            accounts: accounts.map {
-                SyncRequestRow(
-                    account: $0.email,
-                    accountID: $0.id.uuidString,
-                    request: (outcomes[$0.id] ?? .alreadyQueued).rawValue,
-                    freshness: MailboxFreshness.of($0, state: state)
-                )
-            },
+            accounts: rows,
             note: note
         ))
     }
@@ -925,9 +1038,11 @@ enum MailMCPTools {
         var note: String
     }
 
-    @MainActor
-    private static func probeAccounts(state: AppState, arguments: [String: Any]) async throws -> String {
-        let accounts = try state.resolveAccounts(ids: accountIDs(arguments))
+    private static func probeAccounts(arguments: [String: Any]) async throws -> String {
+        let requestedIDs = accountIDs(arguments)
+        let accounts = try await MainActor.run {
+            try AppState.shared.resolveAccounts(ids: requestedIDs)
+        }
         let timeout = Double(int(arguments["timeout_seconds"]) ?? Int(MailDeadline.probeDefault))
         let gate = MailConcurrencyGate(limit: MailDeadline.accountConcurrency)
         var rows: [AccountProbe] = []
@@ -938,7 +1053,7 @@ enum MailMCPTools {
                     do {
                         return try await gate.withPermit {
                             try await MailDeadline.withTimeout(seconds: timeout) {
-                                let mail = try await MainActor.run { try state.provider(for: account) }
+                                let mail = try await MainActor.run { try AppState.shared.provider(for: account) }
                                 let ping = try await mail.testConnection()
                                 let resolved = try await mail.resolveMailboxes(["inbox", "spam", "trash"])
                                 return AccountProbe(
@@ -998,8 +1113,15 @@ enum MailMCPTools {
         var note: String
     }
 
+    private static func makeEncoder(pretty: Bool) -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
+        return encoder
+    }
+
     private static func encode<T: Encodable>(_ value: T) throws -> String {
-        let data = try JSONCoders.prettyEncoder.encode(value)
+        let data = try makeEncoder(pretty: true).encode(value)
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -1010,7 +1132,7 @@ enum MailMCPTools {
 
     /// Encodes `value` with a `link` on every message in it, so an agent can cite mail the user opens with one click.
     static func encodeLinked<T: Encodable>(_ value: T) throws -> String {
-        let object = try JSONSerialization.jsonObject(with: JSONCoders.encoder.encode(value))
+        let object = try JSONSerialization.jsonObject(with: makeEncoder(pretty: false).encode(value))
         return try encode(addingMessageLinks(object))
     }
 
@@ -1033,9 +1155,7 @@ enum MailMCPTools {
 
     static let linkHint = "Each message includes `link`, a mailmcp:// URL that opens it in the MailMCP app. When you mention a message to the user, give its subject followed by the link in inline code so they can copy it; do not use Markdown link syntax."
 
-    @MainActor
     private static func enqueueOrSend(
-        state: AppState,
         account: MailAccount,
         to: [String],
         cc: [String],
@@ -1054,15 +1174,24 @@ enum MailMCPTools {
             body: body,
             extraHeaders: extraHeaders
         )
-        if state.settings(for: account).confirmBeforeSend {
-            state.enqueueSend(pending)
+        let queuedOrProvider: (queued: Bool, provider: (any MailProviding)?) = try await MainActor.run {
+            let state = AppState.shared
+            if state.settings(for: account).confirmBeforeSend {
+                state.enqueueSend(pending)
+                return (true, nil)
+            }
+            return (false, try state.provider(for: account))
+        }
+        if queuedOrProvider.queued {
             return try encode([
                 "status": "pending_confirmation",
                 "pending_id": pending.id.uuidString,
                 "message": "Confirm this send in the MailMCP app or call confirm_send after the user explicitly confirms."
             ])
         }
-        let mail = try state.provider(for: account)
+        guard let mail = queuedOrProvider.provider else {
+            throw MailMCPError.invalidInput("No provider available for \(account.email)")
+        }
         let id = try await mail.send(
             to: pending.to,
             cc: pending.cc,

@@ -16,11 +16,13 @@ struct MailMCPEntry {
 struct MailMCPApp: App {
     @NSApplicationDelegateAdaptor(MailMCPAppDelegate.self) private var appDelegate
     @ObservedObject private var appState = AppState.shared
+    private let mcpActivity = MCPActivityStore.shared
 
     var body: some Scene {
         Window("MailMCP", id: "main") {
             RootView()
                 .environmentObject(appState)
+                .environmentObject(mcpActivity)
                 .onOpenURL { url in
                     if appState.handleMessageURL(url) {
                         NSApp.activate(ignoringOtherApps: true)
@@ -34,10 +36,22 @@ struct MailMCPApp: App {
             SettingsCommands(appState: appState)
         }
 
-        MenuBarExtra("MailMCP", systemImage: appState.mcpAgentCount > 0 ? "envelope.fill" : "envelope") {
+        MenuBarExtra {
             MenuBarView()
                 .environmentObject(appState)
+                .environmentObject(mcpActivity)
+        } label: {
+            MenuBarStatusLabel(mcpActivity: mcpActivity)
         }
+    }
+}
+
+/// Observes `MCPActivityStore` in isolation so MCP activity updates never re-evaluate `MailMCPApp.body`.
+private struct MenuBarStatusLabel: View {
+    @ObservedObject var mcpActivity: MCPActivityStore
+
+    var body: some View {
+        Label("MailMCP", systemImage: mcpActivity.agentCount > 0 ? "envelope.fill" : "envelope")
     }
 }
 
@@ -91,6 +105,9 @@ final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         MCPSocketHost.shared.stop()
+        MainActor.assumeIsolated {
+            MCPActivityStore.shared.flushPendingSaveSync()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

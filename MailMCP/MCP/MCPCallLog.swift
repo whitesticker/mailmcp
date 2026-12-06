@@ -19,6 +19,8 @@ struct MCPToolCallRecord: Identifiable, Equatable, Codable, Sendable {
     var tool: String
     var argumentsJSON: String
     var succeeded: Bool
+    /// Pre-extracted raw `account_id` / `account_ids` tokens so UI aggregation and filtering avoid re-parsing JSON.
+    var mailboxTokens: [String]?
 }
 
 struct MCPHistoryBucket: Identifiable, Equatable, Sendable {
@@ -73,25 +75,43 @@ enum ToolHistoryTimeRange: String, CaseIterable, Identifiable, Sendable {
 enum ToolHistoryStore {
     static var url: URL { Paths.toolHistoryURL }
 
-    static func load() -> [MCPToolCallRecord] {
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONCoders.decoder.decode([MCPToolCallRecord].self, from: data) else {
+    private static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }
+
+    private static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+
+    static func load(from fileURL: URL = Paths.toolHistoryURL) -> [MCPToolCallRecord] {
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? makeDecoder().decode([MCPToolCallRecord].self, from: data) else {
             return []
         }
-        let normalized = MCPCallLog.normalizeHistoricalAgents(decoded)
+        let normalized = MCPCallLog.normalizeHistoricalAgents(decoded).map { record -> MCPToolCallRecord in
+            guard record.mailboxTokens == nil else { return record }
+            var copy = record
+            copy.mailboxTokens = MCPCallLog.extractMailboxTokens(fromArgumentsJSON: record.argumentsJSON)
+            return copy
+        }
         if normalized != decoded {
-            save(normalized)
+            save(normalized, to: fileURL)
         }
         return normalized
     }
 
-    static func save(_ items: [MCPToolCallRecord]) {
-        try? FileManager.default.createDirectory(at: Paths.applicationSupport, withIntermediateDirectories: true)
-        try? JSONCoders.encoder.encode(items).write(to: url, options: .atomic)
+    static func save(_ items: [MCPToolCallRecord], to fileURL: URL = Paths.toolHistoryURL) {
+        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? makeEncoder().encode(items).write(to: fileURL, options: .atomic)
     }
 
-    static func remove() {
-        try? FileManager.default.removeItem(at: url)
+    static func remove(at fileURL: URL = Paths.toolHistoryURL) {
+        try? FileManager.default.removeItem(at: fileURL)
     }
 }
 
@@ -191,11 +211,99 @@ enum MCPCallLog {
         min(max(value, minHistoryLimit), maxHistoryLimit)
     }
 
+    struct AccountLookup: Sendable {
+        let byID: [UUID: String]
+        let byEmailLower: [String: String]
+        let byDisplayLower: [String: String]
+
+        init(accounts: [MailAccount]) {
+            var byID: [UUID: String] = [:]
+            var byEmailLower: [String: String] = [:]
+            var byDisplayLower: [String: String] = [:]
+            byID.reserveCapacity(accounts.count)
+            byEmailLower.reserveCapacity(accounts.count)
+            for account in accounts {
+                let emailLower = account.email.lowercased()
+                byID[account.id] = emailLower
+                byEmailLower[emailLower] = emailLower
+                if !account.displayName.isEmpty {
+                    let displayKey = account.displayName.lowercased()
+                    if byDisplayLower[displayKey] == nil {
+                        byDisplayLower[displayKey] = emailLower
+                    }
+                }
+            }
+            self.byID = byID
+            self.byEmailLower = byEmailLower
+            self.byDisplayLower = byDisplayLower
+        }
+
+        func resolve(_ token: String) -> String {
+            if let uuid = UUID(uuidString: token), let match = byID[uuid] {
+                return match
+            }
+            let lower = token.lowercased()
+            if let match = byEmailLower[lower] {
+                return match
+            }
+            if let match = byDisplayLower[lower] {
+                return match
+            }
+            return lower
+        }
+    }
+
+    static func makeRecord(
+        agentName: String,
+        tool: String,
+        arguments: [String: Any],
+        succeeded: Bool,
+        date: Date = Date()
+    ) -> MCPToolCallRecord {
+        MCPToolCallRecord(
+            id: UUID(),
+            date: date,
+            agentName: displayName(clientName: agentName),
+            tool: tool,
+            argumentsJSON: prettyJSON(arguments),
+            succeeded: succeeded,
+            mailboxTokens: extractMailboxTokens(from: arguments)
+        )
+    }
+
+    static func extractMailboxTokens(from json: [String: Any]) -> [String] {
+        var rawTokens: [String] = []
+        if let one = json["account_id"] as? String {
+            rawTokens.append(contentsOf: one.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+        }
+        if let many = json["account_ids"] as? [String] {
+            for item in many {
+                rawTokens.append(contentsOf: item.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            }
+        } else if let manyAny = json["account_ids"] as? [Any] {
+            for item in manyAny {
+                if let text = item as? String {
+                    rawTokens.append(contentsOf: text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                }
+            }
+        }
+        return rawTokens.filter { !$0.isEmpty }
+    }
+
+    static func extractMailboxTokens(fromArgumentsJSON argumentsJSON: String) -> [String] {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return []
+        }
+        return extractMailboxTokens(from: json)
+    }
+
     static func aggregate(
         _ calls: [MCPToolCallRecord],
         accounts: [MailAccount] = [],
         now: Date = Date()
     ) -> MCPToolHistoryAggregate {
+        let lookup = AccountLookup(accounts: accounts)
         var agentCounts: [String: (count: Int, failed: Int)] = [:]
         var toolCounts: [String: (count: Int, failed: Int)] = [:]
         var mailboxCounts: [String: (count: Int, failed: Int)] = [:]
@@ -208,7 +316,7 @@ enum MCPCallLog {
             let kind = MCPToolCatalog.audience(forTool: call.tool)?.title ?? "Other"
             bump(&kindCounts, kind, failed: !call.succeeded)
 
-            let targetMailboxes = mailboxes(for: call, accounts: accounts)
+            let targetMailboxes = mailboxes(for: call, lookup: lookup)
             for box in targetMailboxes {
                 bump(&mailboxCounts, box, failed: !call.succeeded)
             }
@@ -225,26 +333,17 @@ enum MCPCallLog {
     }
 
     static func mailboxes(for call: MCPToolCallRecord, accounts: [MailAccount] = []) -> [String] {
-        guard let data = call.argumentsJSON.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return []
-        }
-        var rawTokens: [String] = []
-        if let one = json["account_id"] as? String {
-            rawTokens.append(contentsOf: one.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-        }
-        if let many = json["account_ids"] as? [String] {
-            for item in many {
-                rawTokens.append(contentsOf: item.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-            }
-        }
-        rawTokens = rawTokens.filter { !$0.isEmpty }
+        mailboxes(for: call, lookup: AccountLookup(accounts: accounts))
+    }
+
+    static func mailboxes(for call: MCPToolCallRecord, lookup: AccountLookup) -> [String] {
+        let rawTokens = call.mailboxTokens ?? extractMailboxTokens(fromArgumentsJSON: call.argumentsJSON)
         guard !rawTokens.isEmpty else { return [] }
 
         var resolved: [String] = []
         var seen = Set<String>()
         for token in rawTokens {
-            let label = resolveMailboxLabel(token: token, accounts: accounts)
+            let label = lookup.resolve(token)
             let key = label.lowercased()
             if seen.insert(key).inserted {
                 resolved.append(label)
