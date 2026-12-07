@@ -53,7 +53,6 @@ final class TaggedMailModel: ObservableObject {
 
     let tag: String
     @Published private(set) var readers: [MailboxReaderModel] = []
-    @Published var searchText = ""
     /// Stands in for the toolbar and reading pane while nothing is selected.
     let idle: MailboxReaderModel
     private weak var appState: AppState?
@@ -91,7 +90,6 @@ final class TaggedMailModel: ObservableObject {
         for account in appState.unlockedVaults.flatMap(\.accounts)
         where tagged.contains(account.id) && !readers.contains(where: { $0.accountID == account.id }) {
             let reader = MailboxReaderModel(accountID: account.id, folder: "", tag: tag)
-            reader.searchText = searchText
             observers.append(reader.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() })
             readers.append(reader)
             reader.start(appState: appState)
@@ -101,13 +99,6 @@ final class TaggedMailModel: ObservableObject {
     func cacheDidChange() {
         addTaggedAccounts()
         for reader in readers { reader.cacheDidChange() }
-    }
-
-    func searchTextChanged() {
-        for reader in readers {
-            reader.searchText = searchText
-            reader.searchTextChanged()
-        }
     }
 
     var entries: [Entry] {
@@ -183,8 +174,6 @@ struct TaggedMailView: View {
             }
         }
         .navigationTitle(tag)
-        .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search \(tag)")
-        .onChange(of: model.searchText) { _, _ in model.searchTextChanged() }
         .onChange(of: appState.cacheRevision) { _, _ in model.cacheDidChange() }
         .onAppear { model.start(appState: appState) }
         .onDisappear { model.stop() }
@@ -213,6 +202,7 @@ private struct TaggedMessageList: View {
                         isExpanded: expanded,
                         tagColor: reader.tagColor,
                         accountLabel: showsAccount ? reader.account.map(TaggedMailModel.label(for:)) : nil,
+                        onToggleStar: { reader.toggleStar(id: entry.row.latest.id) },
                         toggle: { reader.toggleExpanded(entry.row) }
                     )
                     .tag(entry.id as String?)
@@ -224,7 +214,12 @@ private struct TaggedMessageList: View {
                     }
                     if expanded {
                         ForEach(reader.children(of: entry.row)) { child in
-                            ConversationChildRow(message: child, folder: "", ownAddress: reader.account?.email)
+                            ConversationChildRow(
+                                message: child,
+                                folder: "",
+                                ownAddress: reader.account?.email,
+                                onToggleStar: { reader.toggleStar(id: child.id) }
+                            )
                                 .tag(TaggedMailModel.listTag(reader.accountID, child.id, child: true) as String?)
                                 .contextMenu {
                                     ReaderRowMenu(
@@ -256,8 +251,6 @@ private struct TaggedMessageList: View {
         if !model.hasLoadedOnce {
             ProgressView("Loading messages…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if !model.searchText.trimmingCharacters(in: .whitespaces).isEmpty {
-            ContentUnavailableView.search(text: model.searchText)
         } else {
             ContentUnavailableView("No Messages", systemImage: "tag", description: Text("No stored mail has the tag \(model.tag)."))
         }

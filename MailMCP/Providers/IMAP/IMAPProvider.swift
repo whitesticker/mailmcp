@@ -283,6 +283,10 @@ struct IMAPProvider: MailProviding, MailMirrorSource {
                 try await server.store(flags: [.seen], on: MessageIdentifierSet(uid), operation: .add)
             case .markUnread:
                 try await server.store(flags: [.seen], on: MessageIdentifierSet(uid), operation: .remove)
+            case .star:
+                try await server.store(flags: [.flagged], on: MessageIdentifierSet(uid), operation: .add)
+            case .unstar:
+                try await server.store(flags: [.flagged], on: MessageIdentifierSet(uid), operation: .remove)
             case .trash:
                 try await server.move(message: uid, to: try await specialFolder(server, .trash))
             case .archive:

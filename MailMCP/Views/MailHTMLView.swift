@@ -112,6 +112,25 @@ enum MailBodyDocument {
     }
 }
 
+/// Invisible view placed inside `MessageReadingPane` so ⌘F can detect when focus is inside the email view.
+struct MessageReadingPaneMarker: NSViewRepresentable {
+    static let identifier = NSUserInterfaceItemIdentifier("MailMCP.MessageReadingPane")
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            view.superview?.identifier = Self.identifier
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if nsView.superview?.identifier != Self.identifier {
+            nsView.superview?.identifier = Self.identifier
+        }
+    }
+}
+
 /// Renders untrusted mail HTML: no JavaScript, no persistent website data, remote loads blocked unless allowed, and links open in the default browser.
 struct MailHTMLView: NSViewRepresentable {
     let html: String
@@ -120,6 +139,11 @@ struct MailHTMLView: NSViewRepresentable {
     /// scroll view (the conversation view); vertical scrolling goes to the enclosing scroll view, sideways stays here
     /// for content too wide to zoom out further.
     var onContentHeight: ((CGFloat) -> Void)? = nil
+    var findQuery: String = ""
+    var findMatchCase: Bool = false
+    var findStepToken: Int = 0
+    var findStepForward: Bool = true
+    var onFindResult: ((Int, Int) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -136,6 +160,7 @@ struct MailHTMLView: NSViewRepresentable {
         webView.allowsMagnification = onContentHeight == nil
         webView.forwardsScrolling = onContentHeight != nil
         context.coordinator.onContentHeight = onContentHeight
+        context.coordinator.onFindResult = onFindResult
         webView.onWidthChange = { [weak coordinator = context.coordinator, weak webView] in
             guard let coordinator, let webView else { return }
             coordinator.scheduleFit(webView, delayNs: 120_000_000)
@@ -145,7 +170,15 @@ struct MailHTMLView: NSViewRepresentable {
 
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.onContentHeight = onContentHeight
+        context.coordinator.onFindResult = onFindResult
         context.coordinator.render(html: html, allowRemoteContent: allowRemoteContent, in: webView)
+        context.coordinator.updateFind(
+            query: findQuery,
+            matchCase: findMatchCase,
+            stepToken: findStepToken,
+            forward: findStepForward,
+            in: webView
+        )
     }
 
     final class FittingWebView: WKWebView {
@@ -171,9 +204,15 @@ struct MailHTMLView: NSViewRepresentable {
 
     final class Coordinator: NSObject, WKNavigationDelegate {
         var onContentHeight: ((CGFloat) -> Void)?
+        var onFindResult: ((Int, Int) -> Void)?
         private var renderedKey: Int?
         private var renderToken = 0
         private var fitTask: Task<Void, Never>?
+        private var lastFindQuery = ""
+        private var lastFindMatchCase = false
+        private var lastFindStepToken = 0
+        private var findTask: Task<Void, Never>?
+        private var pageLoaded = false
 
         /// Fixed-width newsletters (often 600–700 px tables) are zoomed out to the reader's width instead of running off the edge.
         @MainActor
@@ -228,7 +267,121 @@ struct MailHTMLView: NSViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            Task { @MainActor in self.scheduleFit(webView, delayNs: 0) }
+            Task { @MainActor in
+                self.pageLoaded = true
+                self.scheduleFit(webView, delayNs: 0)
+                if !self.lastFindQuery.isEmpty {
+                    await self.applyFind(query: self.lastFindQuery, matchCase: self.lastFindMatchCase, stepDelta: 0, in: webView)
+                }
+            }
+        }
+
+        @MainActor
+        func updateFind(query: String, matchCase: Bool, stepToken: Int, forward: Bool, in webView: WKWebView) {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let queryChanged = trimmed != lastFindQuery || matchCase != lastFindMatchCase
+            let stepChanged = stepToken != lastFindStepToken
+            guard queryChanged || stepChanged else { return }
+            lastFindQuery = trimmed
+            lastFindMatchCase = matchCase
+            lastFindStepToken = stepToken
+            guard pageLoaded else { return }
+            let delta = queryChanged ? 0 : (forward ? 1 : -1)
+            findTask?.cancel()
+            findTask = Task { @MainActor [weak self, weak webView] in
+                guard let self, let webView, !Task.isCancelled else { return }
+                await self.applyFind(query: trimmed, matchCase: matchCase, stepDelta: delta, in: webView)
+            }
+        }
+
+        @MainActor
+        private func applyFind(query: String, matchCase: Bool, stepDelta: Int, in webView: WKWebView) async {
+            let script = """
+            const query = needle;
+            const caseSensitive = isCaseSensitive;
+            const delta = stepDelta;
+            const key = (caseSensitive ? 'C:' : 'I:') + query;
+            function clearMarks() {
+                const existing = Array.from(document.querySelectorAll('mark[data-mailmcp-find]'));
+                for (const m of existing) {
+                    const parent = m.parentNode;
+                    if (!parent) continue;
+                    while (m.firstChild) parent.insertBefore(m.firstChild, m);
+                    parent.removeChild(m);
+                }
+                if (document.body) document.body.normalize();
+            }
+            if (!query) {
+                clearMarks();
+                window.__mailmcpFindIndex = 0;
+                window.__mailmcpFindKey = '';
+                return [0, 0];
+            }
+            let marks = Array.from(document.querySelectorAll('mark[data-mailmcp-find]'));
+            if (window.__mailmcpFindKey !== key) {
+                clearMarks();
+                window.__mailmcpFindKey = key;
+                window.__mailmcpFindIndex = 0;
+                const searchNeedle = caseSensitive ? query : query.toLowerCase();
+                const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+                    acceptNode(node) {
+                        const parent = node.parentElement;
+                        if (!parent) return NodeFilter.FILTER_REJECT;
+                        const tag = parent.tagName;
+                        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return NodeFilter.FILTER_REJECT;
+                        if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
+                        const hay = caseSensitive ? node.nodeValue : node.nodeValue.toLowerCase();
+                        return hay.includes(searchNeedle)
+                            ? NodeFilter.FILTER_ACCEPT
+                            : NodeFilter.FILTER_REJECT;
+                    }
+                });
+                const nodes = [];
+                while (walker.nextNode()) nodes.push(walker.currentNode);
+                for (const textNode of nodes) {
+                    const text = textNode.nodeValue || '';
+                    const hay = caseSensitive ? text : text.toLowerCase();
+                    let pos = 0;
+                    const frag = document.createDocumentFragment();
+                    while (true) {
+                        const idx = hay.indexOf(searchNeedle, pos);
+                        if (idx === -1) break;
+                        if (idx > pos) frag.appendChild(document.createTextNode(text.slice(pos, idx)));
+                        const mark = document.createElement('mark');
+                        mark.setAttribute('data-mailmcp-find', '1');
+                        mark.style.backgroundColor = '#ffe066';
+                        mark.style.color = '#1d1d1f';
+                        mark.style.borderRadius = '2px';
+                        mark.style.padding = '0 1px';
+                        mark.textContent = text.slice(idx, idx + query.length);
+                        frag.appendChild(mark);
+                        pos = idx + query.length;
+                    }
+                    if (pos < text.length) frag.appendChild(document.createTextNode(text.slice(pos)));
+                    textNode.parentNode.replaceChild(frag, textNode);
+                }
+                marks = Array.from(document.querySelectorAll('mark[data-mailmcp-find]'));
+            }
+            if (marks.length === 0) {
+                return [0, 0];
+            }
+            let active = (window.__mailmcpFindIndex || 0) + delta;
+            active = ((active % marks.length) + marks.length) % marks.length;
+            window.__mailmcpFindIndex = active;
+            for (let i = 0; i < marks.length; i++) {
+                marks[i].style.backgroundColor = (i === active) ? '#ff9f0a' : '#ffe066';
+                marks[i].style.outline = (i === active) ? '1px solid #d97706' : 'none';
+            }
+            marks[active].scrollIntoView({ behavior: 'smooth', block: 'center' });
+            return [marks.length, active + 1];
+            """
+            if let result = (try? await webView.callAsyncJavaScript(
+                script,
+                arguments: ["needle": query, "isCaseSensitive": matchCase, "stepDelta": stepDelta],
+                contentWorld: .defaultClient
+            )) as? [Int], result.count == 2 {
+                onFindResult?(result[0], result[1])
+            }
         }
 
         @MainActor
@@ -239,6 +392,7 @@ struct MailHTMLView: NSViewRepresentable {
             let key = hasher.finalize()
             guard key != renderedKey else { return }
             renderedKey = key
+            pageLoaded = false
             renderToken += 1
             let token = renderToken
             Task { @MainActor in

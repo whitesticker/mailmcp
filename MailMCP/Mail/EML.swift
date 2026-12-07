@@ -61,7 +61,7 @@ enum EML {
         if let originalType, !originalType.lowercased().hasPrefix("multipart/mixed; boundary=\"mailmcp-") {
             lines.append("\(originalContentTypeHeader): \(originalType)")
         }
-        lines.append("\(storedLevelHeader): text")
+        lines.append("\(storedLevelHeader): text; v=2")
         lines.append("Content-Type: multipart/mixed; boundary=\"\(boundary)\"")
 
         var out = lines.joined(separator: "\r\n") + "\r\n\r\n"

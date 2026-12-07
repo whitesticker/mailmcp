@@ -221,7 +221,44 @@ enum MIMEParser {
     static func parse(raw: Data) -> Parsed {
         let wire = normalizedWireString(raw)
         let split = splitHeadersAndBody(wire, trimLeading: false)
-        return parse(headers: split.headers, wireBody: split.body)
+        var parsed = parse(headers: split.headers, wireBody: split.body)
+        // Repair `.eml` files saved before quoted-printable CRLF soft line breaks were stripped in `decodePart`.
+        if let stored = split.headers[EML.storedLevelHeader.lowercased()]?.trimmingCharacters(in: .whitespaces).lowercased(),
+           stored == "text" {
+            if let html = parsed.html {
+                parsed.html = repairLegacySoftBreaks(html)
+            }
+            parsed.text = repairLegacySoftBreaks(parsed.text)
+        }
+        return parsed
+    }
+
+    /// Removes literal `=\n` soft line breaks left behind by an earlier `decodePart` bug in legacy `X-MailMCP-Stored: text` files.
+    static func repairLegacySoftBreaks(_ input: String) -> String {
+        guard input.contains("=\n") || input.contains("= \n") || input.contains("=\t\n") else { return input }
+        // Strip `=[ \t]*\n` when not immediately followed by a quote (to avoid touching rare wrapped HTML attributes like `href=\n"`).
+        var result = ""
+        result.reserveCapacity(input.count)
+        var i = input.startIndex
+        while i < input.endIndex {
+            if input[i] == "=" {
+                var j = input.index(after: i)
+                while j < input.endIndex && (input[j] == " " || input[j] == "\t") {
+                    j = input.index(after: j)
+                }
+                if j < input.endIndex && input[j] == "\n" {
+                    let afterNL = input.index(after: j)
+                    let nextChar = afterNL < input.endIndex ? input[afterNL] : nil
+                    if nextChar != "\"" && nextChar != "'" {
+                        i = afterNL
+                        continue
+                    }
+                }
+            }
+            result.append(input[i])
+            i = input.index(after: i)
+        }
+        return result
     }
 
     static func plainText(from headers: [String: String], body: String) -> Parsed {
@@ -230,7 +267,7 @@ enum MIMEParser {
 
     /// Text of one fetched MIME part: transfer encoding removed, then the charset decoded.
     static func decodePart(_ data: Data, encoding: String, charset: String?) -> String {
-        decodeText(transferDecoded(wireString(data), encoding: encoding.lowercased()), charset: charset)
+        decodeText(transferDecoded(normalizedWireString(data), encoding: encoding.lowercased()), charset: charset)
     }
 
     /// The decoded bytes of the leaf at IMAP `section` (as in attachment ids "imap:2.1"), with its metadata.
@@ -406,7 +443,12 @@ enum MIMEParser {
             while lookahead < input.count, input[lookahead] == UInt8(ascii: " ") || input[lookahead] == UInt8(ascii: "\t") {
                 lookahead += 1
             }
-            if lookahead < input.count, input[lookahead] == UInt8(ascii: "\n") {
+            if lookahead < input.count, input[lookahead] == UInt8(ascii: "\r") {
+                index = lookahead + 1
+                if index < input.count, input[index] == UInt8(ascii: "\n") {
+                    index += 1
+                }
+            } else if lookahead < input.count, input[lookahead] == UInt8(ascii: "\n") {
                 index = lookahead + 1
             } else if lookahead >= input.count {
                 index = lookahead

@@ -1958,6 +1958,66 @@ final class MailboxCacheStore: @unchecked Sendable {
         }
     }
 
+    /// Returns the subset of `ids` that have at least one stored attachment record in the cache.
+    func messageIDsWithAttachments(accountID: UUID, ids: [String]) -> Set<String> {
+        let unique = Array(Set(ids))
+        guard !unique.isEmpty else { return [] }
+        return read([]) { db in
+            let placeholders = Array(repeating: "?", count: unique.count).joined(separator: ",")
+            let sql = """
+            SELECT DISTINCT m.message_id
+            FROM messages m
+            WHERE m.account_id = ?
+              AND m.message_id IN (\(placeholders))
+              AND EXISTS (
+                  SELECT 1 FROM attachments a
+                  WHERE a.account_id = m.account_id AND a.content_key = m.content_key
+              );
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            var bindings: [SQLBindValue] = [.text(accountID.uuidString)]
+            bindings.append(contentsOf: unique.map { .text($0) })
+            bind(bindings, to: stmt)
+            var found = Set<String>()
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let id = columnText(stmt, 0) {
+                    found.insert(id)
+                }
+            }
+            return found
+        }
+    }
+
+    /// Fast deduplicated match count for one account (used for live hit badges in Global Search).
+    func searchCount(
+        accountID: UUID,
+        mailboxes: [String]?,
+        query parsed: MailQuery,
+        after: Date?,
+        before: Date?
+    ) -> Int {
+        read(0) { db in
+            for useFTS in Self.ftsAttempts(parsed) {
+                let filter = searchFilter(accountID: accountID, mailboxes: mailboxes, parsed: parsed, after: after, before: before, useFTS: useFTS)
+                let sql = "SELECT COUNT(DISTINCT \(Self.copyKeySQL)) FROM messages m \(filter.join) WHERE \(filter.clauses.joined(separator: " AND "));"
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                    sqlite3_finalize(stmt)
+                    continue
+                }
+                bind(filter.bindings, to: stmt)
+                let status = sqlite3_step(stmt)
+                let count = status == SQLITE_ROW ? Int(sqlite3_column_int(stmt, 0)) : 0
+                sqlite3_finalize(stmt)
+                if status != SQLITE_ROW && status != SQLITE_DONE, useFTS { continue }
+                return count
+            }
+            return 0
+        }
+    }
+
     /// One page of local results, newest first, starting after `position`. A message filed in several folders
     /// (Gmail labels over IMAP) appears once, preferring a copy outside All Mail, Trash and Spam.
     func searchPage(
@@ -1967,7 +2027,8 @@ final class MailboxCacheStore: @unchecked Sendable {
         after: Date?,
         before: Date?,
         startingAfter position: LocalPagePosition?,
-        limit: Int
+        limit: Int,
+        includeTotal: Bool = true
     ) -> LocalSearchPage {
         read(LocalSearchPage()) { db in
             let pageLimit = max(limit, 1)
@@ -2026,7 +2087,9 @@ final class MailboxCacheStore: @unchecked Sendable {
                 sqlite3_finalize(stmt)
                 // FTS reports a query it can't parse when stepping, not when preparing.
                 if status != SQLITE_DONE, useFTS { continue }
-                if position == nil && page.hits.count < pageLimit {
+                if !includeTotal {
+                    page.total = page.hits.count
+                } else if position == nil && page.hits.count < pageLimit {
                     page.total = page.hits.count
                 } else {
                     page.total = scalarInt(
@@ -2646,6 +2709,25 @@ final class MailboxCacheStore: @unchecked Sendable {
                 _ = sqlite3_step(stmt)
                 sqlite3_finalize(stmt)
             }
+        case .star:
+            let flag = MessageLocator.parse(id).isIMAP ? "\\Flagged" : "STARRED"
+            updateLabelsLocked(
+                accountID: accountID,
+                id: id,
+                add: [flag],
+                remove: [],
+                folder: nil,
+                on: db
+            )
+        case .unstar:
+            updateLabelsLocked(
+                accountID: accountID,
+                id: id,
+                add: [],
+                remove: ["STARRED", "\\Flagged", "Flagged"],
+                folder: nil,
+                on: db
+            )
         case .addLabel, .removeLabel:
             guard let label, !label.isEmpty else { return }
             updateLabelsLocked(

@@ -457,6 +457,13 @@ struct MailSummary: Codable, Hashable, Sendable, Identifiable {
     /// Local MailMCP tags, filled in for agent results; nil when not looked up.
     var tags: [String]?
 
+    var isStarred: Bool {
+        labels.contains {
+            let lower = $0.lowercased()
+            return lower == "starred" || lower == "\\flagged" || lower == "flagged"
+        }
+    }
+
     init(
         id: String,
         accountID: UUID,
@@ -517,6 +524,13 @@ struct MailMessage: Codable, Hashable, Sendable, Identifiable {
     var mailboxKind: String? = nil
     var rfcMessageID: String? = nil
     var tags: [String]? = nil
+
+    var isStarred: Bool {
+        labels.contains {
+            let lower = $0.lowercased()
+            return lower == "starred" || lower == "\\flagged" || lower == "flagged"
+        }
+    }
 }
 
 struct MailFolderCount: Codable, Hashable, Sendable, Identifiable {
@@ -626,6 +640,8 @@ enum MailModifyAction: String, Codable, Sendable {
     case trash
     case markRead
     case markUnread
+    case star
+    case unstar
     case addLabel
     case removeLabel
 }

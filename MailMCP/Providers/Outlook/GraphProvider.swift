@@ -155,6 +155,9 @@ final class GraphProvider: MailProviding, @unchecked Sendable {
         case .markRead, .markUnread:
             let body = try JSONSerialization.data(withJSONObject: ["isRead": action == .markRead])
             _ = try await authorized(path: "me/messages/\(id)", method: "PATCH", body: body)
+        case .star, .unstar:
+            let body = try JSONSerialization.data(withJSONObject: ["flag": ["flagStatus": action == .star ? "flagged" : "notFlagged"]])
+            _ = try await authorized(path: "me/messages/\(id)", method: "PATCH", body: body)
         case .trash:
             _ = try await authorized(path: "me/messages/\(id)/move", method: "POST", body: try JSONSerialization.data(withJSONObject: ["destinationId": "deleteditems"]))
         case .archive:
@@ -285,10 +288,21 @@ final class GraphProvider: MailProviding, @unchecked Sendable {
             date: ISO8601DateFormatter().date(from: json["receivedDateTime"] as? String ?? ""),
             snippet: json["bodyPreview"] as? String ?? "",
             isUnread: (json["isRead"] as? Bool) == false,
-            labels: json["categories"] as? [String] ?? [],
+            labels: graphLabels(from: json),
             mailbox: nil,
             mailboxKind: nil
         )
+    }
+
+    private func graphLabels(from json: [String: Any]) -> [String] {
+        var labels = json["categories"] as? [String] ?? []
+        if let flag = json["flag"] as? [String: Any],
+           let status = flag["flagStatus"] as? String,
+           status.caseInsensitiveCompare("flagged") == .orderedSame,
+           !labels.contains(where: { $0.caseInsensitiveCompare("STARRED") == .orderedSame }) {
+            labels.append("STARRED")
+        }
+        return labels
     }
 
     private func message(from json: [String: Any]) -> MailMessage {
@@ -319,7 +333,7 @@ final class GraphProvider: MailProviding, @unchecked Sendable {
             body: type == "html" ? MailText.plainText(fromHTML: content) : content,
             bodyHTML: type == "html" ? content : nil,
             isUnread: (json["isRead"] as? Bool) == false,
-            labels: json["categories"] as? [String] ?? [],
+            labels: graphLabels(from: json),
             attachments: attachments,
             mailbox: nil,
             mailboxKind: nil
@@ -441,7 +455,7 @@ final class GraphProvider: MailProviding, @unchecked Sendable {
 }
 
 extension GraphProvider: MailMirrorSource {
-    private static let listFields = "id,internetMessageId,isRead,categories,subject,from,toRecipients,ccRecipients,receivedDateTime,bodyPreview,conversationId"
+    private static let listFields = "id,internetMessageId,isRead,categories,flag,subject,from,toRecipients,ccRecipients,receivedDateTime,bodyPreview,conversationId"
 
     /// Lists every folder but Drafts, drops rows the server no longer has, adds new ones (headers rebuilt from
     /// the listing, keyed by Message-ID because Graph ids change when mail moves), refreshes read state, then
@@ -469,7 +483,7 @@ extension GraphProvider: MailMirrorSource {
                 for item in items {
                     guard let id = item["id"] as? String else { continue }
                     seen.insert(id)
-                    let labels = item["categories"] as? [String] ?? []
+                    let labels = graphLabels(from: item)
                     let unread = (item["isRead"] as? Bool) == false
                     if local[id] != nil {
                         updates.append((id, unread, labels, folder.name))

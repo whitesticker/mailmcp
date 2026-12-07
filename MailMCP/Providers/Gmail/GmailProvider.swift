@@ -165,6 +165,8 @@ final class GmailProvider: MailProviding, @unchecked Sendable {
         switch action {
         case .markRead: remove = ["UNREAD"]
         case .markUnread: add = ["UNREAD"]
+        case .star: add = ["STARRED"]
+        case .unstar: remove = ["STARRED"]
         case .trash: add = ["TRASH"]; remove = ["INBOX"]
         case .archive: remove = ["INBOX"]
         case .addLabel:

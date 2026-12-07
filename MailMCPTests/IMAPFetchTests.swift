@@ -159,4 +159,40 @@ final class IMAPFetchTests: XCTestCase {
         let parsed = MIMEParser.plainText(from: [:], body: raw)
         XCTAssertEqual(parsed.text, "recovered")
     }
+
+    func testDecodePartStripsCRLFQuotedPrintableSoftBreaks() {
+        let raw = "Not rendering corre=\r\nctly? <a href=3D\"https://example.com/a=\r\nb\">Here=20= \r\nnow</a>"
+        let decoded = MIMEParser.decodePart(Data(raw.utf8), encoding: "quoted-printable", charset: "utf-8")
+        XCTAssertEqual(decoded, "Not rendering correctly? <a href=\"https://example.com/ab\">Here now</a>")
+    }
+
+    func testLegacyStoredTextEMLRepairsSoftBreaksOnRead() {
+        let legacyEML = """
+        From: Sender <sender@example.com>\r
+        Subject: Newsletter\r
+        MIME-Version: 1.0\r
+        X-MailMCP-Stored: text\r
+        Content-Type: multipart/mixed; boundary="b"\r
+        \r
+        --b\r
+        Content-Type: text/html; charset=utf-8\r
+        Content-Transfer-Encoding: quoted-printable\r
+        \r
+        <p>Not rendering corre=3D\r
+        ctly? He=3D\r
+        re is more.</p>\r
+        --b--\r
+        """
+        let parsed = MIMEParser.parse(raw: Data(legacyEML.utf8))
+        XCTAssertEqual(parsed.html?.trimmingCharacters(in: .whitespacesAndNewlines), "<p>Not rendering correctly? Here is more.</p>")
+
+        // Newly saved v2 textOnly EMLs also report storedLevel == .text.
+        let v2 = EML.textOnly(
+            headerBlock: Data("From: a@example.com\r\nSubject: Hi\r\n\r\n".utf8),
+            text: "Hello",
+            html: "<p>Hello</p>",
+            omitted: []
+        )
+        XCTAssertEqual(EML.storedLevel(v2), .text)
+    }
 }

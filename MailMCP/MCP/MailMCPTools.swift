@@ -55,7 +55,7 @@ enum MailMCPTools {
             [
                 "account_id": stringProp("Account UUID or email."),
                 "message_id": stringProp("Location-aware id from search_messages, or a provider message id."),
-                "action": enumProp("archive, trash, markRead, markUnread, addLabel, removeLabel"),
+                "action": enumProp("archive, trash, markRead, markUnread, star, unstar, addLabel, removeLabel"),
                 "label": stringProp("Label/category for addLabel or removeLabel.")
             ],
             required: ["message_id", "action"]
@@ -448,7 +448,7 @@ enum MailMCPTools {
                 throw MailMCPError.invalidInput("message_id is required")
             }
             guard let actionRaw = string(arguments["action"]), let action = MailModifyAction(rawValue: actionRaw) else {
-                throw MailMCPError.invalidInput("action must be archive, trash, markRead, markUnread, addLabel, or removeLabel")
+                throw MailMCPError.invalidInput("action must be archive, trash, markRead, markUnread, star, unstar, addLabel, or removeLabel")
             }
             let accountRef = string(arguments["account_id"])
             let label = string(arguments["label"])
@@ -806,7 +806,7 @@ enum MailMCPTools {
         [
             "type": "string",
             "description": description,
-            "enum": ["archive", "trash", "markRead", "markUnread", "addLabel", "removeLabel"]
+            "enum": ["archive", "trash", "markRead", "markUnread", "star", "unstar", "addLabel", "removeLabel"]
         ]
     }
 

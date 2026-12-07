@@ -71,11 +71,17 @@ struct ContentView: View {
     @State private var tagScope: TagScope?
     @State private var renamingTag: TagSummary?
     @State private var deletingTag: TagSummary?
+    @StateObject private var globalSearchModel = GlobalSearchModel()
     var body: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
             VStack(spacing: 0) {
                 ColumnTitle(text: "MailMCP")
                 List(selection: $selected) {
+                    Section {
+                        Label("Search", systemImage: "magnifyingglass")
+                            .badge(globalSearchModel.criteria.isEmpty ? 0 : globalSearchModel.totalMatching)
+                            .tag(ContentSelection.search)
+                    }
                     if !appState.pendingSends.isEmpty {
                         Section("Needs confirmation") {
                             Text("\(appState.pendingSends.count) pending send\(appState.pendingSends.count == 1 ? "" : "s")")
@@ -130,6 +136,8 @@ struct ContentView: View {
         } content: {
             Group {
                 switch selected {
+                case .search:
+                    GlobalSearchMiddleColumn(model: globalSearchModel)
                 case .settings:
                     SettingsItemList(item: $settingsItem)
                 case .pending:
@@ -151,6 +159,8 @@ struct ContentView: View {
         } detail: {
             Group {
                 switch selected {
+                case .search:
+                    GlobalSearchDetailView(model: globalSearchModel)
                 case .settings:
                     SettingsItemDetail(item: settingsItem)
                 case .pending:
@@ -186,10 +196,12 @@ struct ContentView: View {
         }
         .onAppear {
             consumeSettingsRequest()
+            consumeSearchRequest()
             openPendingMessageLink()
             showRequestedMessage()
         }
         .onChange(of: appState.pendingSettingsOpen) { _, _ in consumeSettingsRequest() }
+        .onChange(of: appState.pendingSearchOpen) { _, _ in consumeSearchRequest() }
         .onChange(of: appState.pendingMessageLink) { _, _ in openPendingMessageLink() }
         .onChange(of: appState.messageOpenRequest) { _, _ in showRequestedMessage() }
     }
@@ -213,6 +225,8 @@ struct ContentView: View {
 
     private var middleColumnTitle: String {
         switch selected {
+        case .search:
+            return "Search"
         case .settings:
             return "Settings"
         case .pending:
@@ -260,6 +274,12 @@ struct ContentView: View {
             appState.pendingSettingsPane = nil
             settingsItem = .pane(pane)
         }
+    }
+
+    private func consumeSearchRequest() {
+        guard appState.pendingSearchOpen else { return }
+        appState.pendingSearchOpen = false
+        selected = .search
     }
 
     private func mailboxRow(_ account: MailAccount) -> some View {
@@ -856,6 +876,7 @@ struct AccountDetailView: View {
 }
 
 enum ContentSelection: Hashable {
+    case search
     case settings
     case pending
     case account(UUID)

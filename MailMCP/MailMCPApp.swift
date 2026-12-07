@@ -71,7 +71,53 @@ private struct SettingsCommands: Commands {
             .keyboardShortcut(",", modifiers: .command)
             .disabled(!appState.isUnlocked)
         }
+        CommandGroup(after: .textEditing) {
+            Button("Find…") {
+                if Self.isFocusInEmailView() {
+                    appState.inMessageFindRequest += 1
+                } else {
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                    MailMCPAppDelegate.mainWindow()?.makeKeyAndOrderFront(nil)
+                    appState.pendingSearchOpen = true
+                    appState.searchFocusRequest += 1
+                }
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .disabled(!appState.isUnlocked)
+
+            Button("Search All Mail…") {
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+                MailMCPAppDelegate.mainWindow()?.makeKeyAndOrderFront(nil)
+                appState.pendingSearchOpen = true
+                appState.searchFocusRequest += 1
+            }
+            .keyboardShortcut("f", modifiers: [.shift, .command])
+            .disabled(!appState.isUnlocked)
+        }
         CommandGroup(replacing: .help) {}
+    }
+
+    private static func isFocusInEmailView() -> Bool {
+        guard let keyWindow = NSApp.keyWindow, let first = keyWindow.firstResponder else { return false }
+        var current: NSResponder? = first
+        while let responder = current {
+            if responder is MailHTMLView.FittingWebView {
+                return true
+            }
+            if let view = responder as? NSView {
+                if view.identifier == MessageReadingPaneMarker.identifier {
+                    return true
+                }
+                if String(describing: type(of: view)).contains("WKWebView")
+                    || String(describing: type(of: view)).contains("WKContentView") {
+                    return true
+                }
+            }
+            current = responder.nextResponder
+        }
+        return false
     }
 }
 

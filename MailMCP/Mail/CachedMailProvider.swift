@@ -590,7 +590,7 @@ final class CachedMailProvider: MailProviding, @unchecked Sendable {
     func modify(id: String, action: MailModifyAction, label: String?) async throws {
         if MailboxCacheStore.isRemovedID(id) {
             switch action {
-            case .markRead, .markUnread:
+            case .markRead, .markUnread, .star, .unstar:
                 store.applyModify(accountID: account.id, id: id, action: action, label: label)
             case .trash, .archive:
                 store.deleteRemoved(accountID: account.id, id: id)

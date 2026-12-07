@@ -110,6 +110,12 @@ final class AppState: ObservableObject {
     @Published var pendingSettingsOpen = false
     /// Settings page to show when `pendingSettingsOpen` is consumed; nil keeps the default.
     @Published var pendingSettingsPane: SettingsPane?
+    /// Set by Search Mail… (⌘F); the main window consumes it and selects Search.
+    @Published var pendingSearchOpen = false
+    /// Incremented whenever the Global Search input should be focused.
+    @Published var searchFocusRequest = 0
+    /// Incremented when ⌘F is pressed while focus is inside an email reading pane.
+    @Published var inMessageFindRequest = 0
     /// A message link that arrived while locked or before the window could open it.
     @Published var pendingMessageLink: MessageLink?
     @Published var messageOpenRequest: MessageOpenRequest?

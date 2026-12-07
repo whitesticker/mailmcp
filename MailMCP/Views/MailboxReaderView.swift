@@ -151,10 +151,18 @@ struct ConversationRow: Identifiable, Equatable {
     let latest: MailSummary
     let memberIDs: [String]
     let isUnread: Bool
+    var isStarred: Bool = false
     /// Messages in the conversation, including ones filed in other folders when the cache knows them.
     let count: Int
     /// Local tags on any listed message of the conversation.
     var tags: [String] = []
+}
+
+enum ReaderMutation {
+    case readChanged(accountID: UUID, id: String, isUnread: Bool)
+    case starChanged(accountID: UUID, id: String, isStarred: Bool)
+    case removed(accountID: UUID, id: String)
+    case tagsChanged(accountID: UUID)
 }
 
 @MainActor
@@ -169,6 +177,9 @@ final class MailboxReaderModel: ObservableObject {
     let folder: String
     /// Set when the list shows one local tag across every folder instead of a server folder.
     let tag: String?
+    /// True when this model hosts reading/actions for an item picked from Global Search instead of listing a folder.
+    let isSearchHost: Bool
+    var onMutation: ((ReaderMutation) -> Void)?
 
     @Published private(set) var messages: [MailSummary] = [] {
         didSet {
@@ -221,7 +232,6 @@ final class MailboxReaderModel: ObservableObject {
     /// Set when a link opens a message, until the list has scrolled to its row.
     @Published var pendingReveal = false
     @Published var actionError: String?
-    @Published var searchText = ""
     /// Every local tag, for menus and chip colors.
     @Published private(set) var allTags: [TagSummary] = []
     /// Tags of listed messages by id (their own and their conversation's).
@@ -237,16 +247,16 @@ final class MailboxReaderModel: ObservableObject {
     private var moreTask: Task<Void, Never>?
     private var messageTask: Task<Void, Never>?
     private var markReadTask: Task<Void, Never>?
-    private var searchTask: Task<Void, Never>?
     private var pendingRemovals: Set<String> = []
     private var linked: MailSummary?
     private var started = false
     private var freshTask: Task<Void, Never>?
 
-    init(accountID: UUID, folder: String, tag: String? = nil) {
+    init(accountID: UUID, folder: String, tag: String? = nil, isSearchHost: Bool = false) {
         self.accountID = accountID
         self.folder = folder
         self.tag = tag
+        self.isSearchHost = isSearchHost
     }
 
     var account: MailAccount? { appState?.account(id: accountID) }
@@ -257,34 +267,43 @@ final class MailboxReaderModel: ObservableObject {
         return rows.first { $0.key == key }
     }
     var showsRecipients: Bool { folderKind == .sent || folderKind == .drafts }
-    private var activeQuery: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var cacheActive: Bool {
         guard let appState, let account else { return false }
         return appState.settings(for: account).cachePolicy.effective(for: account).cacheActive
     }
 
+    private var effectiveFolder: String {
+        if isSearchHost, let box = selectedSummary?.mailbox, !box.isEmpty { return box }
+        return folder
+    }
+
+    private var effectiveFolderKind: MailboxKind {
+        MailboxMatcher.kind(ofName: effectiveFolder)
+    }
+
     /// The local folder of kept copies; nothing in it can go back to the server.
-    var isRemovedFolder: Bool { folder == MailboxCacheStore.removedFolder }
+    var isRemovedFolder: Bool { effectiveFolder == MailboxCacheStore.removedFolder }
 
     var canArchive: Bool {
         guard let account, !isRemovedFolder else { return false }
-        if account.provider == .gmail { return folderKind == .inbox }
-        return ![.archive, .all, .trash, .drafts].contains(folderKind)
+        if account.provider == .gmail { return effectiveFolderKind == .inbox }
+        return ![.archive, .all, .trash, .drafts].contains(effectiveFolderKind)
     }
 
-    var canTrash: Bool { folderKind != .trash }
+    var canTrash: Bool { effectiveFolderKind != .trash }
 
     func moveDestinations() -> [ReaderFolder] {
         guard let appState, let account, !isRemovedFolder else { return [] }
         return ReaderFolders.visible(appState.mailFolders(for: account))
-            .filter { $0.name != folder && $0.name != MailboxCacheStore.removedFolder && $0.kind != .drafts && $0.kind != .sent }
+            .filter { $0.name != effectiveFolder && $0.name != MailboxCacheStore.removedFolder && $0.kind != .drafts && $0.kind != .sent }
     }
 
     func start(appState: AppState) {
         guard !started else { return }
         started = true
         self.appState = appState
+        guard !isSearchHost else { return }
         paintFromCache()
         refresh()
         if let account {
@@ -292,8 +311,18 @@ final class MailboxReaderModel: ObservableObject {
         }
     }
 
+    /// Loads a single search hit into this search-host reader so `MessageReadingPane` and `ReaderToolbar` work natively.
+    func openSearchSummary(_ summary: MailSummary, appState: AppState) {
+        if !started {
+            started = true
+            self.appState = appState
+        }
+        messages = [summary]
+        selectRow(summary.id)
+    }
+
     func stop() {
-        for task in [refreshTask, moreTask, messageTask, markReadTask, searchTask, freshTask] {
+        for task in [refreshTask, moreTask, messageTask, markReadTask, freshTask] {
             task?.cancel()
         }
     }
@@ -309,7 +338,7 @@ final class MailboxReaderModel: ObservableObject {
 
     private func cachedPage(limit: Int) -> [MailSummary] {
         if let tag {
-            let query = MailQuery.lenient("tag:\"\(tag)\" " + activeQuery)
+            let query = MailQuery.lenient("tag:\"\(tag)\"")
             return MailboxCacheStore.shared.searchPage(
                 accountID: accountID, mailboxes: nil, query: query, after: nil, before: nil, startingAfter: nil, limit: limit
             )
@@ -319,7 +348,7 @@ final class MailboxReaderModel: ObservableObject {
         return MailboxCacheStore.shared.search(
             accountID: accountID,
             mailboxes: [folder],
-            query: activeQuery,
+            query: "",
             after: nil,
             before: nil,
             limit: limit
@@ -355,13 +384,13 @@ final class MailboxReaderModel: ObservableObject {
             reloadTagged(limit: max(messages.count, Self.pageSize))
             return
         }
+        guard !isSearchHost else { return }
         isRefreshing = true
-        let query = activeQuery
         refreshTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let hits = try await self.provider().searchFoldered(
-                    FolderSearchSpec(query: query, mailboxes: [self.folder], after: nil, before: nil, limit: Self.pageSize)
+                    FolderSearchSpec(query: "", mailboxes: [self.folder], after: nil, before: nil, limit: Self.pageSize)
                 )
                 try Task.checkCancellation()
                 self.applyFirstPage(hits)
@@ -376,7 +405,7 @@ final class MailboxReaderModel: ObservableObject {
 
     private func applyFirstPage(_ hits: [MailSummary]) {
         let page = Self.sorted(hits.filter { !pendingRemovals.contains($0.id) })
-        if hasLoadedOnce, activeQuery.isEmpty {
+        if hasLoadedOnce {
             let newer = newerThanShown(page)
             if !newer.isEmpty { highlight(Set(newer.map(\.id))) }
         }
@@ -398,9 +427,8 @@ final class MailboxReaderModel: ObservableObject {
             return
         }
         let paged = messages.filter { $0.id != linked?.id }
-        guard !reachedEnd, !isLoadingMore, !isRefreshing, let oldest = (paged.isEmpty ? messages : paged).last?.date else { return }
+        guard !isSearchHost, !reachedEnd, !isLoadingMore, !isRefreshing, let oldest = (paged.isEmpty ? messages : paged).last?.date else { return }
         isLoadingMore = true
-        let query = activeQuery
         moreTask = Task { [weak self] in
             guard let self else { return }
             defer { self.isLoadingMore = false }
@@ -409,9 +437,9 @@ final class MailboxReaderModel: ObservableObject {
                 // Gmail and IMAP date filters are day-granular, so overlap by a day and drop duplicates.
                 let dayStart = Calendar.current.startOfDay(for: oldest)
                 let nextDay = Calendar.current.date(byAdding: .day, value: 1, to: dayStart) ?? oldest
-                var fresh = try await self.fetchOlder(mail, query: query, before: nextDay)
+                var fresh = try await self.fetchOlder(mail, before: nextDay)
                 if fresh.isEmpty {
-                    fresh = try await self.fetchOlder(mail, query: query, before: dayStart)
+                    fresh = try await self.fetchOlder(mail, before: dayStart)
                 }
                 try Task.checkCancellation()
                 if fresh.isEmpty {
@@ -426,38 +454,26 @@ final class MailboxReaderModel: ObservableObject {
         }
     }
 
-    private func fetchOlder(_ mail: any MailProviding, query: String, before: Date) async throws -> [MailSummary] {
+    private func fetchOlder(_ mail: any MailProviding, before: Date) async throws -> [MailSummary] {
         let hits = try await mail.searchFoldered(
-            FolderSearchSpec(query: query, mailboxes: [folder], after: nil, before: before, limit: Self.pageSize)
+            FolderSearchSpec(query: "", mailboxes: [folder], after: nil, before: before, limit: Self.pageSize)
         )
         let known = Set(messages.map(\.id))
         return hits.filter { !known.contains($0.id) && !pendingRemovals.contains($0.id) }
     }
 
-    func searchTextChanged() {
-        searchTask?.cancel()
-        linked = nil
-        guard !activeQuery.isEmpty else {
-            paintFromCache()
-            refresh()
+    func cacheDidChange() {
+        guard !isSearchHost else {
+            refreshTags()
             return
         }
-        searchTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            guard let self, !Task.isCancelled, self.cacheActive || self.tag != nil else { return }
-            self.messages = self.cachedPage(limit: Self.pageSize)
-            self.reachedEnd = true
-        }
-    }
-
-    func cacheDidChange() {
         if tag != nil {
             reloadTagged(limit: max(messages.count, Self.pageSize))
             refreshTags()
             return
         }
         refreshTags()
-        guard cacheActive, activeQuery.isEmpty, !isRefreshing, account != nil else { return }
+        guard cacheActive, !isRefreshing, account != nil else { return }
         let held = Set(incoming.map(\.id))
         let cached = cachedPage(limit: max(messages.count, Self.pageSize) + incoming.count + Self.pageSize)
         guard !cached.isEmpty else { return }
@@ -545,6 +561,7 @@ final class MailboxReaderModel: ObservableObject {
                 latest: latest,
                 memberIDs: members.map(\.id),
                 isUnread: members.contains(where: \.isUnread),
+                isStarred: members.contains(where: \.isStarred),
                 count: max(unique.count, counts[key] ?? 0),
                 tags: tags.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
             )
@@ -604,6 +621,7 @@ final class MailboxReaderModel: ObservableObject {
                 self.reloadTagged(limit: max(self.messages.count, Self.pageSize))
             }
             self.refreshTags()
+            self.onMutation?(.tagsChanged(accountID: accountID))
         }
     }
 
@@ -766,7 +784,7 @@ final class MailboxReaderModel: ObservableObject {
     /// Loads cached mail down to `date`, so an older linked message shows in place instead of after a gap.
     private func fillFromCache(through date: Date?) {
         let paged = messages.filter { $0.id != linked?.id }
-        guard let date, cacheActive, activeQuery.isEmpty, let oldest = paged.last?.date, date < oldest else { return }
+        guard let date, cacheActive, let oldest = paged.last?.date, date < oldest else { return }
         let known = Set(messages.map(\.id))
         let older = MailboxCacheStore.shared.search(
             accountID: accountID,
@@ -878,12 +896,15 @@ final class MailboxReaderModel: ObservableObject {
 
     private func setRead(_ read: Bool, id: String) async {
         guard let index = messages.firstIndex(where: { $0.id == id }), messages[index].isUnread == read else { return }
+        let targetFolder = messages[index].mailbox ?? folder
         setUnreadLocally(id, unread: !read)
+        onMutation?(.readChanged(accountID: accountID, id: id, isUnread: !read))
         do {
             try await provider().modify(id: id, action: read ? .markRead : .markUnread, label: nil)
-            appState?.adjustUnseen(accountID: accountID, folder: folder, delta: read ? -1 : 1)
+            appState?.adjustUnseen(accountID: accountID, folder: targetFolder, delta: read ? -1 : 1)
         } catch {
             setUnreadLocally(id, unread: read)
+            onMutation?(.readChanged(accountID: accountID, id: id, isUnread: read))
             actionError = error.localizedDescription
         }
     }
@@ -897,6 +918,81 @@ final class MailboxReaderModel: ObservableObject {
         }
         if openMessage?.id == id {
             openMessage?.isUnread = unread
+        }
+    }
+
+    // MARK: - Starred
+
+    func isStarred(_ id: String, in row: ConversationRow) -> Bool {
+        if !showsConversation, id == selectedID, let message = messages.first(where: { $0.id == id }) {
+            return message.isStarred
+        }
+        return row.isStarred
+    }
+
+    func isStarred(_ id: String?) -> Bool {
+        guard let id else { return false }
+        let members = Set(actionIDs(for: id))
+        return messages.contains { members.contains($0.id) && $0.isStarred }
+    }
+
+    /// Stars the newest message of the conversation (or the single selected message), or removes stars from every starred member.
+    func toggleStar(id: String?) {
+        guard let id else { return }
+        if isStarred(id) {
+            let members = actionIDs(for: id)
+            Task { for member in members { await setStarred(false, id: member) } }
+        } else {
+            let single = actionIDs(for: id).count == 1 && !showsConversation && id == selectedID
+            let newest = single ? id : rows.first(where: { $0.memberIDs.contains(id) })?.latest.id ?? id
+            Task { await setStarred(true, id: newest) }
+        }
+    }
+
+    private func setStarred(_ starred: Bool, id: String) async {
+        guard let index = messages.firstIndex(where: { $0.id == id }), messages[index].isStarred != starred else { return }
+        setStarredLocally(id, starred: starred)
+        onMutation?(.starChanged(accountID: accountID, id: id, isStarred: starred))
+        do {
+            try await provider().modify(id: id, action: starred ? .star : .unstar, label: nil)
+        } catch {
+            setStarredLocally(id, starred: !starred)
+            onMutation?(.starChanged(accountID: accountID, id: id, isStarred: !starred))
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func setStarredLocally(_ id: String, starred: Bool) {
+        let updateLabels: ([String]) -> [String] = { current in
+            var labels = current
+            if starred {
+                let flag = MessageLocator.parse(id).isIMAP ? "\\Flagged" : "STARRED"
+                if !labels.contains(where: { $0.caseInsensitiveCompare(flag) == .orderedSame }) {
+                    labels.append(flag)
+                }
+            } else {
+                labels.removeAll {
+                    let lower = $0.lowercased()
+                    return lower == "starred" || lower == "\\flagged" || lower == "flagged"
+                }
+            }
+            return labels
+        }
+        if let index = messages.firstIndex(where: { $0.id == id }) {
+            let current = messages[index].labels
+            messages[index].labels = updateLabels(current)
+        }
+        if var item = linked, item.id == id {
+            item.labels = updateLabels(item.labels)
+            linked = item
+        }
+        if var open = openMessage, open.id == id {
+            open.labels = updateLabels(open.labels)
+            openMessage = open
+        }
+        if var body = conversationBodies[id] {
+            body.labels = updateLabels(body.labels)
+            conversationBodies[id] = body
         }
     }
 
@@ -921,9 +1017,11 @@ final class MailboxReaderModel: ObservableObject {
     private func removeMessage(id: String, _ removal: Removal) {
         guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
         let removed = messages[index]
+        let sourceFolder = removed.mailbox ?? folder
         if linked?.id == id { linked = nil }
         pendingRemovals.insert(id)
         messages.remove(at: index)
+        onMutation?(.removed(accountID: accountID, id: id))
         let removeLabels = labelsToRemoveOnMove()
         Task { [weak self] in
             guard let self else { return }
@@ -939,7 +1037,7 @@ final class MailboxReaderModel: ObservableObject {
                     try await mail.fileMessage(id: id, folder: destination, addLabels: [], removeLabels: removeLabels)
                 }
                 if removed.isUnread {
-                    self.appState?.adjustUnseen(accountID: self.accountID, folder: self.folder, delta: -1)
+                    self.appState?.adjustUnseen(accountID: self.accountID, folder: sourceFolder, delta: -1)
                     if case .move(let destination) = removal {
                         self.appState?.adjustUnseen(accountID: self.accountID, folder: destination, delta: 1)
                     }
@@ -1101,9 +1199,6 @@ struct MailboxReaderView: View {
             }
         }
         .navigationTitle(title)
-        .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search \(title)")
-        .onSubmit(of: .search) { model.refresh() }
-        .onChange(of: model.searchText) { _, _ in model.searchTextChanged() }
         .onChange(of: appState.cacheRevision) { _, _ in model.cacheDidChange() }
         .onChange(of: appState.messageOpenRequest) { _, _ in consumeOpenRequest() }
         .onAppear {
@@ -1162,14 +1257,16 @@ struct ReaderToolbar: ToolbarContent {
 
     var body: some ToolbarContent {
         ToolbarItemGroup {
-            Button {
-                model.refresh()
-            } label: {
-                Label("Get Mail", systemImage: "arrow.clockwise")
+            if !model.isSearchHost {
+                Button {
+                    model.refresh()
+                } label: {
+                    Label("Get Mail", systemImage: "arrow.clockwise")
+                }
+                .help("Check for new mail")
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(model.isRefreshing)
             }
-            .help("Check for new mail")
-            .keyboardShortcut("r", modifiers: .command)
-            .disabled(model.isRefreshing)
 
             Button {
                 model.remove(id: model.selectedID, .archive)
@@ -1200,6 +1297,20 @@ struct ReaderToolbar: ToolbarContent {
             }
             .help(model.isUnread(model.selectedID) ? "Mark as Read" : "Mark as Unread")
             .keyboardShortcut("u", modifiers: [.shift, .command])
+            .disabled(model.selectedSummary == nil)
+
+            Button {
+                model.toggleStar(id: model.selectedID)
+            } label: {
+                if model.isStarred(model.selectedID) {
+                    Label("Remove Star", systemImage: "star.fill")
+                        .foregroundStyle(.yellow)
+                } else {
+                    Label("Star", systemImage: "star")
+                }
+            }
+            .help(model.isStarred(model.selectedID) ? "Remove Star" : "Star")
+            .keyboardShortcut("l", modifiers: [.shift, .command])
             .disabled(model.selectedSummary == nil)
 
             Menu {
@@ -1309,6 +1420,7 @@ private struct MessageListPane: View {
                             showsRecipients: model.showsRecipients,
                             isExpanded: model.expandedKeys.contains(row.key),
                             tagColor: model.tagColor,
+                            onToggleStar: { model.toggleStar(id: row.latest.id) },
                             toggle: { model.toggleExpanded(row) }
                         )
                         .tag(row.id as String?)
@@ -1318,7 +1430,12 @@ private struct MessageListPane: View {
                         .contextMenu { ReaderRowMenu(model: model, message: row.latest, row: row, destinations: destinations, conversation: true) }
                         if model.expandedKeys.contains(row.key) {
                             ForEach(model.children(of: row)) { child in
-                                ConversationChildRow(message: child, folder: model.folder, ownAddress: model.account?.email)
+                                ConversationChildRow(
+                                    message: child,
+                                    folder: model.folder,
+                                    ownAddress: model.account?.email,
+                                    onToggleStar: { model.toggleStar(id: child.id) }
+                                )
                                     .tag(Self.childTag(child.id) as String?)
                                     .id(Self.childTag(child.id))
                                     .contextMenu { ReaderRowMenu(model: model, message: child, row: row, destinations: destinations, conversation: false) }
@@ -1387,8 +1504,6 @@ private struct MessageListPane: View {
             } actions: {
                 Button("Try Again") { model.refresh() }
             }
-        } else if !model.searchText.trimmingCharacters(in: .whitespaces).isEmpty {
-            ContentUnavailableView.search(text: model.searchText)
         } else {
             ContentUnavailableView("No Messages", systemImage: "tray")
         }
@@ -1406,6 +1521,9 @@ struct ReaderRowMenu: View {
     var body: some View {
         Button(model.isUnread(message.id, in: row) ? "Mark as Read" : "Mark as Unread") {
             model.toggleRead(id: message.id)
+        }
+        Button(model.isStarred(message.id, in: row) ? "Remove Star" : "Star") {
+            model.toggleStar(id: message.id)
         }
         Button("Copy Link") { model.copyLink(id: message.id) }
         Menu(conversation && row.count > 1 ? "Tag Conversation" : "Tag") {
@@ -1436,7 +1554,10 @@ struct MessageRow: View {
     let isExpanded: Bool
     let tagColor: (String) -> TagColor?
     var accountLabel: String?
+    var folderLabel: String? = nil
+    var onToggleStar: (() -> Void)? = nil
     let toggle: () -> Void
+    @State private var isHovered = false
 
     private var message: MailSummary { row.latest }
 
@@ -1447,11 +1568,25 @@ struct MessageRow: View {
                 .frame(width: 8, height: 8)
                 .padding(.top, 5)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline) {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text(correspondent)
                         .fontWeight(row.isUnread ? .semibold : .regular)
                         .lineLimit(1)
                     Spacer(minLength: 6)
+                    if let onToggleStar {
+                        Button(action: onToggleStar) {
+                            Image(systemName: row.isStarred ? "star.fill" : "star")
+                                .font(.caption)
+                                .foregroundStyle(row.isStarred ? .yellow : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .opacity(row.isStarred || isHovered ? 1 : 0)
+                        .help(row.isStarred ? "Remove Star" : "Star")
+                    } else if row.isStarred {
+                        Image(systemName: "star.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.yellow)
+                    }
                     Text(MailDisplayFormat.listDate(message.date))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1471,7 +1606,7 @@ struct MessageRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
-                if accountLabel != nil || !row.tags.isEmpty {
+                if accountLabel != nil || folderLabel != nil || !row.tags.isEmpty {
                     HStack(spacing: 6) {
                         if !row.tags.isEmpty {
                             TagChips(names: row.tags, color: tagColor)
@@ -1485,12 +1620,19 @@ struct MessageRow: View {
                                 .truncationMode(.middle)
                                 .frame(maxWidth: 120, alignment: .leading)
                         }
+                        if let folderLabel {
+                            Text(folderLabel)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                     .padding(.top, 1)
                 }
             }
         }
         .padding(.vertical, 3)
+        .onHover { isHovered = $0 }
     }
 
     private var countBadge: some View {
@@ -1532,6 +1674,8 @@ struct ConversationChildRow: View {
     let message: MailSummary
     let folder: String
     let ownAddress: String?
+    var onToggleStar: (() -> Void)? = nil
+    @State private var isHovered = false
 
     var body: some View {
         let sender = MailDisplayFormat.address(message.from)
@@ -1550,6 +1694,19 @@ struct ConversationChildRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 6)
+            if let onToggleStar {
+                Button(action: onToggleStar) {
+                    Image(systemName: message.isStarred ? "star.fill" : "star")
+                        .font(.caption2)
+                        .foregroundStyle(message.isStarred ? .yellow : .secondary)
+                }
+                .buttonStyle(.plain)
+                .opacity(message.isStarred || isHovered ? 1 : 0)
+            } else if message.isStarred {
+                Image(systemName: "star.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.yellow)
+            }
             Text(MailDisplayFormat.listDate(message.date))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -1557,17 +1714,221 @@ struct ConversationChildRow: View {
         .font(.callout)
         .padding(.leading, 22)
         .padding(.vertical, 1)
+        .onHover { isHovered = $0 }
+    }
+}
+
+@MainActor
+final class MessageFindController: ObservableObject {
+    @Published var isPresented = false
+    @Published var query = ""
+    @Published var matchCase = false
+    @Published var matchCount = 0
+    @Published var currentMatch = 0
+    @Published var stepToken = 0
+    @Published var focusToken = 0
+    private(set) var stepForward = true
+    private var countsByMessage: [String: Int] = [:]
+
+    func open() {
+        isPresented = true
+        focusToken += 1
+    }
+
+    func close() {
+        isPresented = false
+        query = ""
+        matchCount = 0
+        currentMatch = 0
+        countsByMessage = [:]
+    }
+
+    func next() {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        stepForward = true
+        stepToken += 1
+    }
+
+    func previous() {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        stepForward = false
+        stepToken += 1
+    }
+
+    func reportSingle(total: Int, current: Int) {
+        matchCount = total
+        currentMatch = current
+    }
+
+    func reportStacked(messageID: String, total: Int) {
+        countsByMessage[messageID] = total
+        matchCount = countsByMessage.values.reduce(0, +)
+        currentMatch = matchCount > 0 ? 1 : 0
+    }
+
+    func resetCounts() {
+        matchCount = 0
+        currentMatch = 0
+        countsByMessage = [:]
+    }
+}
+
+private struct InMessageFindBar: View {
+    @ObservedObject var controller: MessageFindController
+    let stacked: Bool
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("Find in message…", text: $controller.query)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .focused($isFocused)
+                    .onSubmit { controller.next() }
+                    .onExitCommand { controller.close() }
+                if !controller.query.isEmpty {
+                    Text(statusText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(controller.matchCount == 0 ? .orange : .secondary)
+                    Button {
+                        controller.query = ""
+                        controller.resetCounts()
+                        isFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.14), lineWidth: 1))
+            .frame(maxWidth: 320)
+
+            Button {
+                controller.matchCase.toggle()
+            } label: {
+                Text("Aa")
+                    .font(.caption.weight(controller.matchCase ? .semibold : .regular))
+                    .foregroundStyle(controller.matchCase ? .white : .primary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        controller.matchCase ? Color.accentColor : Color.secondary.opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 5)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help(controller.matchCase ? "Matching case (click to ignore case)" : "Match case")
+
+            if !stacked {
+                HStack(spacing: 2) {
+                    Button {
+                        controller.previous()
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(controller.matchCount == 0)
+                    .keyboardShortcut("g", modifiers: [.shift, .command])
+                    .help("Previous match (⇧⌘G)")
+
+                    Button {
+                        controller.next()
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(controller.matchCount == 0)
+                    .keyboardShortcut("g", modifiers: .command)
+                    .help("Next match (⌘G)")
+                }
+            }
+
+            Spacer()
+
+            Button("Done") {
+                controller.close()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .keyboardShortcut(.escape, modifiers: [])
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .onAppear { focusField() }
+        .onChange(of: controller.focusToken) { _, _ in focusField() }
+    }
+
+    private var statusText: String {
+        if controller.matchCount == 0 { return "No matches" }
+        if stacked { return "\(controller.matchCount) match\(controller.matchCount == 1 ? "" : "es")" }
+        return "\(controller.currentMatch) of \(controller.matchCount)"
+    }
+
+    private func focusField() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+            isFocused = true
+        }
     }
 }
 
 struct MessageReadingPane: View {
+    @EnvironmentObject private var appState: AppState
     @ObservedObject var model: MailboxReaderModel
+    @StateObject private var findController = MessageFindController()
+
+    private var hasMessageContent: Bool {
+        (model.showsConversation && model.conversation.count > 1) || model.openMessage != nil
+    }
+
+    private var isStacked: Bool {
+        model.showsConversation && model.conversation.count > 1
+    }
 
     var body: some View {
-        if model.showsConversation, model.conversation.count > 1 {
-            StackedConversationView(model: model)
+        VStack(spacing: 0) {
+            if findController.isPresented && hasMessageContent {
+                InMessageFindBar(controller: findController, stacked: isStacked)
+                Divider()
+            }
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(MessageReadingPaneMarker())
+        .onChange(of: appState.inMessageFindRequest) { _, _ in
+            if hasMessageContent {
+                findController.open()
+            }
+        }
+        .onChange(of: model.selectedID) { _, _ in
+            findController.resetCounts()
+        }
+        .onChange(of: findController.query) { _, newValue in
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                findController.resetCounts()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if isStacked {
+            StackedConversationView(model: model, findController: findController)
         } else if let message = model.openMessage {
-            MessageDetail(message: message, model: model)
+            MessageDetail(message: message, model: model, findController: findController)
                 .opacity(model.isLoadingSlowly ? 0.35 : 1)
                 .overlay {
                     if model.isLoadingSlowly {
@@ -1589,6 +1950,7 @@ struct MessageReadingPane: View {
 /// Apple Mail–style conversation: every message on its own sheet, newest at the top, in one scroll.
 private struct StackedConversationView: View {
     @ObservedObject var model: MailboxReaderModel
+    @ObservedObject var findController: MessageFindController
     @State private var showsAll = false
 
     private static let initialCount = 10
@@ -1602,7 +1964,7 @@ private struct StackedConversationView: View {
                     ForEach(shown) { summary in
                         Group {
                             if let message = model.conversationBodies[summary.id] {
-                                MessageDetail(message: message, model: model, stacked: true)
+                                MessageDetail(message: message, model: model, findController: findController, stacked: true)
                             } else {
                                 loadingSheet(summary)
                             }
@@ -1675,6 +2037,7 @@ private struct StackedConversationView: View {
 private struct MessageDetail: View {
     let message: MailMessage
     @ObservedObject var model: MailboxReaderModel
+    @ObservedObject var findController: MessageFindController
     /// One sheet in the conversation view: the subject moves under the sender and the body grows to fit instead of scrolling.
     var stacked = false
     @State private var linkCopied = false
@@ -1683,6 +2046,7 @@ private struct MessageDetail: View {
 
     var body: some View {
         let allowRemote = model.allowsRemoteContent(for: message)
+        let activeFindQuery = findController.isPresented ? findController.query : ""
         VStack(spacing: 0) {
             header
                 .padding(stacked ? 14 : 16)
@@ -1695,7 +2059,14 @@ private struct MessageDetail: View {
                 MailHTMLView(
                     html: MailBodyDocument.html(for: message, allowRemoteContent: allowRemote, hidingQuotes: !showsQuoted),
                     allowRemoteContent: allowRemote,
-                    onContentHeight: { bodyHeight = max($0, 40) }
+                    onContentHeight: { bodyHeight = max($0, 40) },
+                    findQuery: activeFindQuery,
+                    findMatchCase: findController.matchCase,
+                    findStepToken: findController.stepToken,
+                    findStepForward: findController.stepForward,
+                    onFindResult: { total, _ in
+                        findController.reportStacked(messageID: message.id, total: total)
+                    }
                 )
                 .frame(height: bodyHeight)
                 if quoted {
@@ -1704,7 +2075,14 @@ private struct MessageDetail: View {
             } else {
                 MailHTMLView(
                     html: MailBodyDocument.html(for: message, allowRemoteContent: allowRemote),
-                    allowRemoteContent: allowRemote
+                    allowRemoteContent: allowRemote,
+                    findQuery: activeFindQuery,
+                    findMatchCase: findController.matchCase,
+                    findStepToken: findController.stepToken,
+                    findStepForward: findController.stepForward,
+                    onFindResult: { total, current in
+                        findController.reportSingle(total: total, current: current)
+                    }
                 )
             }
             if !message.attachments.isEmpty {
