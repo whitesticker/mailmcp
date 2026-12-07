@@ -23,7 +23,8 @@ This file documents the project's development workflow, testing strategy, and sa
    - For new UI flows, build a standalone native SwiftUI preview window backed by mock data (zero access to real vaults or accounts) so the user can interact with and refine the UI before backend wiring.
    - For layout bugs (truncation, clipping, overflow, narrow widths, toolbars), use the offscreen hosted XCTest approach documented in `.cursor/skills/swiftui-layout-probe/SKILL.md`. Delete temporary probe files and revert temporary `project.pbxproj` edits before committing.
 
-3. **Layer 3 — Fresh build manual testing (replacing `/Applications/MailMCP.app`)**
+3. **Layer 3 — Fresh build manual testing (always replacing `/Applications/MailMCP.app`)**
+   - **Always replace `/Applications/MailMCP.app` before live testing** — never run live/manual/stress tests against a build inside `.derived/` or an older installed copy. Always build Release, replace `/Applications/MailMCP.app`, launch it, and then test.
    - **Never kill or relaunch a running `MailMCP.app` without user confirmation** — it may be actively syncing mailboxes.
    - When the user approves testing a fresh build:
      1. Build Release (`xcodebuild -project MailMCP.xcodeproj -scheme MailMCP -configuration Release -derivedDataPath .derived CODE_SIGN_IDENTITY="-"`).
