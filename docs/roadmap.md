@@ -74,7 +74,7 @@ The socket accepts many agents, and each agent can have many tool calls in fligh
 - Nothing limits how many server calls are in flight. Two agents each firing parallel writes or syncs means unbounded IMAP logins and Gmail requests until the server starts failing them.
 - File, trash, and send from two agents on the same mailbox are not ordered.
 
-- [ ] **Move tool work off the main actor.** Keep vault and UI updates on the main actor. Run search, fetch, and file on a mail executor so a busy agent does not stall the window or the other agent.
+- [x] **Move tool work off the main actor.** Keep vault and UI updates on the main actor. Run search, fetch, and file off the main actor with isolated SQLite reader lanes and coalesced MCP activity updates so busy agents do not stall the window or each other.
 - [ ] **One mail client per account**, shared by the reader, sync, and every agent. One token refresh at a time; other callers wait for that result instead of refreshing again.
 - [ ] **Lanes per account.** A short server call (`get_message` on an unstored body) is not stuck behind a body sync or another agent's filing. Cap in-flight server calls per account (IMAP connections and Gmail requests) and queue the rest. The reader and a single-message read go first.
 - [ ] **Say when an account is busy.** A tool that is waiting returns quickly with a clear "account busy, retry" or waits with a bounded timeout, instead of hanging until the server drops the connection. Tool history keeps which agent was waiting.
