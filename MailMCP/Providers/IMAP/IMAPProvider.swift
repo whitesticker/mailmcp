@@ -750,56 +750,50 @@ struct IMAPProvider: MailProviding, MailMirrorSource {
 
     private func gmailRawUIDs(query: String, mailbox: String?, limit: Int, oldestFirst: Bool = true) async throws -> [String] {
         let settings = self.settings
-        let accountID = account.id
-        return try await Task.detached {
-            let gate = IMAPAccountGate.lock(for: accountID)
-            gate.lock()
-            defer { gate.unlock() }
-            let client = IMAPClient(settings: settings)
-            try client.connect()
-            defer { client.disconnect() }
-            let name = try client.resolveMailbox(mailbox)
-            try client.select(name)
-            return try client.search(query: query, limit: limit, oldestFirst: oldestFirst)
-        }.value
+        let gate = IMAPAccountGate.gate(for: account.id)
+        return try await gate.withPermit {
+            try await MailMirror.runBlocking(nil) {
+                let client = IMAPClient(settings: settings)
+                try client.connect()
+                defer { client.disconnect() }
+                let name = try client.resolveMailbox(mailbox)
+                try client.select(name)
+                return try client.search(query: query, limit: limit, oldestFirst: oldestFirst)
+            }
+        }
     }
 
     private func gmailRawFile(query: String, destination: String, mailbox: String?, limit: Int?) async throws -> Int {
         let settings = self.settings
-        let accountID = account.id
+        let gate = IMAPAccountGate.gate(for: account.id)
         let cap = limit ?? Int.max
-        return try await Task.detached {
-            let gate = IMAPAccountGate.lock(for: accountID)
-            gate.lock()
-            defer { gate.unlock() }
-            let client = IMAPClient(settings: settings)
-            try client.connect()
-            defer { client.disconnect() }
-            try client.createMailboxPath(destination)
-            let name = try client.resolveMailbox(mailbox ?? "all")
-            try client.select(name)
-            let uids = try client.search(query: query, limit: max(cap, 1), oldestFirst: true)
-            guard !uids.isEmpty else { return 0 }
-            if name.localizedCaseInsensitiveContains("all mail")
-                || destination.caseInsensitiveCompare("INBOX") == .orderedSame {
-                try client.copy(uids: uids, to: destination)
-            } else {
-                for uid in uids {
-                    try client.move(uid: uid, to: destination)
+        return try await gate.withPermit {
+            try await MailMirror.runBlocking(nil) {
+                let client = IMAPClient(settings: settings)
+                try client.connect()
+                defer { client.disconnect() }
+                try client.createMailboxPath(destination)
+                let name = try client.resolveMailbox(mailbox ?? "all")
+                try client.select(name)
+                let uids = try client.search(query: query, limit: max(cap, 1), oldestFirst: true)
+                guard !uids.isEmpty else { return 0 }
+                if name.localizedCaseInsensitiveContains("all mail")
+                    || destination.caseInsensitiveCompare("INBOX") == .orderedSame {
+                    try client.copy(uids: uids, to: destination)
+                } else {
+                    for uid in uids {
+                        try client.move(uid: uid, to: destination)
+                    }
                 }
+                return uids.count
             }
-            return uids.count
-        }.value
+        }
     }
 
     private func withServer<T: Sendable>(_ work: @escaping @Sendable (IMAPServer) async throws -> T) async throws -> T {
         let settings = self.settings
-        let accountID = account.id
-        let task = Task.detached { () -> T in
-            try Task.checkCancellation()
-            let gate = IMAPAccountGate.lock(for: accountID)
-            gate.lock()
-            defer { gate.unlock() }
+        let gate = IMAPAccountGate.gate(for: account.id)
+        return try await gate.withPermit {
             var lastError: Error = MailMCPError.network("IMAP connect failed")
             for attempt in 1...3 {
                 try Task.checkCancellation()
@@ -818,6 +812,9 @@ struct IMAPProvider: MailProviding, MailMirrorSource {
                 } catch {
                     lastError = error
                     try? await server.disconnect()
+                    if Task.isCancelled || error is CancellationError {
+                        throw CancellationError()
+                    }
                     if attempt == 3 || !Self.isRetryable(error) {
                         throw MailMCPError.explainingConnection(error, host: settings.imapHost, port: settings.imapPort)
                     }
@@ -825,11 +822,6 @@ struct IMAPProvider: MailProviding, MailMirrorSource {
                 }
             }
             throw MailMCPError.explainingConnection(lastError, host: settings.imapHost, port: settings.imapPort)
-        }
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
         }
     }
 
@@ -1088,13 +1080,13 @@ struct IMAPProvider: MailProviding, MailMirrorSource {
 
 enum IMAPAccountGate {
     private static let tableLock = NSLock()
-    private static var gates: [UUID: NSLock] = [:]
+    private static var gates: [UUID: MailConcurrencyGate] = [:]
 
-    static func lock(for accountID: UUID) -> NSLock {
+    static func gate(for accountID: UUID) -> MailConcurrencyGate {
         tableLock.lock()
         defer { tableLock.unlock() }
         if let existing = gates[accountID] { return existing }
-        let created = NSLock()
+        let created = MailConcurrencyGate(limit: 1)
         gates[accountID] = created
         return created
     }

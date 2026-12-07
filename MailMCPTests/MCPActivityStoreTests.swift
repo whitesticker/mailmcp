@@ -471,4 +471,124 @@ final class MCPActivityStoreTests: XCTestCase {
         let none = store.contentsAbove(accountID: accountID, level: .text, limit: 10, excluding: [key1, key2])
         XCTAssertTrue(none.isEmpty)
     }
+
+    func testMailConcurrencyGateCancelsWaiterWithoutLeakingPermit() async throws {
+        let gate = MailConcurrencyGate(limit: 1)
+        let holderStarted = expectation(description: "holder acquired permit")
+        let releaseHolder = DispatchSemaphore(value: 0)
+
+        let holder = Task {
+            try await gate.withPermit {
+                holderStarted.fulfill()
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().async {
+                        releaseHolder.wait()
+                        continuation.resume()
+                    }
+                }
+            }
+        }
+        await fulfillment(of: [holderStarted], timeout: 2.0)
+
+        // Start a waiter and cancel it while the holder still owns the only permit.
+        let waiter = Task {
+            try await gate.withPermit {
+                "should-not-run"
+            }
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        waiter.cancel()
+
+        do {
+            _ = try await waiter.value
+            XCTFail("Expected cancelled waiter to throw CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        // Release holder and verify the gate still grants its permit cleanly.
+        releaseHolder.signal()
+        try await holder.value
+        let nextValue = try await gate.withPermit { "acquired-after-cancel" }
+        XCTAssertEqual(nextValue, "acquired-after-cancel")
+    }
+
+    func testMailMirrorRunBlockingPreservesReadLaneAndCancelsContext() async throws {
+        let cacheDir = tempDir.appendingPathComponent("blocking-lane-cache", isDirectory: true)
+        let store = MailboxCacheStore(directoryURL: cacheDir)
+        defer { store.close() }
+        let account = MailAccount(
+            id: UUID(),
+            provider: .imap,
+            email: "alice@example.com",
+            displayName: "Work",
+            oauth: nil,
+            imap: nil
+        )
+        let context = MirrorContext(account: account, level: .text, store: store, bandwidthCapBytes: 1_000_000)
+
+        let observedIsBackground = try await MailboxCacheStore.$currentReadLane.withValue(.background) {
+            try await MailMirror.runBlocking(context) {
+                MailboxCacheStore.currentReadLane == .background
+            }
+        }
+        XCTAssertTrue(observedIsBackground)
+
+        let started = expectation(description: "blocking work started")
+        let release = DispatchSemaphore(value: 0)
+        let cancellableTask = Task {
+            try await MailMirror.runBlocking(context) {
+                started.fulfill()
+                release.wait()
+                return context.isCancelled
+            }
+        }
+        await fulfillment(of: [started], timeout: 2.0)
+        cancellableTask.cancel()
+        release.signal()
+        let sawCancelled = try await cancellableTask.value
+        XCTAssertTrue(sawCancelled)
+        XCTAssertTrue(context.isCancelled)
+    }
+
+    func testMCPSocketWriterHandlesLargePayloadAndCloseSafety() throws {
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let writerFD = fds[0]
+        let readerFD = fds[1]
+        defer { Darwin.close(readerFD) }
+
+        var nosig: Int32 = 1
+        setsockopt(writerFD, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
+        let writer = MCPSocketWriter(fd: writerFD)
+
+        // 512 KB exceeds macOS default Unix domain socket buffer, forcing multiple write syscalls.
+        let payload = Data((0..<(512 * 1024)).map { UInt8($0 & 0xFF) })
+        let readDone = expectation(description: "reader consumed full payload")
+        var received = Data()
+        DispatchQueue.global(qos: .userInitiated).async {
+            var buf = [UInt8](repeating: 0, count: 8192)
+            while true {
+                let n = Darwin.read(readerFD, &buf, buf.count)
+                if n > 0 {
+                    received.append(contentsOf: buf.prefix(n))
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+            readDone.fulfill()
+        }
+
+        XCTAssertTrue(writer.write(payload))
+        writer.close()
+        wait(for: [readDone], timeout: 5.0)
+
+        XCTAssertEqual(received.count, payload.count)
+        XCTAssertEqual(received, payload)
+        // Subsequent writes and duplicate closes must be safe no-ops.
+        XCTAssertFalse(writer.write(Data("after-close".utf8)))
+        writer.close()
+    }
 }

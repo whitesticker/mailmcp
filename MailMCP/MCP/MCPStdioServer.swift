@@ -369,12 +369,15 @@ final class MCPSocketHost: @unchecked Sendable {
     func stop() {
         lock.lock()
         let fd = listenFD
+        let hadThread = thread != nil
         listenFD = -1
         lock.unlock()
         if fd >= 0 {
             Darwin.close(fd)
         }
-        unlinkSocket()
+        if fd >= 0 || hadThread {
+            unlinkSocket()
+        }
     }
 
     private func listen() {
@@ -409,6 +412,8 @@ final class MCPSocketHost: @unchecked Sendable {
             }
             var clientNosig: Int32 = 1
             setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &clientNosig, socklen_t(MemoryLayout<Int32>.size))
+            var sendTimeout = timeval(tv_sec: 10, tv_usec: 0)
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
             DispatchQueue.global(qos: .userInitiated).async {
                 self.serve(client)
             }
@@ -429,11 +434,9 @@ final class MCPSocketHost: @unchecked Sendable {
             session.detectedLauncher = detected
             session.name = detected
         }
+        let socketWriter = MCPSocketWriter(fd: fd)
         let writeToClient: (Data) -> Void = { data in
-            data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                _ = Darwin.write(fd, base, data.count)
-            }
+            socketWriter.write(data)
         }
         let inflight = MCPInflight(write: writeToClient)
         lock.lock()
@@ -451,7 +454,7 @@ final class MCPSocketHost: @unchecked Sendable {
             clients[session.id] = nil
             lock.unlock()
             inflight.cancelAll()
-            Darwin.close(fd)
+            socketWriter.close()
             Task { @MainActor in
                 MCPActivityStore.shared.agentDidDisconnect(id: session.id)
             }
@@ -474,6 +477,66 @@ final class MCPSocketHost: @unchecked Sendable {
 
     private func unlinkSocket() {
         unlink(Paths.mcpSocket.path)
+    }
+}
+
+/// Serializes full-buffer socket writes with `close()` so large JSON-RPC replies never truncate on short
+/// writes and background tasks can never write to a closed/reused file descriptor.
+final class MCPSocketWriter: @unchecked Sendable {
+    private let writeLock = NSLock()
+    private let stateLock = NSLock()
+    private var fd: Int32
+    private var closing = false
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    @discardableResult
+    func write(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return true }
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        stateLock.lock()
+        let targetFD = closing ? -1 : fd
+        stateLock.unlock()
+        guard targetFD >= 0 else { return false }
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var offset = 0
+            let total = raw.count
+            while offset < total {
+                let written = Darwin.write(targetFD, base.advanced(by: offset), total - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if written == 0 { return false }
+                offset += written
+            }
+            return true
+        }
+    }
+
+    func close() {
+        stateLock.lock()
+        let alreadyClosing = closing
+        let current = fd
+        closing = true
+        stateLock.unlock()
+        guard !alreadyClosing else { return }
+        if current >= 0 {
+            _ = Darwin.shutdown(current, SHUT_RDWR)
+        }
+        writeLock.lock()
+        stateLock.lock()
+        let toClose = fd
+        fd = -1
+        stateLock.unlock()
+        if toClose >= 0 {
+            Darwin.close(toClose)
+        }
+        writeLock.unlock()
     }
 }
 

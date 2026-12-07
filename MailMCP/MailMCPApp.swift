@@ -76,12 +76,19 @@ private struct SettingsCommands: Commands {
 }
 
 final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
+    private static var isRunningTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         AttachmentFiles.removeLeftovers()
         MainActor.assumeIsolated {
             KeychainWrap.purgeKnownItems(vaultIDs: AppState.shared.registry.vaults.map(\.id))
         }
-        MCPSocketHost.shared.start()
+        if !Self.isRunningTests {
+            MCPSocketHost.shared.start()
+        }
         DispatchQueue.main.async {
             Self.closeExtraMainWindows()
             WindowMorphController.applyInitialSize(isUnlocked: AppState.shared.isUnlocked)
@@ -104,7 +111,9 @@ final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        MCPSocketHost.shared.stop()
+        if !Self.isRunningTests {
+            MCPSocketHost.shared.stop()
+        }
         MainActor.assumeIsolated {
             MCPActivityStore.shared.flushPendingSaveSync()
         }

@@ -29,37 +29,52 @@ enum MailDeadline {
 actor MailConcurrencyGate {
     private let limit: Int
     private var running = 0
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
 
     init(limit: Int) {
         self.limit = max(1, limit)
     }
 
     func withPermit<T: Sendable>(_ work: @Sendable () async throws -> T) async throws -> T {
-        await acquire()
-        do {
-            let value = try await work()
-            release()
-            return value
-        } catch {
-            release()
-            throw error
-        }
+        try await acquire()
+        defer { release() }
+        return try await work()
     }
 
-    private func acquire() async {
+    private func acquire() async throws {
+        try Task.checkCancellation()
         if running < limit {
             running += 1
             return
         }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if running < limit {
+                    running += 1
+                    continuation.resume()
+                    return
+                }
+                waiters.append((id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
         }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
     }
 
     private func release() {
         if !waiters.isEmpty {
-            waiters.removeFirst().resume()
+            waiters.removeFirst().continuation.resume()
             return
         }
         running = max(0, running - 1)

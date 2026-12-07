@@ -78,14 +78,35 @@ final class MirrorContext: @unchecked Sendable {
 enum MailMirror {
     static let log = Logger(subsystem: "com.mailmcp.app", category: "sync")
 
-    /// Runs blocking socket work off the cooperative pool; cancelling the caller stops it at its next batch.
+    private static let blockingQueue = DispatchQueue(
+        label: "mailmcp.mirror.blocking",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
+    /// Runs blocking socket/file work on a dedicated GCD queue off Swift's cooperative pool;
+    /// cancelling the caller marks `context` cancelled so the next batch stops cleanly.
     static func runBlocking<T: Sendable>(_ context: MirrorContext?, _ work: @escaping @Sendable () throws -> T) async throws -> T {
-        let task = Task.detached(priority: .utility) { try work() }
+        if Task.isCancelled {
+            context?.cancel()
+            throw CancellationError()
+        }
+        let lane = MailboxCacheStore.currentReadLane
         return try await withTaskCancellationHandler {
-            try await task.value
+            try await withCheckedThrowingContinuation { continuation in
+                blockingQueue.async {
+                    if context?.isCancelled == true {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    let result: Result<T, Error> = MailboxCacheStore.$currentReadLane.withValue(lane) {
+                        Result { try work() }
+                    }
+                    continuation.resume(with: result)
+                }
+            }
         } onCancel: {
             context?.cancel()
-            task.cancel()
         }
     }
 
