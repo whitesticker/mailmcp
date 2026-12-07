@@ -1088,19 +1088,111 @@ final class MailboxCacheStore: @unchecked Sendable {
         }
     }
 
+    struct DowngradedContentItem: Sendable {
+        var contentKey: String
+        var emlPath: String
+        var emlBytes: Int
+        var previousPath: String
+        var level: EMLLevel
+    }
+
+    /// Batch-updates downgraded `.eml` rows in a single WAL transaction.
+    /// Downgrading `.full` -> `.text` only strips attachment bytes, so existing `body_text` and FTS rows stay valid
+    /// without re-parsing MIME or rewriting the FTS5 inverted index.
+    func applyDowngrades(accountID: UUID, items: [DowngradedContentItem]) {
+        guard !items.isEmpty else { return }
+        let accountKey = accountID.uuidString
+        let now = Date().timeIntervalSince1970
+
+        lock.lock()
+        guard let db else {
+            lock.unlock()
+            return
+        }
+        exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+
+        var keepBodyStmt: OpaquePointer?
+        let keepBodySQL = """
+        UPDATE contents
+        SET level = ?3, eml_path = ?4, eml_bytes = ?5, updated_at = ?6
+        WHERE account_id = ?1 AND content_key = ?2;
+        """
+        _ = sqlite3_prepare_v2(db, keepBodySQL, -1, &keepBodyStmt, nil)
+
+        var clearBodyStmt: OpaquePointer?
+        let clearBodySQL = """
+        UPDATE contents
+        SET level = ?3, eml_path = ?4, eml_bytes = ?5, body_text = '', updated_at = ?6
+        WHERE account_id = ?1 AND content_key = ?2;
+        """
+        _ = sqlite3_prepare_v2(db, clearBodySQL, -1, &clearBodyStmt, nil)
+
+        var attStmt: OpaquePointer?
+        let attSQL = "UPDATE attachments SET stored = 0 WHERE account_id = ?1 AND content_key = ?2;"
+        _ = sqlite3_prepare_v2(db, attSQL, -1, &attStmt, nil)
+
+        for item in items {
+            let targetStmt = item.level == .headers ? clearBodyStmt : keepBodyStmt
+            if let stmt = targetStmt {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                bindText(stmt, index: 1, accountKey)
+                bindText(stmt, index: 2, item.contentKey)
+                sqlite3_bind_int(stmt, 3, Int32(item.level.rawValue))
+                bindText(stmt, index: 4, item.emlPath)
+                sqlite3_bind_int64(stmt, 5, Int64(item.emlBytes))
+                sqlite3_bind_double(stmt, 6, now)
+                _ = sqlite3_step(stmt)
+            }
+            if item.level < .full, let attStmt {
+                sqlite3_reset(attStmt)
+                sqlite3_clear_bindings(attStmt)
+                bindText(attStmt, index: 1, accountKey)
+                bindText(attStmt, index: 2, item.contentKey)
+                _ = sqlite3_step(attStmt)
+            }
+            if item.level == .headers {
+                for messageID in rowIDsLocked(accountID: accountKey, contentKey: item.contentKey, on: db) {
+                    refreshFTSLocked(accountID: accountKey, messageID: messageID, on: db)
+                }
+            }
+        }
+
+        if let keepBodyStmt { sqlite3_finalize(keepBodyStmt) }
+        if let clearBodyStmt { sqlite3_finalize(clearBodyStmt) }
+        if let attStmt { sqlite3_finalize(attStmt) }
+
+        exec("COMMIT;", on: db)
+        lock.unlock()
+
+        for item in items where !item.previousPath.isEmpty && item.previousPath != item.emlPath {
+            emlStore.delete(item.previousPath)
+        }
+        notifyChange()
+    }
+
     /// Stored messages above `level` that weren't opened, for re-storing at the lower level.
-    func contentsAbove(accountID: UUID, level: EMLLevel, limit: Int) -> [(contentKey: String, path: String)] {
+    func contentsAbove(
+        accountID: UUID,
+        level: EMLLevel,
+        limit: Int,
+        excluding: Set<String> = []
+    ) -> [(contentKey: String, path: String)] {
         read([]) { db in
+            let fetchLimit = max(limit, 1) + excluding.count
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, "SELECT content_key, eml_path FROM contents WHERE account_id = ?1 AND level > ?2 AND pinned = 0 AND removed_at IS NULL LIMIT ?3;", -1, &stmt, nil) == SQLITE_OK,
                   let stmt else { return [] }
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, index: 1, accountID.uuidString)
             sqlite3_bind_int(stmt, 2, Int32(level.rawValue))
-            sqlite3_bind_int(stmt, 3, Int32(max(limit, 1)))
+            sqlite3_bind_int(stmt, 3, Int32(fetchLimit))
             var rows: [(String, String)] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
-                rows.append((columnText(stmt, 0) ?? "", columnText(stmt, 1) ?? ""))
+                let key = columnText(stmt, 0) ?? ""
+                if excluding.contains(key) { continue }
+                rows.append((key, columnText(stmt, 1) ?? ""))
+                if rows.count >= max(limit, 1) { break }
             }
             return rows
         }

@@ -23,8 +23,9 @@ actor MailboxSyncCoordinator {
         let effectivePolicy = policy.effective(for: account)
         guard effectivePolicy.cacheActive, inflightSyncs[account.id] == nil else { return }
 
-        let previous = store.accountWatermark(accountID: account.id)
-        let contentPending = store.hasPendingContent(accountID: account.id, level: effectivePolicy.scope.level)
+        let (previous, contentPending) = MailboxCacheStore.$currentReadLane.withValue(.background) {
+            (store.accountWatermark(accountID: account.id), store.hasPendingContent(accountID: account.id, level: effectivePolicy.scope.level))
+        }
         if let lastSynced = previous.lastSyncedAt, Date().timeIntervalSince(lastSynced) < Self.fullPassInterval,
            !contentPending,
            let current = try? await provider.fetchWatermark(),
@@ -98,14 +99,16 @@ actor MailboxSyncCoordinator {
             }
         }
         let task = Task.detached(priority: .utility) { [weak self] in
-            await Self.performSync(
-                account: account,
-                provider: provider,
-                policy: effectivePolicy,
-                store: store,
-                knownWatermark: watermark,
-                notifyUI: notifyUI
-            )
+            await MailboxCacheStore.$currentReadLane.withValue(.background) {
+                await Self.performSync(
+                    account: account,
+                    provider: provider,
+                    policy: effectivePolicy,
+                    store: store,
+                    knownWatermark: watermark,
+                    notifyUI: notifyUI
+                )
+            }
             await self?.finishSync(accountID: account.id, notifyUI: notifyUI)
         }
         inflightSyncs[account.id] = task
@@ -130,14 +133,16 @@ actor MailboxSyncCoordinator {
             }
         }
         let task = Task.detached(priority: .userInitiated) { [weak self] in
-            await Self.performSync(
-                account: account,
-                provider: provider,
-                policy: effectivePolicy,
-                store: store,
-                knownWatermark: nil,
-                notifyUI: notifyUI
-            )
+            await MailboxCacheStore.$currentReadLane.withValue(.background) {
+                await Self.performSync(
+                    account: account,
+                    provider: provider,
+                    policy: effectivePolicy,
+                    store: store,
+                    knownWatermark: nil,
+                    notifyUI: notifyUI
+                )
+            }
             await self?.finishSync(accountID: account.id, notifyUI: notifyUI)
         }
         inflightSyncs[account.id] = task

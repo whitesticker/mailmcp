@@ -346,4 +346,129 @@ final class MCPActivityStoreTests: XCTestCase {
         XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
         XCTAssertEqual(failures, 0)
     }
+
+    func testBatchedDowngradeFullToTextAndHeadersPreservesAndClearsIndex() throws {
+        let cacheDir = tempDir.appendingPathComponent("downgrade-cache", isDirectory: true)
+        let store = MailboxCacheStore(directoryURL: cacheDir)
+        defer { store.close() }
+
+        let accountID = UUID()
+        let account = MailAccount(
+            id: accountID,
+            provider: .imap,
+            email: "alice@example.com",
+            displayName: "Work",
+            oauth: nil,
+            imap: nil
+        )
+        let padding = String(repeating: "summary text ", count: 30)
+        let rawWithAttachment = Data(
+            """
+            From: bob@example.com
+            To: alice@example.com
+            Subject: Quarterly report
+            Date: Thu, 01 Jan 2026 00:00:00 +0000
+            Message-ID: <rep1@example.com>
+            MIME-Version: 1.0
+            Content-Type: multipart/mixed; boundary="b1"
+
+            --b1
+            Content-Type: text/plain; charset=utf-8
+
+            \(padding)UniqueBodyTokenAlpha inside report body.
+            --b1
+            Content-Type: application/pdf; name="report.pdf"
+            Content-Disposition: attachment; filename="report.pdf"
+            Content-Transfer-Encoding: base64
+
+            JVBERi0xLjQK
+            --b1--
+            """.replacingOccurrences(of: "\n", with: "\r\n").utf8
+        )
+        let summary = MailSummary(
+            id: "imap|INBOX|100",
+            accountID: accountID,
+            accountEmail: "alice@example.com",
+            threadID: "<rep1@example.com>",
+            from: "bob@example.com",
+            to: ["alice@example.com"],
+            subject: "Quarterly report",
+            date: Date(timeIntervalSince1970: 1_767_225_600),
+            snippet: "",
+            isUnread: false,
+            labels: [],
+            mailbox: "INBOX",
+            mailboxKind: "inbox",
+            rfcMessageID: "<rep1@example.com>"
+        )
+        let contentKey = MailboxCacheStore.contentKey(rfcMessageID: summary.rfcMessageID, fallback: summary.id)
+        let pinnedKey = "id:pinned-1"
+        store.saveSummaries([summary])
+        XCTAssertTrue(store.saveContent(accountID: accountID, contentKey: contentKey, eml: rawWithAttachment, level: .full, rawSize: rawWithAttachment.count, pinned: false))
+        XCTAssertTrue(store.saveContent(accountID: accountID, contentKey: pinnedKey, eml: rawWithAttachment, level: .full, rawSize: rawWithAttachment.count, pinned: true))
+        XCTAssertEqual(store.storedLevel(accountID: accountID, contentKey: contentKey), .full)
+        XCTAssertEqual(Set(store.contentsWithStoredAttachments(accountID: accountID).map(\.contentKey)), [contentKey, pinnedKey])
+
+        // Downgrade .full -> .text: unpinned attachment bytes stripped, body remains searchable in FTS; pinned stays .full.
+        let toTextContext = MirrorContext(account: account, level: .text, store: store, bandwidthCapBytes: 100_000_000)
+        MailMirror.downgrade(toTextContext)
+        XCTAssertEqual(store.storedLevel(accountID: accountID, contentKey: contentKey), .text)
+        XCTAssertEqual(store.storedLevel(accountID: accountID, contentKey: pinnedKey), .full)
+        XCTAssertEqual(Set(store.contentsWithStoredAttachments(accountID: accountID).map(\.contentKey)), [pinnedKey])
+        let bodyHitsAfterText = store.searchPage(
+            accountID: accountID,
+            mailboxes: nil,
+            query: try MailQuery.parse("UniqueBodyTokenAlpha"),
+            after: nil,
+            before: nil,
+            startingAfter: nil,
+            limit: 10
+        )
+        XCTAssertEqual(bodyHitsAfterText.total, 1)
+
+        // Downgrade .text -> .headers: body removed from FTS, subject still searchable; pinned stays .full.
+        let toHeadersContext = MirrorContext(account: account, level: .headers, store: store, bandwidthCapBytes: 100_000_000)
+        MailMirror.downgrade(toHeadersContext)
+        XCTAssertEqual(store.storedLevel(accountID: accountID, contentKey: contentKey), .headers)
+        XCTAssertEqual(store.storedLevel(accountID: accountID, contentKey: pinnedKey), .full)
+        let bodyHitsAfterHeaders = store.searchPage(
+            accountID: accountID,
+            mailboxes: nil,
+            query: try MailQuery.parse("UniqueBodyTokenAlpha"),
+            after: nil,
+            before: nil,
+            startingAfter: nil,
+            limit: 10
+        )
+        XCTAssertEqual(bodyHitsAfterHeaders.total, 0)
+        let subjectHitsAfterHeaders = store.searchPage(
+            accountID: accountID,
+            mailboxes: nil,
+            query: try MailQuery.parse("Quarterly"),
+            after: nil,
+            before: nil,
+            startingAfter: nil,
+            limit: 10
+        )
+        XCTAssertEqual(subjectHitsAfterHeaders.total, 1)
+    }
+
+    func testContentsAboveExcludingPreventsRetryLoop() {
+        let cacheDir = tempDir.appendingPathComponent("exclude-cache", isDirectory: true)
+        let store = MailboxCacheStore(directoryURL: cacheDir)
+        defer { store.close() }
+
+        let accountID = UUID()
+        let key1 = "id:msg-1"
+        let key2 = "id:msg-2"
+        store.saveContent(accountID: accountID, contentKey: key1, eml: Data("Subject: A\r\n\r\nBody A".utf8), level: .full)
+        store.saveContent(accountID: accountID, contentKey: key2, eml: Data("Subject: B\r\n\r\nBody B".utf8), level: .full)
+
+        let first = store.contentsAbove(accountID: accountID, level: .text, limit: 1, excluding: [])
+        XCTAssertEqual(first.count, 1)
+        let second = store.contentsAbove(accountID: accountID, level: .text, limit: 10, excluding: Set(first.map(\.contentKey)))
+        XCTAssertEqual(second.count, 1)
+        let none = store.contentsAbove(accountID: accountID, level: .text, limit: 10, excluding: [key1, key2])
+        XCTAssertTrue(none.isEmpty)
+    }
 }

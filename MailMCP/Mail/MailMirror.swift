@@ -144,20 +144,39 @@ enum MailMirror {
     /// Re-stores unopened messages above the account's level at that level, locally.
     static func downgrade(_ context: MirrorContext) {
         let store = context.store
-        while !context.isCancelled {
-            let batch = store.contentsAbove(accountID: context.account.id, level: context.level, limit: 200)
+        let accountID = context.account.id
+        var attempted = Set<String>()
+        while !context.isCancelled && !Task.isCancelled {
+            let batch = store.contentsAbove(accountID: accountID, level: context.level, limit: 50, excluding: attempted)
             guard !batch.isEmpty else { return }
+            attempted.formUnion(batch.map(\.contentKey))
+            var updates: [MailboxCacheStore.DowngradedContentItem] = []
+            updates.reserveCapacity(batch.count)
             for item in batch {
-                guard let data = store.emlStore.read(item.path) else {
-                    store.saveContent(accountID: context.account.id, contentKey: item.contentKey, eml: Data("\r\n".utf8), level: .headers)
-                    continue
+                if context.isCancelled || Task.isCancelled { break }
+                autoreleasepool {
+                    let targetLevel: EMLLevel
+                    let payload: Data
+                    if let data = store.emlStore.read(item.path) {
+                        targetLevel = context.level
+                        payload = EML.downgrade(data, to: context.level)
+                    } else {
+                        targetLevel = .headers
+                        payload = Data("\r\n".utf8)
+                    }
+                    if let written = try? store.emlStore.write(payload, accountID: accountID, contentKey: item.contentKey) {
+                        updates.append(MailboxCacheStore.DowngradedContentItem(
+                            contentKey: item.contentKey,
+                            emlPath: written.path,
+                            emlBytes: written.bytes,
+                            previousPath: item.path,
+                            level: targetLevel
+                        ))
+                    }
                 }
-                store.saveContent(
-                    accountID: context.account.id,
-                    contentKey: item.contentKey,
-                    eml: EML.downgrade(data, to: context.level),
-                    level: context.level
-                )
+            }
+            if !updates.isEmpty {
+                store.applyDowngrades(accountID: accountID, items: updates)
             }
         }
     }
