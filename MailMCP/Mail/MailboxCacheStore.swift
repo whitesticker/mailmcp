@@ -179,11 +179,39 @@ final class MailboxCacheStore: @unchecked Sendable {
     /// Kept copies of removed mail. Outside the cache folder so wiping or clearing the cache leaves them alone.
     let removedStore: EMLStore
 
+    enum ReadLane: Sendable {
+        case interactive
+        case background
+    }
+
+    /// Selects which SQLite read connection pool a task uses.
+    /// UI reads default to `.interactive` (dedicated connection) so background MCP bursts never block UI rendering.
+    @TaskLocal static var currentReadLane: ReadLane = .interactive
+
+    private final class ReaderSlot {
+        let lock = NSLock()
+        var db: OpaquePointer?
+
+        func close() {
+            lock.lock()
+            if let handle = db {
+                sqlite3_close(handle)
+                db = nil
+            }
+            lock.unlock()
+        }
+    }
+
+    private static let backgroundReaderCount = 4
+
     private let lock = NSLock()
     private var db: OpaquePointer?
-    /// Separate read-only connection so the UI never waits behind a sync write transaction (WAL lets readers run alongside the writer).
-    private let readLock = NSLock()
-    private var readDB: OpaquePointer?
+    /// Dedicated read-only connection for interactive UI reads (isolated from MCP background queries and sync writes).
+    private let uiReadSlot = ReaderSlot()
+    /// Dedicated read-only connection pool for background MCP reads/searches.
+    private let backgroundReadSlots: [ReaderSlot] = (0..<backgroundReaderCount).map { _ in ReaderSlot() }
+    private let bgRoundRobinLock = NSLock()
+    private var bgRoundRobin = 0
     private let notifyLock = NSLock()
     private var notifyPending = false
 
@@ -215,6 +243,7 @@ final class MailboxCacheStore: @unchecked Sendable {
             return
         }
         defer { sqlite3_close(handle) }
+        exec("PRAGMA busy_timeout = 5000;", on: handle)
         let pattern = "*[\u{3040}-\u{30FF}\u{3400}-\u{4DBF}\u{4E00}-\u{9FFF}\u{AC00}-\u{D7AF}\u{F900}-\u{FAFF}]*"
         let sql = """
         SELECT m.account_id, m.message_id
@@ -265,12 +294,10 @@ final class MailboxCacheStore: @unchecked Sendable {
     }
 
     func close() {
-        readLock.lock()
-        if let reader = readDB {
-            sqlite3_close(reader)
-            readDB = nil
+        uiReadSlot.close()
+        for slot in backgroundReadSlots {
+            slot.close()
         }
-        readLock.unlock()
         lock.lock()
         if let current = db {
             sqlite3_close(current)
@@ -291,31 +318,72 @@ final class MailboxCacheStore: @unchecked Sendable {
         SHA256.hash(data: Data(value.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
+    private func openReadConnection() -> OpaquePointer? {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+              let handle else {
+            if let handle { sqlite3_close(handle) }
+            return nil
+        }
+        exec("PRAGMA busy_timeout = 5000;", on: handle)
+        exec("PRAGMA cache_size = -8000;", on: handle)
+        exec("ATTACH DATABASE '\(tagsURL.path.replacingOccurrences(of: "'", with: "''"))' AS tagdb;", on: handle)
+        return handle
+    }
+
     private func openReader() {
         lock.lock()
         let ready = db != nil
         lock.unlock()
         guard ready else { return }
-        var handle: OpaquePointer?
-        guard sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
-              let handle else {
-            if let handle { sqlite3_close(handle) }
-            return
+        if let uiHandle = openReadConnection() {
+            uiReadSlot.lock.lock()
+            uiReadSlot.db = uiHandle
+            uiReadSlot.lock.unlock()
         }
-        exec("ATTACH DATABASE '\(tagsURL.path.replacingOccurrences(of: "'", with: "''"))' AS tagdb;", on: handle)
-        readLock.lock()
-        readDB = handle
-        readLock.unlock()
+        for slot in backgroundReadSlots {
+            if let bgHandle = openReadConnection() {
+                slot.lock.lock()
+                slot.db = bgHandle
+                slot.lock.unlock()
+            }
+        }
     }
 
-    /// Runs a read on the reader connection, or on the writer (under its lock) if the reader couldn't be opened.
+    /// Runs a read on the lane's read-only connection pool (interactive UI vs background MCP),
+    /// falling back to the writer connection only if readers couldn't be opened.
     private func read<T>(_ fallback: T, _ body: (OpaquePointer) -> T) -> T {
-        readLock.lock()
-        if let readDB {
-            defer { readLock.unlock() }
-            return body(readDB)
+        if Self.currentReadLane == .background {
+            bgRoundRobinLock.lock()
+            let start = bgRoundRobin
+            bgRoundRobin = (bgRoundRobin + 1) % backgroundReadSlots.count
+            bgRoundRobinLock.unlock()
+
+            for offset in 0..<backgroundReadSlots.count {
+                let slot = backgroundReadSlots[(start + offset) % backgroundReadSlots.count]
+                if slot.lock.try() {
+                    defer { slot.lock.unlock() }
+                    if let handle = slot.db {
+                        return body(handle)
+                    }
+                }
+            }
+            let fallbackSlot = backgroundReadSlots[start]
+            fallbackSlot.lock.lock()
+            if let handle = fallbackSlot.db {
+                defer { fallbackSlot.lock.unlock() }
+                return body(handle)
+            }
+            fallbackSlot.lock.unlock()
+        } else {
+            uiReadSlot.lock.lock()
+            if let handle = uiReadSlot.db {
+                defer { uiReadSlot.lock.unlock() }
+                return body(handle)
+            }
+            uiReadSlot.lock.unlock()
         }
-        readLock.unlock()
+
         lock.lock()
         defer { lock.unlock() }
         guard let db else { return fallback }
@@ -1810,35 +1878,43 @@ final class MailboxCacheStore: @unchecked Sendable {
         limit: Int
     ) -> LocalSearchPage {
         read(LocalSearchPage()) { db in
+            let pageLimit = max(limit, 1)
             for useFTS in Self.ftsAttempts(parsed) {
                 let filter = searchFilter(accountID: accountID, mailboxes: mailboxes, parsed: parsed, after: after, before: before, useFTS: useFTS)
+                var whereClauses = filter.clauses
                 var bindings = filter.bindings
                 var cursor = ""
                 if let position {
-                    cursor = "WHERE COALESCE(date_ts, 0) < ? OR (COALESCE(date_ts, 0) = ? AND rid < ?)"
+                    // Since copyKey includes IFNULL(m.date_ts, 0), every copy in a group shares the exact same date_ts.
+                    // Pre-filtering date_ts <= position.date prunes newer rows before GROUP BY while preserving ties.
+                    whereClauses.append("COALESCE(m.date_ts, 0) <= ?")
+                    bindings.append(.double(position.date))
+                    cursor = "WHERE sort_date < ? OR (sort_date = ? AND win_rid < ?)"
                     bindings += [.double(position.date), .double(position.date), .int(Int(position.rowID))]
                 }
+                // Narrow late-row-lookup: deduplicate and sort only compact keys + rowids, then fetch wide columns
+                // (`snippet`, `to_json`, `labels_json`, etc.) only for the final `pageLimit` rows.
                 let sql = """
-                WITH hits AS (
-                    SELECT m.rowid AS rid, m.message_id, m.account_email, m.thread_id, m.from_addr, m.to_json,
-                           m.subject, m.date_ts, m.snippet, m.is_unread, m.labels_json,
-                           m.mailbox, m.mailbox_kind, m.rfc_message_id,
-                           \(Self.copyKeySQL) AS copy_key, \(Self.copyRankSQL) AS copy_rank
+                WITH deduped AS (
+                    SELECT (MIN(((\(Self.copyRankSQL)) << 48) | m.rowid) & 281474976710655) AS win_rid,
+                           MAX(COALESCE(m.date_ts, 0)) AS sort_date
                     FROM messages m
                     \(filter.join)
-                    WHERE \(filter.clauses.joined(separator: " AND "))
+                    WHERE \(whereClauses.joined(separator: " AND "))
+                    GROUP BY \(Self.copyKeySQL)
                 ),
-                distinct_hits AS (
-                    SELECT *, COUNT(*) OVER () AS total FROM (
-                        SELECT *, ROW_NUMBER() OVER (PARTITION BY copy_key ORDER BY copy_rank, rid) AS copy_number FROM hits
-                    ) WHERE copy_number = 1
+                page_ids AS (
+                    SELECT win_rid, sort_date
+                    FROM deduped
+                    \(cursor)
+                    ORDER BY sort_date DESC, win_rid DESC
+                    LIMIT \(pageLimit)
                 )
-                SELECT message_id, account_email, thread_id, from_addr, to_json, subject, date_ts, snippet,
-                       is_unread, labels_json, mailbox, mailbox_kind, rfc_message_id, rid, total
-                FROM distinct_hits
-                \(cursor)
-                ORDER BY COALESCE(date_ts, 0) DESC, rid DESC
-                LIMIT \(max(limit, 1));
+                SELECT m.message_id, m.account_email, m.thread_id, m.from_addr, m.to_json, m.subject, m.date_ts, m.snippet,
+                       m.is_unread, m.labels_json, m.mailbox, m.mailbox_kind, m.rfc_message_id, m.rowid
+                FROM page_ids p
+                JOIN messages m ON m.rowid = p.win_rid
+                ORDER BY p.sort_date DESC, p.win_rid DESC;
                 """
                 var stmt: OpaquePointer?
                 guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -1853,13 +1929,14 @@ final class MailboxCacheStore: @unchecked Sendable {
                         summary: summaryLocked(stmt, accountID: accountID),
                         position: LocalPagePosition(date: sqlite3_column_double(stmt, 6), rowID: sqlite3_column_int64(stmt, 13))
                     ))
-                    page.total = Int(sqlite3_column_int64(stmt, 14))
                     status = sqlite3_step(stmt)
                 }
                 sqlite3_finalize(stmt)
                 // FTS reports a query it can't parse when stepping, not when preparing.
                 if status != SQLITE_DONE, useFTS { continue }
-                if page.hits.isEmpty {
+                if position == nil && page.hits.count < pageLimit {
+                    page.total = page.hits.count
+                } else {
                     page.total = scalarInt(
                         "SELECT COUNT(DISTINCT \(Self.copyKeySQL)) FROM messages m \(filter.join) WHERE \(filter.clauses.joined(separator: " AND "));",
                         filter.bindings,
@@ -1884,6 +1961,7 @@ final class MailboxCacheStore: @unchecked Sendable {
         limit: Int
     ) -> LocalThreadPage {
         read(LocalThreadPage()) { db in
+            let pageLimit = max(limit, 1)
             for useFTS in Self.ftsAttempts(parsed) {
                 let filter = searchFilter(accountID: accountID, mailboxes: mailboxes, parsed: parsed, after: after, before: before, useFTS: useFTS)
                 var bindings = filter.bindings
@@ -1892,11 +1970,13 @@ final class MailboxCacheStore: @unchecked Sendable {
                     cursor = "WHERE last_date < ? OR (last_date = ? AND thread_key < ?)"
                     bindings += [.double(position.date), .double(position.date), .text(position.key)]
                 }
+                // Narrow late-row-lookup: group and sort compact thread metadata first, then join `messages`
+                // only for the final `pageLimit` winning rowids.
                 let sql = """
                 WITH hits AS (
-                    SELECT m.message_id, m.account_email, m.thread_id, m.from_addr, m.to_json,
-                           m.subject, COALESCE(m.date_ts, 0) AS date_ts, m.snippet, m.is_unread, m.labels_json,
-                           m.mailbox, m.mailbox_kind, m.rfc_message_id,
+                    SELECT m.rowid AS rid,
+                           COALESCE(m.date_ts, 0) AS date_ts,
+                           m.is_unread,
                            COALESCE(
                                (SELECT r.thread_id FROM messages r
                                 WHERE r.account_id = m.account_id AND r.rfc_message_id = m.thread_id AND r.thread_id IS NOT NULL
@@ -1909,19 +1989,24 @@ final class MailboxCacheStore: @unchecked Sendable {
                     WHERE \(filter.clauses.joined(separator: " AND "))
                 ),
                 threads AS (
-                    SELECT message_id, account_email, thread_key, from_addr, to_json, subject, MAX(date_ts) AS last_date,
-                           snippet, labels_json, mailbox, mailbox_kind, rfc_message_id,
-                           COUNT(DISTINCT copy_key) AS matched, SUM(is_unread) > 0 AS has_unread
+                    SELECT rid, thread_key, MAX(date_ts) AS last_date,
+                           COUNT(DISTINCT copy_key) AS matched,
+                           SUM(is_unread) > 0 AS has_unread
                     FROM hits
                     GROUP BY thread_key
                 ),
-                counted AS (SELECT *, COUNT(*) OVER () AS total FROM threads)
-                SELECT message_id, account_email, thread_key, from_addr, to_json, subject, NULLIF(last_date, 0), snippet,
-                       has_unread, labels_json, mailbox, mailbox_kind, rfc_message_id, matched, total
-                FROM counted
-                \(cursor)
-                ORDER BY last_date DESC, thread_key DESC
-                LIMIT \(max(limit, 1));
+                page_threads AS (
+                    SELECT rid, thread_key, last_date, matched, has_unread
+                    FROM threads
+                    \(cursor)
+                    ORDER BY last_date DESC, thread_key DESC
+                    LIMIT \(pageLimit)
+                )
+                SELECT m.message_id, m.account_email, p.thread_key, m.from_addr, m.to_json, m.subject, NULLIF(p.last_date, 0), m.snippet,
+                       p.has_unread, m.labels_json, m.mailbox, m.mailbox_kind, m.rfc_message_id, p.matched
+                FROM page_threads p
+                JOIN messages m ON m.rowid = p.rid
+                ORDER BY p.last_date DESC, p.thread_key DESC;
                 """
                 var stmt: OpaquePointer?
                 guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -1940,12 +2025,13 @@ final class MailboxCacheStore: @unchecked Sendable {
                         hasUnread: newest.isUnread,
                         lastDate: newest.date?.timeIntervalSince1970 ?? 0
                     ))
-                    page.total = Int(sqlite3_column_int64(stmt, 14))
                     status = sqlite3_step(stmt)
                 }
                 sqlite3_finalize(stmt)
                 if status != SQLITE_DONE, useFTS { continue }
-                if page.threads.isEmpty, position != nil {
+                if position == nil && page.threads.count < pageLimit {
+                    page.total = page.threads.count
+                } else {
                     page.total = scalarInt(
                         """
                         SELECT COUNT(DISTINCT COALESCE(
@@ -2842,6 +2928,7 @@ final class MailboxCacheStore: @unchecked Sendable {
         chmod(databaseURL.path, 0o600)
         self.db = handle
 
+        exec("PRAGMA busy_timeout = 5000;", on: handle)
         exec("PRAGMA journal_mode = WAL;", on: handle)
         exec("PRAGMA synchronous = NORMAL;", on: handle)
         exec("PRAGMA foreign_keys = ON;", on: handle)

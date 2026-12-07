@@ -289,6 +289,40 @@ enum MailMCPTools {
         )
     ]
 
+    /// Limits heavy MCP SQLite queries so bursts queue asynchronously instead of saturating Swift's cooperative pool.
+    private static let mcpSearchGate = MailConcurrencyGate(limit: 2)
+    /// Separate permits for fast single-item MCP reads (`get_message`, `list_folders`, `list_tags`, etc.)
+    /// so they never stall behind heavy multi-account searches.
+    private static let mcpFastReadGate = MailConcurrencyGate(limit: 2)
+    /// Executes blocking SQLite / `.eml` work off Swift's fixed-size cooperative thread pool.
+    private static let mcpReadQueue = DispatchQueue(
+        label: "com.mailmcp.mcp.read",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    private static func runMCPRead<T: Sendable>(
+        gate: MailConcurrencyGate,
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        return try await gate.withPermit {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                mcpReadQueue.async {
+                    do {
+                        let value = try MailboxCacheStore.$currentReadLane.withValue(.background) {
+                            try work()
+                        }
+                        continuation.resume(returning: value)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        }
+    }
+
     static func call(name: String, arguments: [String: Any]) async throws -> String {
         let isUnlocked = await MainActor.run { AppState.shared.isUnlocked }
         guard isUnlocked else {
@@ -323,18 +357,21 @@ enum MailMCPTools {
                 let account = try state.resolveAccount(idOrEmail: accountRef)
                 return (account, MailboxFreshness.memorySnapshot(account, state: state))
             }
-            let folders = MailboxCacheStore.shared.cachedFolders(accountID: account.id)
-                .map { MailFolderCount(name: $0.name, messages: $0.messages, unseen: $0.unseen, selectable: $0.selectable, remoteID: $0.remoteID) }
-            let freshness = snapshot.withSyncedAt(accountID: account.id)
-            return try encode(FolderCensus(
-                account: account.email,
-                folderCount: folders.count,
-                note: folders.isEmpty
-                    ? "No folders are stored for this account yet. Call sync_accounts, then list again."
-                    : "From the local copy; counts are as of each folder's last sync and can overlap (Gmail All Mail includes Inbox, Sent, etc.).",
-                folders: folders,
-                freshness: freshness
-            ))
+            let census = try await runMCPRead(gate: mcpFastReadGate) {
+                let folders = MailboxCacheStore.shared.cachedFolders(accountID: account.id)
+                    .map { MailFolderCount(name: $0.name, messages: $0.messages, unseen: $0.unseen, selectable: $0.selectable, remoteID: $0.remoteID) }
+                let freshness = snapshot.withSyncedAt(accountID: account.id)
+                return FolderCensus(
+                    account: account.email,
+                    folderCount: folders.count,
+                    note: folders.isEmpty
+                        ? "No folders are stored for this account yet. Call sync_accounts, then list again."
+                        : "From the local copy; counts are as of each folder's last sync and can overlap (Gmail All Mail includes Inbox, Sent, etc.).",
+                    folders: folders,
+                    freshness: freshness
+                )
+            }
+            return try encode(census)
 
         case "probe_accounts":
             return try await probeAccounts(arguments: arguments)
@@ -353,24 +390,40 @@ enum MailMCPTools {
             let account: MailAccount? = try await MainActor.run {
                 try accountRef.map { try AppState.shared.resolveAccount(idOrEmail: $0) }
             }
-            return try encode(TagListing(
-                account: account?.email,
-                tags: MailboxCacheStore.shared.tagList(accountID: account?.id),
-                note: "Counts are of stored messages and of whole conversations. Find tagged mail with search_messages query tag:name; nested tags (name/child) are included."
-            ))
+            let listing = try await runMCPRead(gate: mcpFastReadGate) {
+                TagListing(
+                    account: account?.email,
+                    tags: MailboxCacheStore.shared.tagList(accountID: account?.id),
+                    note: "Counts are of stored messages and of whole conversations. Find tagged mail with search_messages query tag:name; nested tags (name/child) are included."
+                )
+            }
+            return try encode(listing)
 
         case "get_message":
             guard let id = string(arguments["message_id"]) else {
                 throw MailMCPError.invalidInput("message_id is required")
             }
             let accountRef = string(arguments["account_id"])
-            let (account, mail) = try await MainActor.run {
+            let (account, mail, cacheActive) = try await MainActor.run {
                 let state = AppState.shared
                 let account = try state.resolveAccount(idOrEmail: accountRef)
-                return (account, try state.provider(for: account))
+                let active = state.settings(for: account).cachePolicy.effective(for: account).cacheActive
+                return (account, try state.provider(for: account), active)
             }
-            var message = try await mail.getMessage(id: id)
-            message.tags = MailboxCacheStore.shared.tagsByMessage(accountID: account.id, ids: [message.id])[message.id]
+            if cacheActive, let cached = try await runMCPRead(gate: mcpFastReadGate, { () -> MailMessage? in
+                guard var msg = MailboxCacheStore.shared.getMessage(accountID: account.id, id: id) else { return nil }
+                msg.tags = MailboxCacheStore.shared.tagsByMessage(accountID: account.id, ids: [msg.id])[msg.id]
+                return msg
+            }) {
+                return try encodeLinked(cached)
+            }
+            var message = try await MailboxCacheStore.$currentReadLane.withValue(.background) {
+                try await mail.getMessage(id: id)
+            }
+            let messageID = message.id
+            message.tags = try await runMCPRead(gate: mcpFastReadGate) {
+                MailboxCacheStore.shared.tagsByMessage(accountID: account.id, ids: [messageID])[messageID]
+            }
             return try encodeLinked(message)
 
         case "list_threads":
@@ -384,10 +437,10 @@ enum MailMCPTools {
                 let account = try state.resolveAccount(idOrEmail: accountRef)
                 return (account, MailboxFreshness.memorySnapshot(account, state: state))
             }
-            let result = try await Task.detached(priority: .userInitiated) {
+            let result = try await runMCPRead(gate: mcpSearchGate) {
                 let freshness = snapshot.withSyncedAt(accountID: account.id)
                 return try LocalMailSearch.threads(account: account, freshness: freshness, query: query, mailbox: mailbox, limit: limit, cursor: cursor)
-            }.value
+            }
             return try encode(result)
 
         case "modify_message":
@@ -474,11 +527,11 @@ enum MailMCPTools {
                 let account = try state.resolveAccount(idOrEmail: accountRef)
                 return (account, MailboxFreshness.memorySnapshot(account, state: state))
             }
-            let digest = await Task.detached(priority: .userInitiated) {
+            let digest = try await runMCPRead(gate: mcpSearchGate) {
                 let snoozedIDs = Set(SnoozeStore.active(accountID: account.id).map(\.messageID))
                 let freshness = snapshot.withSyncedAt(accountID: account.id)
                 return LocalMailSearch.digest(account: account, limit: limit, snoozed: snoozedIDs, freshness: freshness)
-            }.value
+            }
             return try encodeLinked(digest)
 
         case "list_contacts":
@@ -489,13 +542,16 @@ enum MailMCPTools {
                 let account = try state.resolveAccount(idOrEmail: accountRef)
                 return (account, MailboxFreshness.memorySnapshot(account, state: state))
             }
-            let contacts = MailboxCacheStore.shared.frequentContacts(
-                accountID: account.id,
-                accountEmail: account.email,
-                limit: limit
-            )
-            let freshness = snapshot.withSyncedAt(accountID: account.id)
-            return try encode(ContactList(account: account.email, contacts: contacts, freshness: freshness))
+            let contactList = try await runMCPRead(gate: mcpFastReadGate) {
+                let contacts = MailboxCacheStore.shared.frequentContacts(
+                    accountID: account.id,
+                    accountEmail: account.email,
+                    limit: limit
+                )
+                let freshness = snapshot.withSyncedAt(accountID: account.id)
+                return ContactList(account: account.email, contacts: contacts, freshness: freshness)
+            }
+            return try encode(contactList)
 
         case "suggest_recipients":
             let accountRef = string(arguments["account_id"])
@@ -506,16 +562,19 @@ enum MailMCPTools {
                 let account = try state.resolveAccount(idOrEmail: accountRef)
                 return (account, MailboxFreshness.memorySnapshot(account, state: state))
             }
-            let contacts = MailboxCacheStore.shared.frequentContacts(accountID: account.id, accountEmail: account.email, limit: 40)
-            let filtered = query.isEmpty ? contacts : contacts.filter {
-                $0.address.lowercased().contains(query) || $0.name.lowercased().contains(query)
+            let contactList = try await runMCPRead(gate: mcpFastReadGate) {
+                let contacts = MailboxCacheStore.shared.frequentContacts(accountID: account.id, accountEmail: account.email, limit: 40)
+                let filtered = query.isEmpty ? contacts : contacts.filter {
+                    $0.address.lowercased().contains(query) || $0.name.lowercased().contains(query)
+                }
+                let freshness = snapshot.withSyncedAt(accountID: account.id)
+                return ContactList(
+                    account: account.email,
+                    contacts: Array(filtered.prefix(limit)),
+                    freshness: freshness
+                )
             }
-            let freshness = snapshot.withSyncedAt(accountID: account.id)
-            return try encode(ContactList(
-                account: account.email,
-                contacts: Array(filtered.prefix(limit)),
-                freshness: freshness
-            ))
+            return try encode(contactList)
 
         case "list_drafts":
             let accountRef = string(arguments["account_id"])
@@ -784,7 +843,7 @@ enum MailMCPTools {
         return []
     }
 
-    private struct FolderCensus: Encodable {
+    private struct FolderCensus: Encodable, Sendable {
         var account: String
         var folderCount: Int
         var note: String
@@ -792,13 +851,13 @@ enum MailMCPTools {
         var freshness: MailboxFreshness
     }
 
-    private struct ContactList: Encodable {
+    private struct ContactList: Encodable, Sendable {
         var account: String
         var contacts: [MailContact]
         var freshness: MailboxFreshness
     }
 
-    private struct TagListing: Encodable {
+    private struct TagListing: Encodable, Sendable {
         var account: String?
         var tags: [TagSummary]
         var note: String
@@ -842,9 +901,9 @@ enum MailMCPTools {
             let account = try await MainActor.run {
                 try AppState.shared.resolveAccount(idOrEmail: accountRef)
             }
-            let change = await Task.detached(priority: .userInitiated) {
+            let change = try await runMCPRead(gate: mcpFastReadGate) {
                 store.applyTags(accountID: account.id, messageIDs: messageIDs, threadIDs: threadIDs, add: add, remove: remove, color: color, source: "agent")
-            }.value
+            }
             results.append(TagAccountResult(
                 account: account.email,
                 messages: change.messages,
@@ -865,14 +924,14 @@ enum MailMCPTools {
             let mailbox = string(arguments["mailbox"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             var capped = false
             for account in accounts {
-                let found = try await Task.detached(priority: .userInitiated) {
+                let found = try await runMCPRead(gate: mcpSearchGate) {
                     try LocalMailSearch.allMatches(account: account, query: query, mailbox: mailbox, cap: tagQueryCap)
-                }.value
+                }
                 guard !found.ids.isEmpty else { continue }
                 capped = capped || found.total > found.ids.count
-                let change = await Task.detached(priority: .userInitiated) {
+                let change = try await runMCPRead(gate: mcpFastReadGate) {
                     store.applyTags(accountID: account.id, messageIDs: found.ids, threadIDs: [], add: add, remove: remove, color: color, source: "agent")
-                }.value
+                }
                 results.append(TagAccountResult(account: account.email, messages: change.messages, conversations: 0, matched: found.total))
             }
             if capped {
@@ -881,18 +940,23 @@ enum MailMCPTools {
                 note = "No local matches, so nothing changed."
             }
         } else if color != nil, remove.isEmpty {
-            for name in add { store.setTagColor(name, color: color) }
+            try await runMCPRead(gate: mcpFastReadGate) {
+                for name in add { store.setTagColor(name, color: color) }
+            }
         } else {
             throw MailMCPError.invalidInput("Pass message_ids, thread_ids or query to say which mail to tag.")
         }
 
         let touched = Set((add + remove).map(TagName.key))
+        let updatedTags = try await runMCPRead(gate: mcpFastReadGate) {
+            store.tagList().filter { touched.contains($0.id) }
+        }
         return try encode(TagResult(
             status: "ok",
             added: add,
             removed: remove,
             accounts: results,
-            tags: store.tagList().filter { touched.contains($0.id) },
+            tags: updatedTags,
             note: note
         ))
     }
@@ -920,12 +984,12 @@ enum MailMCPTools {
             let accounts = try state.resolveAccounts(ids: ids)
             return accounts.map { (account: $0, freshness: MailboxFreshness.memorySnapshot($0, state: state)) }
         }
-        let result = try await Task.detached(priority: .userInitiated) {
+        let result = try await runMCPRead(gate: mcpSearchGate) {
             let scoped = scopedSnapshots.map {
                 (account: $0.account, freshness: $0.freshness.withSyncedAt(accountID: $0.account.id))
             }
             return try LocalMailSearch.search(accounts: scoped, request: request)
-        }.value
+        }
         return try encodeLinked(result)
     }
 
@@ -936,14 +1000,15 @@ enum MailMCPTools {
         let accountRef = string(arguments["account_id"])
         let limit = LocalMailSearch.clampLimit(int(arguments["limit"]))
         let skip = try LocalCursor.olderThan(string(arguments["cursor"]))
-        let (account, snapshot, mail) = try await MainActor.run {
+        let (account, snapshot, mail, cacheActive) = try await MainActor.run {
             let state = AppState.shared
             let account = try state.resolveAccount(idOrEmail: accountRef)
-            return (account, MailboxFreshness.memorySnapshot(account, state: state), try state.provider(for: account))
+            let active = state.settings(for: account).cachePolicy.effective(for: account).cacheActive
+            return (account, MailboxFreshness.memorySnapshot(account, state: state), try state.provider(for: account), active)
         }
-        let (freshness, found) = await Task.detached(priority: .userInitiated) {
+        let (freshness, found) = try await runMCPRead(gate: mcpFastReadGate) {
             (snapshot.withSyncedAt(accountID: account.id), LocalMailSearch.threadMembers(account: account, id: threadID))
-        }.value
+        }
         guard !found.members.isEmpty else {
             throw MailMCPError.invalidInput("No conversation \(threadID) in the local copy of \(account.email). Use an id from list_threads or search_messages; for mail that arrived since the last sync, call sync_accounts first.")
         }
@@ -951,13 +1016,22 @@ enum MailMCPTools {
         var messages: [MailMessage] = []
         var unavailable: [String] = []
         for summary in page.slice {
-            if let message = try? await mail.getMessage(id: summary.id) {
+            if cacheActive, let cached = try? await runMCPRead(gate: mcpFastReadGate, {
+                MailboxCacheStore.shared.getMessage(accountID: account.id, id: summary.id)
+            }) {
+                messages.append(cached)
+            } else if let message = try? await MailboxCacheStore.$currentReadLane.withValue(.background, operation: {
+                try await mail.getMessage(id: summary.id)
+            }) {
                 messages.append(message)
             } else {
                 unavailable.append(summary.id)
             }
         }
-        let tags = MailboxCacheStore.shared.tagsByMessage(accountID: account.id, ids: messages.map(\.id))
+        let fetchedIDs = messages.map(\.id)
+        let tags = try await runMCPRead(gate: mcpFastReadGate) {
+            MailboxCacheStore.shared.tagsByMessage(accountID: account.id, ids: fetchedIDs)
+        }
         for index in messages.indices {
             messages[index].tags = tags[messages[index].id]
         }
@@ -1008,13 +1082,15 @@ enum MailMCPTools {
         } else {
             note = "Started; the syncs run in MailMCP. Pass wait_seconds to wait for them, or check freshness.syncState in later results."
         }
-        let rows = snapshots.map { account, snapshot in
-            SyncRequestRow(
-                account: account.email,
-                accountID: account.id.uuidString,
-                request: (outcomes[account.id] ?? .alreadyQueued).rawValue,
-                freshness: snapshot.withSyncedAt(accountID: account.id)
-            )
+        let rows = try await runMCPRead(gate: mcpFastReadGate) {
+            snapshots.map { account, snapshot in
+                SyncRequestRow(
+                    account: account.email,
+                    accountID: account.id.uuidString,
+                    request: (outcomes[account.id] ?? .alreadyQueued).rawValue,
+                    freshness: snapshot.withSyncedAt(accountID: account.id)
+                )
+            }
         }
         return try encode(SyncRequestResult(
             status: running ? "running" : "finished",
@@ -1024,7 +1100,7 @@ enum MailMCPTools {
         ))
     }
 
-    private struct SyncRequestRow: Encodable {
+    private struct SyncRequestRow: Encodable, Sendable {
         var account: String
         var accountID: String
         var request: String

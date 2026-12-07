@@ -182,4 +182,168 @@ final class MCPActivityStoreTests: XCTestCase {
         XCTAssertEqual(hydrated.syncState, "idle")
         store.close()
     }
+
+    func testSearchPageLateLookupDedupesCopiesAndPaginatesExactTotal() throws {
+        let cacheDir = tempDir.appendingPathComponent("search-cache", isDirectory: true)
+        let store = MailboxCacheStore(directoryURL: cacheDir)
+        defer { store.close() }
+
+        let accountID = UUID()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Two copies of the same message: All Mail inserted first, INBOX inserted second.
+        // INBOX (copy_rank 0) must win over All Mail (copy_rank 1).
+        let allMailCopy = MailSummary(
+            id: "imap|[Gmail]/All Mail|10",
+            accountID: accountID,
+            accountEmail: "alice@example.com",
+            threadID: "t-1",
+            from: "bob@example.com",
+            to: ["alice@example.com"],
+            subject: "Quarterly invoice",
+            date: baseDate.addingTimeInterval(100),
+            snippet: "All Mail copy",
+            isUnread: true,
+            labels: [],
+            mailbox: "[Gmail]/All Mail",
+            mailboxKind: "all",
+            rfcMessageID: "<m1@example.com>"
+        )
+        let inboxCopy = MailSummary(
+            id: "imap|INBOX|10",
+            accountID: accountID,
+            accountEmail: "alice@example.com",
+            threadID: "t-1",
+            from: "bob@example.com",
+            to: ["alice@example.com"],
+            subject: "Quarterly invoice",
+            date: baseDate.addingTimeInterval(100),
+            snippet: "Inbox copy",
+            isUnread: true,
+            labels: [],
+            mailbox: "INBOX",
+            mailboxKind: "inbox",
+            rfcMessageID: "<m1@example.com>"
+        )
+        // Two distinct messages sharing the exact same timestamp to verify rowid tie-breaking across pages.
+        let tie1 = MailSummary(
+            id: "imap|INBOX|11",
+            accountID: accountID,
+            accountEmail: "alice@example.com",
+            threadID: "t-2",
+            from: "carol@example.com",
+            to: ["alice@example.com"],
+            subject: "Invoice tie A",
+            date: baseDate.addingTimeInterval(50),
+            snippet: "Tie A",
+            isUnread: false,
+            labels: [],
+            mailbox: "INBOX",
+            mailboxKind: "inbox",
+            rfcMessageID: "<m2@example.com>"
+        )
+        let tie2 = MailSummary(
+            id: "imap|INBOX|12",
+            accountID: accountID,
+            accountEmail: "alice@example.com",
+            threadID: "t-3",
+            from: "dave@example.com",
+            to: ["alice@example.com"],
+            subject: "Invoice tie B",
+            date: baseDate.addingTimeInterval(50),
+            snippet: "Tie B",
+            isUnread: false,
+            labels: [],
+            mailbox: "INBOX",
+            mailboxKind: "inbox",
+            rfcMessageID: "<m3@example.com>"
+        )
+        store.saveSummaries([allMailCopy, inboxCopy, tie1, tie2])
+
+        let query = try MailQuery.parse("invoice")
+        let page1 = store.searchPage(
+            accountID: accountID,
+            mailboxes: nil,
+            query: query,
+            after: nil,
+            before: nil,
+            startingAfter: nil,
+            limit: 2
+        )
+        XCTAssertEqual(page1.total, 3)
+        XCTAssertEqual(page1.hits.count, 2)
+        XCTAssertEqual(page1.hits[0].summary.id, inboxCopy.id)
+        XCTAssertEqual(page1.hits[1].summary.id, tie2.id)
+
+        let page2 = store.searchPage(
+            accountID: accountID,
+            mailboxes: nil,
+            query: query,
+            after: nil,
+            before: nil,
+            startingAfter: page1.hits.last?.position,
+            limit: 2
+        )
+        XCTAssertEqual(page2.total, 3)
+        XCTAssertEqual(page2.hits.count, 1)
+        XCTAssertEqual(page2.hits[0].summary.id, tie1.id)
+    }
+
+    func testInteractiveAndBackgroundReadLanesRunConcurrently() throws {
+        let cacheDir = tempDir.appendingPathComponent("lanes-cache", isDirectory: true)
+        let store = MailboxCacheStore(directoryURL: cacheDir)
+        defer { store.close() }
+
+        let accountID = UUID()
+        let summary = MailSummary(
+            id: "imap|INBOX|1",
+            accountID: accountID,
+            accountEmail: "alice@example.com",
+            threadID: "t-1",
+            from: "bob@example.com",
+            to: ["alice@example.com"],
+            subject: "Lane isolation check",
+            date: Date(timeIntervalSince1970: 1_700_000_123),
+            snippet: "Body snippet",
+            isUnread: true,
+            labels: [],
+            mailbox: "INBOX",
+            mailboxKind: "inbox",
+            rfcMessageID: "<lane@example.com>"
+        )
+        store.saveSummaries([summary])
+        let query = try MailQuery.parse("isolation")
+
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "test.lanes", attributes: .concurrent)
+        let lock = NSLock()
+        var failures = 0
+
+        for idx in 0..<24 {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                let lane: MailboxCacheStore.ReadLane = idx % 3 == 0 ? .interactive : .background
+                let page = MailboxCacheStore.$currentReadLane.withValue(lane) {
+                    store.searchPage(
+                        accountID: accountID,
+                        mailboxes: nil,
+                        query: query,
+                        after: nil,
+                        before: nil,
+                        startingAfter: nil,
+                        limit: 10
+                    )
+                }
+                if page.total != 1 || page.hits.first?.summary.id != summary.id {
+                    lock.lock()
+                    failures += 1
+                    lock.unlock()
+                }
+            }
+        }
+
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(failures, 0)
+    }
 }

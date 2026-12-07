@@ -201,7 +201,9 @@ enum LocalMailSearch {
 
         var reports: [LocalAccountReport] = []
         var hits: [LocalSearchHit] = []
+        let keepCount = limit + 1
         for (account, freshness) in accounts {
+            try Task.checkCancellation()
             let folders = coverage(account: account, mailbox: mailbox, store: store)
             let names = folders.filter { $0.error == nil }.map(\.name)
             var page = LocalSearchPage()
@@ -213,10 +215,16 @@ enum LocalMailSearch {
                     after: request.after,
                     before: request.before,
                     startingAfter: request.cursor,
-                    limit: limit + 1
+                    limit: keepCount
                 )
             }
-            hits.append(contentsOf: page.hits)
+            if !page.hits.isEmpty {
+                hits.append(contentsOf: page.hits)
+                if hits.count > keepCount {
+                    hits.sort { $0.position.precedes($1.position) }
+                    hits.removeLast(hits.count - keepCount)
+                }
+            }
             reports.append(report(account: account, folders: folders, total: page.total, freshness: freshness))
         }
 
