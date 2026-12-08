@@ -237,6 +237,14 @@ final class MailboxReaderModel: ObservableObject {
     /// Tags of listed messages by id (their own and their conversation's).
     @Published private(set) var messageTags: [String: [String]] = [:]
     @Published var newTagRequest: NewTagRequest?
+    /// Per-attachment download progress/failure keyed by `"\(messageID)|\(attachmentID)"`.
+    @Published private(set) var attachmentDownloads: [String: AttachmentDownloadState] = [:]
+    /// Cached vs remote vs unavailable state per attachment, keyed by `"\(messageID)|\(attachmentID)"`.
+    @Published private(set) var attachmentLocalStates: [String: AttachmentLocalState] = [:]
+    /// Active "Save All" progress per message.
+    @Published private(set) var saveAllProgress: [String: AttachmentBatchProgress] = [:]
+    /// Inline failure banner per message, allowing quick retry right inside `AttachmentStrip`.
+    @Published private(set) var attachmentFailures: [String: AttachmentFailureBanner] = [:]
 
     static let pageSize = 50
     private static let revealLimit = 2000
@@ -1081,6 +1089,83 @@ final class MailboxReaderModel: ObservableObject {
 
     // MARK: - Attachments
 
+    private static func attachmentKey(messageID: String, attachmentID: String) -> String {
+        "\(messageID)|\(attachmentID)"
+    }
+
+    func attachmentDownloadState(messageID: String, attachmentID: String) -> AttachmentDownloadState {
+        attachmentDownloads[Self.attachmentKey(messageID: messageID, attachmentID: attachmentID)] ?? .idle
+    }
+
+    func attachmentLocalState(messageID: String, attachmentID: String) -> AttachmentLocalState {
+        attachmentLocalStates[Self.attachmentKey(messageID: messageID, attachmentID: attachmentID)] ?? .remote
+    }
+
+    func refreshAttachmentLocalStates(for message: MailMessage) {
+        guard !message.attachments.isEmpty else { return }
+        let accountID = message.accountID
+        let messageID = message.id
+        let attachments = message.attachments
+        Task.detached(priority: .utility) {
+            let states = MailboxCacheStore.shared.attachmentLocalStates(
+                accountID: accountID,
+                messageID: messageID,
+                attachments: attachments
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                for (attID, state) in states {
+                    let key = Self.attachmentKey(messageID: messageID, attachmentID: attID)
+                    if self.attachmentLocalStates[key] != .cached || state == .cached {
+                        self.attachmentLocalStates[key] = state
+                    }
+                }
+            }
+        }
+    }
+
+    func dismissAttachmentFailure(for messageID: String) {
+        if let banner = attachmentFailures.removeValue(forKey: messageID) {
+            let key = Self.attachmentKey(messageID: messageID, attachmentID: banner.attachment.id)
+            if case .failed = attachmentDownloads[key] {
+                attachmentDownloads[key] = .idle
+            }
+        }
+    }
+
+    func retryAttachmentFailure(in message: MailMessage) {
+        guard let banner = attachmentFailures[message.id] else { return }
+        dismissAttachmentFailure(for: message.id)
+        if let destination = banner.destinationURL {
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.writeAttachment(banner.attachment, in: message, to: destination)
+                } catch {
+                    self.recordAttachmentFailure(banner.attachment, in: message, destination: destination, error: error)
+                }
+            }
+        } else {
+            openAttachment(banner.attachment, in: message)
+        }
+    }
+
+    private func recordAttachmentFailure(
+        _ attachment: MailAttachmentMeta,
+        in message: MailMessage,
+        destination: URL? = nil,
+        error: Error
+    ) {
+        let key = Self.attachmentKey(messageID: message.id, attachmentID: attachment.id)
+        let reason = error.localizedDescription
+        attachmentDownloads[key] = .failed(reason)
+        attachmentFailures[message.id] = AttachmentFailureBanner(
+            attachment: attachment,
+            message: reason,
+            destinationURL: destination
+        )
+    }
+
     /// Attachments are written where the user chooses, or briefly to a private temporary folder to preview or open
     /// them (docs/sync-retention.md).
     func saveAttachment(_ attachment: MailAttachmentMeta, in message: MailMessage) {
@@ -1091,15 +1176,16 @@ final class MailboxReaderModel: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.writeAttachment(attachment, messageID: message.id, to: url)
+                try await self.writeAttachment(attachment, in: message, to: url)
             } catch {
-                self.actionError = error.localizedDescription
+                self.recordAttachmentFailure(attachment, in: message, destination: url, error: error)
             }
         }
     }
 
     /// Every attachment into a folder the user picks; names that already exist there get a number.
     func saveAllAttachments(in message: MailMessage) {
+        guard !message.attachments.isEmpty else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -1109,16 +1195,24 @@ final class MailboxReaderModel: ObservableObject {
         guard panel.runModal() == .OK, let folder = panel.url else { return }
         Task { [weak self] in
             guard let self else { return }
+            let total = message.attachments.count
             var used = Set<String>()
-            for attachment in message.attachments {
+            defer { self.saveAllProgress.removeValue(forKey: message.id) }
+            for (index, attachment) in message.attachments.enumerated() {
+                self.saveAllProgress[message.id] = AttachmentBatchProgress(
+                    completed: index,
+                    total: total,
+                    currentFilename: attachment.filename
+                )
                 let url = Self.unusedURL(in: folder, name: Self.safeFilename(attachment.filename), taken: &used)
                 do {
-                    try await self.writeAttachment(attachment, messageID: message.id, to: url)
+                    try await self.writeAttachment(attachment, in: message, to: url)
                 } catch {
-                    self.actionError = error.localizedDescription
+                    self.recordAttachmentFailure(attachment, in: message, destination: url, error: error)
                     return
                 }
             }
+            self.saveAllProgress[message.id] = AttachmentBatchProgress(completed: total, total: total, currentFilename: "")
         }
     }
 
@@ -1130,7 +1224,7 @@ final class MailboxReaderModel: ObservableObject {
                 let url = try await self.temporaryCopy(of: attachment, in: message, purpose: .open)
                 NSWorkspace.shared.open(url)
             } catch {
-                self.actionError = error.localizedDescription
+                self.recordAttachmentFailure(attachment, in: message, error: error)
             }
         }
     }
@@ -1139,7 +1233,7 @@ final class MailboxReaderModel: ObservableObject {
     func temporaryCopy(of attachment: MailAttachmentMeta, in message: MailMessage, purpose: AttachmentFiles.Purpose) async throws -> URL {
         let folder = try AttachmentFiles.newFolder(for: purpose)
         let url = folder.appendingPathComponent(Self.safeFilename(attachment.filename))
-        try await writeAttachment(attachment, messageID: message.id, to: url)
+        try await writeAttachment(attachment, in: message, to: url)
         return url
     }
 
@@ -1156,8 +1250,34 @@ final class MailboxReaderModel: ObservableObject {
         return folder.appendingPathComponent(candidate)
     }
 
-    private func writeAttachment(_ attachment: MailAttachmentMeta, messageID: String, to url: URL) async throws {
-        try await AttachmentFiles.write(attachment.id, filename: attachment.filename, messageID: messageID, from: provider(), to: url)
+    private func writeAttachment(_ attachment: MailAttachmentMeta, in message: MailMessage, to url: URL) async throws {
+        let key = Self.attachmentKey(messageID: message.id, attachmentID: attachment.id)
+        let isLocal = attachmentLocalStates[key] == .cached
+        attachmentFailures.removeValue(forKey: message.id)
+        if !isLocal {
+            attachmentDownloads[key] = .downloading(progress: nil)
+        }
+        do {
+            try await AttachmentFiles.write(
+                attachment.id,
+                filename: attachment.filename,
+                messageID: message.id,
+                expectedSize: attachment.size,
+                from: provider(),
+                to: url
+            ) { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    guard let self, self.attachmentDownloads[key]?.isDownloading == true else { return }
+                    self.attachmentDownloads[key] = .downloading(progress: fraction)
+                }
+            }
+            attachmentDownloads[key] = .idle
+            attachmentLocalStates[key] = .cached
+            refreshAttachmentLocalStates(for: message)
+        } catch {
+            attachmentDownloads[key] = .failed(error.localizedDescription)
+            throw error
+        }
     }
 
     private static func safeFilename(_ name: String) -> String {
@@ -2044,6 +2164,8 @@ private struct MessageDetail: View {
     @State private var linkCopied = false
     @State private var bodyHeight: CGFloat = 80
     @State private var showsQuoted = false
+    @State private var metaInfo: MessageMetaInfo?
+    @State private var showMetaPopover = false
 
     var body: some View {
         let allowRemote = model.allowsRemoteContent(for: message)
@@ -2092,6 +2214,15 @@ private struct MessageDetail: View {
                 AttachmentStrip(message: message, model: model)
             }
         }
+        .task(id: message.id) {
+            let msg = message
+            let loaded = await Task.detached(priority: .utility) {
+                MailboxCacheStore.shared.messageMetaInfo(accountID: msg.accountID, message: msg)
+            }.value
+            if !Task.isCancelled {
+                metaInfo = loaded
+            }
+        }
     }
 
     private var header: some View {
@@ -2105,6 +2236,7 @@ private struct MessageDetail: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     MarkAsOrderHeaderMenu(accountID: message.accountID, messageID: message.id)
+                    metaInfoButton
                     copyLinkButton
                 }
             }
@@ -2128,16 +2260,41 @@ private struct MessageDetail: View {
                         TagChips(names: tags, color: model.tagColor, limit: 8)
                             .padding(.top, 2)
                     }
+                    if let metaInfo {
+                        MessageMetaSummaryBar(meta: metaInfo) {
+                            showMetaPopover = true
+                        }
+                    }
                 }
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if stacked {
                     MarkAsOrderHeaderMenu(accountID: message.accountID, messageID: message.id)
+                    metaInfoButton
                     copyLinkButton
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var metaInfoButton: some View {
+        Button {
+            showMetaPopover.toggle()
+        } label: {
+            Label("Message Details", systemImage: "info.circle")
+                .labelStyle(.iconOnly)
+                .frame(width: 16, height: 16)
+        }
+        .buttonStyle(.borderless)
+        .help("Show message metadata, storage info, authentication, and raw headers")
+        .accessibilityLabel("Show message details")
+        .popover(isPresented: $showMetaPopover, arrowEdge: .top) {
+            MessageMetaPopover(
+                message: message,
+                meta: metaInfo ?? MessageMetaInfo(messageID: message.id, accountID: message.accountID)
+            )
+        }
     }
 
     private var copyLinkButton: some View {

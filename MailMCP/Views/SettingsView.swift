@@ -638,9 +638,13 @@ struct SettingsView: View {
     private var mcpForm: some View {
         Form {
             MCPAgentConnectionSection(isUnlocked: appState.isUnlocked)
-            Section("Quit") {
+            Section("Menu Bar & Dock") {
                 Toggle("Command-Q keeps MailMCP in the menu bar", isOn: keepRunningBinding)
                 Text("On by default so Command-Q does not kill agents. Use Quit in the menu bar icon to shut MailMCP down.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("Hide Dock icon when window is closed", isOn: hideDockIconBinding)
+                Text("Keeps the Dock icon and app menu while the MailMCP window is open, then hides the Dock icon once you close the window.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -746,6 +750,13 @@ struct SettingsView: View {
         Binding(
             get: { appState.keepRunningOnCommandQ },
             set: { appState.keepRunningOnCommandQ = $0 }
+        )
+    }
+
+    private var hideDockIconBinding: Binding<Bool> {
+        Binding(
+            get: { appState.hideDockIconWhenClosed },
+            set: { appState.hideDockIconWhenClosed = $0 }
         )
     }
 
@@ -1244,15 +1255,11 @@ private struct MCPAgentConnectionSection: View {
                     )
                 }
             }
-            if isUnlocked && mcpActivity.agents.isEmpty {
-                Text("This window can read mail. Cursor is not attached to this app. Restart the MailMCP MCP in Cursor after MailMCP is open.")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            } else if !isUnlocked {
-                Text("Unlock the vault in this window. The helper Cursor launches only forwards to this app.")
+            if !isUnlocked {
+                Text("Unlock the vault in this window to serve connected agents.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else {
+            } else if !mcpActivity.agents.isEmpty {
                 Text("Agents are talking to this running app. Quit MailMCP from the menu bar to disconnect them. Unlock stays in memory until you lock, quit, or the app is restarted — there is no idle timeout.")
                     .font(.caption)
                     .foregroundStyle(.secondary)

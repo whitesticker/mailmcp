@@ -466,4 +466,140 @@ enum HTTPJSON {
     static func jsonObject(_ data: Data) throws -> Any {
         try JSONSerialization.jsonObject(with: data)
     }
+
+    /// Streams an HTTP response via a chunked delegate so large attachment downloads report live progress.
+    static func requestWithProgress(
+        url: URL,
+        method: String = "GET",
+        token: String,
+        body: Data? = nil,
+        headers: [String: String] = [:],
+        expectedBytes: Int64? = nil,
+        onProgress: @escaping @Sendable (Double?) -> Void
+    ) async throws -> (Data, HTTPURLResponse) {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 120
+        request.httpMethod = method
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        let downloader = ProgressDataDownloader(expectedFallbackBytes: expectedBytes, onProgress: onProgress)
+        return try await downloader.run(request: request)
+    }
+}
+
+private final class ProgressDataDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let expectedFallbackBytes: Int64?
+    private let onProgress: @Sendable (Double?) -> Void
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var httpResponse: HTTPURLResponse?
+    private var expectedLength: Int64 = -1
+    private var lastReportedAt: CFAbsoluteTime = 0
+    private var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+
+    init(expectedFallbackBytes: Int64?, onProgress: @escaping @Sendable (Double?) -> Void) {
+        self.expectedFallbackBytes = expectedFallbackBytes
+        self.onProgress = onProgress
+    }
+
+    func run(request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let config = URLSessionConfiguration.ephemeral
+                config.timeoutIntervalForRequest = 60
+                config.timeoutIntervalForResource = 300
+                let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+                let task = session.dataTask(with: request)
+                lock.lock()
+                self.continuation = continuation
+                self.session = session
+                self.task = task
+                lock.unlock()
+                onProgress(0)
+                task.resume()
+            }
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    private func cancel() {
+        lock.lock()
+        let task = self.task
+        let session = self.session
+        lock.unlock()
+        task?.cancel()
+        session?.invalidateAndCancel()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        httpResponse = response as? HTTPURLResponse
+        expectedLength = response.expectedContentLength
+        if expectedLength > 0 {
+            buffer.reserveCapacity(Int(min(expectedLength, 32 * 1024 * 1024)))
+        }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let now = CFAbsoluteTimeGetCurrent()
+        var reportValue: Double?? = nil
+        lock.lock()
+        buffer.append(data)
+        if now - lastReportedAt >= 0.05 {
+            lastReportedAt = now
+            let received = Int64(buffer.count)
+            if expectedLength > 0 {
+                reportValue = .some(min(max(Double(received) / Double(expectedLength), 0), 0.99))
+            } else if let fallback = expectedFallbackBytes, fallback > 0 {
+                reportValue = .some(min(max(Double(received) / Double(fallback), 0), 0.95))
+            } else {
+                reportValue = .some(nil)
+            }
+        }
+        lock.unlock()
+        if let value = reportValue {
+            onProgress(value)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        let data = buffer
+        let response = httpResponse
+        self.session = nil
+        self.task = nil
+        lock.unlock()
+
+        session.finishTasksAndInvalidate()
+        guard let cont else { return }
+        if let error {
+            cont.resume(throwing: error)
+            return
+        }
+        guard let response else {
+            cont.resume(throwing: MailMCPError.network("Missing HTTP response"))
+            return
+        }
+        onProgress(1)
+        cont.resume(returning: (data, response))
+    }
 }

@@ -43,6 +43,7 @@ struct VaultRegistry: Codable, Sendable {
     var activeID: UUID?
     var mcpExposure: MCPExposure
     var keepRunningOnCommandQ: Bool
+    var hideDockIconWhenClosed: Bool
     var persistToolHistory: Bool
     var toolHistoryLimit: Int
     /// Obsidian-style top-level sync root folder (defaults to `iCloud Drive/MailMCP` when nil).
@@ -58,7 +59,7 @@ struct VaultRegistry: Codable, Sendable {
     )
 
     enum CodingKeys: String, CodingKey {
-        case vaults, activeID, mcpExposure, keepRunningOnCommandQ, persistToolHistory, toolHistoryLimit
+        case vaults, activeID, mcpExposure, keepRunningOnCommandQ, hideDockIconWhenClosed, persistToolHistory, toolHistoryLimit
         case cloudSyncRootPath, deviceID
     }
 
@@ -67,6 +68,7 @@ struct VaultRegistry: Codable, Sendable {
         activeID: UUID?,
         mcpExposure: MCPExposure,
         keepRunningOnCommandQ: Bool = true,
+        hideDockIconWhenClosed: Bool = false,
         persistToolHistory: Bool = false,
         toolHistoryLimit: Int = MCPCallLog.defaultHistoryLimit,
         cloudSyncRootPath: String? = nil,
@@ -76,6 +78,7 @@ struct VaultRegistry: Codable, Sendable {
         self.activeID = activeID
         self.mcpExposure = mcpExposure
         self.keepRunningOnCommandQ = keepRunningOnCommandQ
+        self.hideDockIconWhenClosed = hideDockIconWhenClosed
         self.persistToolHistory = persistToolHistory
         self.toolHistoryLimit = MCPCallLog.clampedLimit(toolHistoryLimit)
         self.cloudSyncRootPath = cloudSyncRootPath
@@ -88,6 +91,7 @@ struct VaultRegistry: Codable, Sendable {
         activeID = try container.decodeIfPresent(UUID.self, forKey: .activeID)
         mcpExposure = try container.decodeIfPresent(MCPExposure.self, forKey: .mcpExposure) ?? .activeOnly
         keepRunningOnCommandQ = try container.decodeIfPresent(Bool.self, forKey: .keepRunningOnCommandQ) ?? true
+        hideDockIconWhenClosed = try container.decodeIfPresent(Bool.self, forKey: .hideDockIconWhenClosed) ?? false
         persistToolHistory = try container.decodeIfPresent(Bool.self, forKey: .persistToolHistory) ?? false
         toolHistoryLimit = MCPCallLog.clampedLimit(
             try container.decodeIfPresent(Int.self, forKey: .toolHistoryLimit) ?? MCPCallLog.defaultHistoryLimit
@@ -272,6 +276,10 @@ enum Paths {
 
     static var orderIntelligenceSettingsURL: URL {
         applicationSupport.appendingPathComponent("order-intelligence-settings.json")
+    }
+
+    static var accountDirectoryOverridesURL: URL {
+        applicationSupport.appendingPathComponent("account-directory-overrides.json")
     }
 
     /// Default Obsidian-style top-level app folder in iCloud Drive (`iCloud Drive/MailMCP/`).

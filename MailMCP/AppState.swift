@@ -4,6 +4,44 @@ import Foundation
 import IOKit.ps
 import SwiftUI
 
+/// Manages hiding the Dock icon (`.accessory`) when the main window is closed and restoring `.regular`
+/// whenever a main window is open so macOS app switching (`⌘Tab`) and menu bar shortcuts work normally.
+@MainActor
+enum DockVisibilityController {
+    private static var isRunningTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
+    static func isMainAppWindow(_ window: NSWindow) -> Bool {
+        window.canBecomeMain && window.identifier?.rawValue != "recent-calls"
+    }
+
+    static func hasVisibleMainWindow(excluding closing: NSWindow? = nil) -> Bool {
+        guard let app = NSApp else { return false }
+        return app.windows.contains { window in
+            window !== closing && isMainAppWindow(window) && window.isVisible
+        }
+    }
+
+    static func prepareForMainWindow() {
+        guard !isRunningTests, let app = NSApp else { return }
+        if app.activationPolicy() != .regular {
+            app.setActivationPolicy(.regular)
+        }
+    }
+
+    static func sync(hideWhenClosed: Bool, excluding closing: NSWindow? = nil) {
+        guard !isRunningTests, let app = NSApp else { return }
+        let target: NSApplication.ActivationPolicy = (hideWhenClosed && !hasVisibleMainWindow(excluding: closing))
+            ? .accessory
+            : .regular
+        if app.activationPolicy() != target {
+            app.setActivationPolicy(target)
+        }
+    }
+}
+
 enum PowerState {
     static func deferReason() -> String? {
         if ProcessInfo.processInfo.isLowPowerModeEnabled {
@@ -116,6 +154,10 @@ final class AppState: ObservableObject {
     @Published var pendingSettingsPane: SettingsPane?
     /// Set by Search Mail… (⌘F); the main window consumes it and selects Search.
     @Published var pendingSearchOpen = false
+    /// Set by Menu Bar when the user picks an account; the main window consumes it and selects that account.
+    @Published var pendingAccountID: UUID?
+    /// Set by Menu Bar when the user clicks Pending Sends; the main window consumes it and selects Pending.
+    @Published var pendingPendingSendsOpen = false
     /// Incremented whenever the Global Search input should be focused.
     @Published var searchFocusRequest = 0
     /// Incremented when ⌘F is pressed while focus is inside an email reading pane.
@@ -230,6 +272,16 @@ final class AppState: ObservableObject {
             registry.keepRunningOnCommandQ = newValue
             persistRegistry()
             objectWillChange.send()
+        }
+    }
+
+    var hideDockIconWhenClosed: Bool {
+        get { registry.hideDockIconWhenClosed }
+        set {
+            registry.hideDockIconWhenClosed = newValue
+            persistRegistry()
+            objectWillChange.send()
+            DockVisibilityController.sync(hideWhenClosed: newValue)
         }
     }
 
@@ -1378,6 +1430,14 @@ final class AppState: ObservableObject {
     func openSettings(_ pane: SettingsPane) {
         pendingSettingsPane = pane
         pendingSettingsOpen = true
+    }
+
+    func openAccount(_ accountID: UUID) {
+        pendingAccountID = accountID
+    }
+
+    func openPendingSends() {
+        pendingPendingSendsOpen = true
     }
 
     // MARK: - Message links

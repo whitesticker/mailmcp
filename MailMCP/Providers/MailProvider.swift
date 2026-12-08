@@ -25,6 +25,16 @@ protocol MailProviding: Sendable {
     func frequentContacts(limit: Int) async throws -> [MailContact]
 }
 
+/// Optional progress-reporting attachment fetch implemented by HTTP providers and the cache wrapper.
+protocol AttachmentProgressProviding: MailProviding {
+    func getAttachment(
+        messageID: String,
+        attachmentID: String,
+        expectedSize: Int?,
+        onProgress: @escaping @Sendable (Double?) -> Void
+    ) async throws -> MailAttachmentData
+}
+
 extension MailProviding {
     func fetchWatermark() async throws -> String {
         let count = try await messageCount(query: "")

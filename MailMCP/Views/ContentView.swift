@@ -205,11 +205,15 @@ struct ContentView: View {
         .onAppear {
             consumeSettingsRequest()
             consumeSearchRequest()
+            consumeAccountRequest()
+            consumePendingSendsRequest()
             openPendingMessageLink()
             showRequestedMessage()
         }
         .onChange(of: appState.pendingSettingsOpen) { _, _ in consumeSettingsRequest() }
         .onChange(of: appState.pendingSearchOpen) { _, _ in consumeSearchRequest() }
+        .onChange(of: appState.pendingAccountID) { _, _ in consumeAccountRequest() }
+        .onChange(of: appState.pendingPendingSendsOpen) { _, _ in consumePendingSendsRequest() }
         .onChange(of: appState.pendingMessageLink) { _, _ in openPendingMessageLink() }
         .onChange(of: appState.messageOpenRequest) { _, _ in showRequestedMessage() }
     }
@@ -290,6 +294,18 @@ struct ContentView: View {
         guard appState.pendingSearchOpen else { return }
         appState.pendingSearchOpen = false
         selected = .search
+    }
+
+    private func consumeAccountRequest() {
+        guard let accountID = appState.pendingAccountID else { return }
+        appState.pendingAccountID = nil
+        selected = .account(accountID)
+    }
+
+    private func consumePendingSendsRequest() {
+        guard appState.pendingPendingSendsOpen else { return }
+        appState.pendingPendingSendsOpen = false
+        selected = .pending
     }
 
     private func mailboxRow(_ account: MailAccount) -> some View {
@@ -926,6 +942,7 @@ struct SidebarTagSection: View {
 
 /// The folder column for one mailbox, followed by either the reader (message list and message) or the mailbox's settings.
 enum MailboxPane: Hashable {
+    case overview
     case folder(String)
     /// Mail with one local tag, from every folder.
     case tag(String)
@@ -954,6 +971,9 @@ struct MailboxFolderList: View {
                 .padding(.top, 6)
             List(selection: Binding(get: { current }, set: { pane = $0 })) {
                 Section {
+                    Label("Overview", systemImage: "chart.bar.doc.horizontal")
+                        .help("See all services and contacts this mailbox interacts with")
+                        .tag(MailboxPane.overview)
                     Label("Mailbox Settings", systemImage: "gearshape")
                         .tag(MailboxPane.settings)
                 }
@@ -1028,6 +1048,9 @@ struct MailboxPaneDetail: View {
 
     var body: some View {
         switch MailboxPane.resolved(pane, folders: appState.mailFolders(for: account)) {
+        case .overview:
+            AccountOverviewView(account: account)
+                .id("\(account.id)|overview")
         case .settings:
             AccountDetailView(account: account)
         case .folder(let name):

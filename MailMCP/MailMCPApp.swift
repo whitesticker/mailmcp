@@ -25,6 +25,7 @@ struct MailMCPApp: App {
                 .environmentObject(mcpActivity)
                 .onOpenURL { url in
                     if appState.handleMessageURL(url) {
+                        DockVisibilityController.prepareForMainWindow()
                         NSApp.activate(ignoringOtherApps: true)
                         MailMCPAppDelegate.mainWindow()?.makeKeyAndOrderFront(nil)
                     } else {
@@ -43,6 +44,7 @@ struct MailMCPApp: App {
         } label: {
             MenuBarStatusLabel(mcpActivity: mcpActivity)
         }
+        .menuBarExtraStyle(.window)
     }
 }
 
@@ -63,6 +65,7 @@ private struct SettingsCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") {
+                DockVisibilityController.prepareForMainWindow()
                 openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
                 MailMCPAppDelegate.mainWindow()?.makeKeyAndOrderFront(nil)
@@ -76,6 +79,7 @@ private struct SettingsCommands: Commands {
                 if Self.isFocusInEmailView() {
                     appState.inMessageFindRequest += 1
                 } else {
+                    DockVisibilityController.prepareForMainWindow()
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
                     MailMCPAppDelegate.mainWindow()?.makeKeyAndOrderFront(nil)
@@ -87,6 +91,7 @@ private struct SettingsCommands: Commands {
             .disabled(!appState.isUnlocked)
 
             Button("Search All Mail…") {
+                DockVisibilityController.prepareForMainWindow()
                 openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
                 MailMCPAppDelegate.mainWindow()?.makeKeyAndOrderFront(nil)
@@ -122,6 +127,8 @@ private struct SettingsCommands: Commands {
 }
 
 final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
+    private var windowObservers: [NSObjectProtocol] = []
+
     private static var isRunningTests: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
             || NSClassFromString("XCTestCase") != nil
@@ -134,11 +141,32 @@ final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
         }
         if !Self.isRunningTests {
             MCPSocketHost.shared.start()
+            installWindowObservers()
         }
         DispatchQueue.main.async {
             Self.closeExtraMainWindows()
             WindowMorphController.applyInitialSize(isUnlocked: AppState.shared.isUnlocked)
+            DockVisibilityController.sync(hideWhenClosed: AppState.shared.hideDockIconWhenClosed)
         }
+    }
+
+    private func installWindowObservers() {
+        let center = NotificationCenter.default
+        let willClose = center.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { note in
+            guard let window = note.object as? NSWindow else { return }
+            MainActor.assumeIsolated {
+                guard DockVisibilityController.isMainAppWindow(window) else { return }
+                DockVisibilityController.sync(hideWhenClosed: AppState.shared.hideDockIconWhenClosed, excluding: window)
+            }
+        }
+        let didBecomeKey = center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { note in
+            guard let window = note.object as? NSWindow else { return }
+            MainActor.assumeIsolated {
+                guard DockVisibilityController.isMainAppWindow(window) else { return }
+                DockVisibilityController.sync(hideWhenClosed: AppState.shared.hideDockIconWhenClosed)
+            }
+        }
+        windowObservers = [willClose, didBecomeKey]
     }
 
     static func mainWindow() -> NSWindow? {
@@ -179,11 +207,15 @@ final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
                 window.close()
             }
             state.noteCommandQParked()
+            DockVisibilityController.sync(hideWhenClosed: state.hideDockIconWhenClosed)
             return .terminateCancel
         }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        MainActor.assumeIsolated {
+            DockVisibilityController.prepareForMainWindow()
+        }
         if let window = Self.mainWindow() {
             window.makeKeyAndOrderFront(nil)
         }

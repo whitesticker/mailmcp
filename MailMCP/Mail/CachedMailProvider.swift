@@ -245,7 +245,7 @@ actor MailboxSyncCoordinator {
     }
 }
 
-final class CachedMailProvider: MailProviding, @unchecked Sendable {
+final class CachedMailProvider: MailProviding, AttachmentProgressProviding, @unchecked Sendable {
     let account: MailAccount
     let base: any MailProviding
     let policy: CacheSyncPolicy
@@ -552,30 +552,59 @@ final class CachedMailProvider: MailProviding, @unchecked Sendable {
 
     /// From the local `.eml` when it holds the attachment (Everything, or an opened message); otherwise from the server.
     func getAttachment(messageID: String, attachmentID: String) async throws -> MailAttachmentData {
-        guard let part = try await attachmentBytes(messageID: messageID, attachmentID: attachmentID) else {
-            return try await base.getAttachment(messageID: messageID, attachmentID: attachmentID)
+        try await getAttachment(messageID: messageID, attachmentID: attachmentID, expectedSize: nil, onProgress: { _ in })
+    }
+
+    func getAttachment(
+        messageID: String,
+        attachmentID: String,
+        expectedSize: Int?,
+        onProgress: @escaping @Sendable (Double?) -> Void
+    ) async throws -> MailAttachmentData {
+        if let part = try await attachmentBytes(messageID: messageID, attachmentID: attachmentID, onProgress: onProgress) {
+            onProgress(1)
+            return MailAttachmentData(meta: part.meta, dataBase64: part.data.base64EncodedString())
         }
-        return MailAttachmentData(meta: part.meta, dataBase64: part.data.base64EncodedString())
+        if let progressive = base as? any AttachmentProgressProviding {
+            return try await progressive.getAttachment(
+                messageID: messageID,
+                attachmentID: attachmentID,
+                expectedSize: expectedSize,
+                onProgress: onProgress
+            )
+        }
+        onProgress(nil)
+        let data = try await base.getAttachment(messageID: messageID, attachmentID: attachmentID)
+        onProgress(1)
+        return data
     }
 
     /// An attachment's decoded bytes from the stored message source, downloading the whole message first when
     /// only part of it is stored. Nil when the provider must serve it instead.
-    func attachmentBytes(messageID: String, attachmentID: String) async throws -> (meta: MailAttachmentMeta, data: Data)? {
+    func attachmentBytes(
+        messageID: String,
+        attachmentID: String,
+        onProgress: (@Sendable (Double?) -> Void)? = nil
+    ) async throws -> (meta: MailAttachmentMeta, data: Data)? {
         if MailboxCacheStore.isRemovedID(messageID) {
             let section = attachmentID.hasPrefix("imap:") ? String(attachmentID.dropFirst("imap:".count)) : attachmentID
             guard let part = storedAttachment(messageID: messageID, section: section) else {
                 throw MailMCPError.provider("This attachment wasn't stored before the message was removed from the server")
             }
+            onProgress?(1)
             return part
         }
         guard policy.cacheActive, attachmentID.hasPrefix("imap:") else { return nil }
         let section = String(attachmentID.dropFirst("imap:".count))
         if let part = storedAttachment(messageID: messageID, section: section) {
+            onProgress?(1)
             return part
         }
         // The whole message once, as Apple Mail does: its other attachments are then local too, and the download
         // doesn't queue behind the reader's other server requests the way a single-part fetch does.
+        onProgress?(nil)
         if let raw = try? await fetchAndPin(id: messageID) {
+            onProgress?(1)
             return MIMEParser.partData(raw: raw, section: section)
         }
         return nil

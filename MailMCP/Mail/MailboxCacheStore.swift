@@ -68,6 +68,13 @@ struct MailboxCacheStats: Sendable {
     var lastSyncAt: Date?
 }
 
+/// Local cache availability of a message's attachment, used for quiet status indicators in the reader.
+enum AttachmentLocalState: Equatable, Sendable {
+    case cached
+    case remote
+    case unavailable
+}
+
 /// One attachment of a stored message, for the "largest attachments" list.
 struct CachedAttachmentRecord: Sendable, Identifiable, Hashable {
     var accountID: UUID
@@ -904,6 +911,383 @@ final class MailboxCacheStore: @unchecked Sendable {
         }
         guard let (path, level, removed) = located, let data = (removed ? removedStore : emlStore).read(path) else { return nil }
         return (data, level)
+    }
+
+    /// Checks whether each attachment of `messageID` is already stored inside a `.full` local `.eml`
+    /// (without reading the `.eml` file off disk).
+    func attachmentLocalStates(
+        accountID: UUID,
+        messageID: String,
+        attachments: [MailAttachmentMeta]
+    ) -> [String: AttachmentLocalState] {
+        guard !attachments.isEmpty else { return [:] }
+        let isRemoved = Self.isRemovedID(messageID)
+        let rowInfo: (level: EMLLevel, removed: Bool, storedParts: Set<String>)? = read(nil) { db in
+            let sql = """
+            SELECT m.content_key, c.level, c.removed_at IS NOT NULL FROM messages m
+            JOIN contents c ON c.account_id = m.account_id AND c.content_key = m.content_key
+            WHERE m.account_id = ?1 AND (m.message_id = ?2 OR m.native_id = ?3) LIMIT 1;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, messageID)
+            bindOptionalText(stmt, index: 3, MessageLocator.parse(messageID).cacheFallbackID)
+            guard sqlite3_step(stmt) == SQLITE_ROW,
+                  let contentKey = columnText(stmt, 0),
+                  let level = EMLLevel(rawValue: Int(sqlite3_column_int(stmt, 1))) else { return nil }
+            let removed = sqlite3_column_int(stmt, 2) != 0
+
+            var storedParts: Set<String> = []
+            let attSQL = "SELECT part_id FROM attachments WHERE account_id = ?1 AND content_key = ?2 AND stored = 1;"
+            var attStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, attSQL, -1, &attStmt, nil) == SQLITE_OK, let attStmt {
+                defer { sqlite3_finalize(attStmt) }
+                bindText(attStmt, index: 1, accountID.uuidString)
+                bindText(attStmt, index: 2, contentKey)
+                while sqlite3_step(attStmt) == SQLITE_ROW {
+                    if let part = columnText(attStmt, 0) {
+                        storedParts.insert(part)
+                    }
+                }
+            }
+            return (level, removed, storedParts)
+        }
+
+        var states: [String: AttachmentLocalState] = [:]
+        for attachment in attachments {
+            let section = attachment.id.hasPrefix("imap:")
+                ? String(attachment.id.dropFirst("imap:".count))
+                : attachment.id
+            if let info = rowInfo {
+                let isFull = info.level == .full
+                let partStored = isFull && (attachment.id.hasPrefix("imap:") || info.storedParts.contains(section) || info.storedParts.contains(attachment.id))
+                if partStored {
+                    states[attachment.id] = .cached
+                } else if isRemoved || info.removed {
+                    states[attachment.id] = .unavailable
+                } else {
+                    states[attachment.id] = .remote
+                }
+            } else {
+                states[attachment.id] = isRemoved ? .unavailable : .remote
+            }
+        }
+        return states
+    }
+
+    /// Reads local cache metadata, folder memberships, and RFC 822 header info for one message.
+    func messageMetaInfo(accountID: UUID, message: MailMessage) -> MessageMetaInfo {
+        struct DBMeta {
+            var contentKey: String?
+            var nativeID: String?
+            var rfcMessageID: String?
+            var threadID: String?
+            var level: EMLLevel?
+            var emlPath: String?
+            var emlBytes: Int64?
+            var rawSize: Int64?
+            var pinned: Bool = false
+            var removed: Bool = false
+            var updatedAt: Date?
+            var folders: [String] = []
+            var labels: [String] = []
+        }
+
+        let dbMeta: DBMeta? = read(nil) { db in
+            let sql = """
+            SELECT m.content_key, m.native_id, m.rfc_message_id, m.thread_id, m.mailbox, m.labels_json,
+                   c.level, c.eml_path, c.eml_bytes, c.raw_size, c.pinned, c.removed_at, c.updated_at
+            FROM messages m
+            LEFT JOIN contents c ON c.account_id = m.account_id AND c.content_key = m.content_key
+            WHERE m.account_id = ?1 AND (m.message_id = ?2 OR m.native_id = ?3)
+            LIMIT 1;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+            bindText(stmt, index: 2, message.id)
+            bindOptionalText(stmt, index: 3, MessageLocator.parse(message.id).cacheFallbackID)
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+
+            var meta = DBMeta()
+            meta.contentKey = columnText(stmt, 0)
+            meta.nativeID = columnText(stmt, 1)
+            meta.rfcMessageID = columnText(stmt, 2)
+            meta.threadID = columnText(stmt, 3)
+            if let mailbox = columnText(stmt, 4), !mailbox.isEmpty {
+                meta.folders.append(mailbox)
+            }
+            if let labelsJSON = columnText(stmt, 5) {
+                meta.labels.append(contentsOf: decodeStringArray(labelsJSON))
+            }
+            if sqlite3_column_type(stmt, 6) != SQLITE_NULL {
+                meta.level = EMLLevel(rawValue: Int(sqlite3_column_int(stmt, 6)))
+            }
+            meta.emlPath = columnText(stmt, 7)
+            if sqlite3_column_type(stmt, 8) != SQLITE_NULL {
+                meta.emlBytes = sqlite3_column_int64(stmt, 8)
+            }
+            if sqlite3_column_type(stmt, 9) != SQLITE_NULL {
+                meta.rawSize = sqlite3_column_int64(stmt, 9)
+            }
+            if sqlite3_column_type(stmt, 10) != SQLITE_NULL {
+                meta.pinned = sqlite3_column_int(stmt, 10) != 0
+            }
+            if sqlite3_column_type(stmt, 11) != SQLITE_NULL {
+                meta.removed = true
+            }
+            if sqlite3_column_type(stmt, 12) != SQLITE_NULL {
+                meta.updatedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 12))
+            }
+
+            if let contentKey = meta.contentKey, !contentKey.isEmpty {
+                let folderSQL = "SELECT mailbox, labels_json FROM messages WHERE account_id = ?1 AND content_key = ?2;"
+                var folderStmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, folderSQL, -1, &folderStmt, nil) == SQLITE_OK, let folderStmt {
+                    defer { sqlite3_finalize(folderStmt) }
+                    bindText(folderStmt, index: 1, accountID.uuidString)
+                    bindText(folderStmt, index: 2, contentKey)
+                    while sqlite3_step(folderStmt) == SQLITE_ROW {
+                        if let box = columnText(folderStmt, 0), !box.isEmpty, !meta.folders.contains(box) {
+                            meta.folders.append(box)
+                        }
+                        if let lj = columnText(folderStmt, 1) {
+                            for label in decodeStringArray(lj) where !meta.labels.contains(label) {
+                                meta.labels.append(label)
+                            }
+                        }
+                    }
+                }
+            }
+            return meta
+        }
+
+        var info = MessageMetaInfo(messageID: message.id, accountID: accountID)
+        info.rfcMessageID = message.rfcMessageID
+        info.threadID = message.threadID
+        if let mailbox = message.mailbox, !mailbox.isEmpty {
+            info.folders = [mailbox]
+        }
+        info.labels = message.labels
+
+        if let dbMeta {
+            info.contentKey = dbMeta.contentKey
+            info.nativeID = dbMeta.nativeID
+            if info.rfcMessageID == nil { info.rfcMessageID = dbMeta.rfcMessageID }
+            if info.threadID == nil { info.threadID = dbMeta.threadID }
+            info.localBytes = dbMeta.emlBytes
+            info.serverRawBytes = dbMeta.rawSize
+            info.isPinned = dbMeta.pinned
+            info.updatedAt = dbMeta.updatedAt
+            if !dbMeta.folders.isEmpty { info.folders = dbMeta.folders }
+            if !dbMeta.labels.isEmpty {
+                var merged = dbMeta.labels
+                for label in message.labels where !merged.contains(label) {
+                    merged.append(label)
+                }
+                info.labels = merged
+            }
+            if let level = dbMeta.level {
+                if dbMeta.removed || Self.isRemovedID(message.id) {
+                    info.storageLevel = .removedLocalCopy(level)
+                } else {
+                    switch level {
+                    case .headers: info.storageLevel = .headers
+                    case .text: info.storageLevel = .text
+                    case .full: info.storageLevel = .full
+                    }
+                }
+            }
+            if let emlPath = dbMeta.emlPath, !emlPath.isEmpty {
+                let store = (dbMeta.removed || Self.isRemovedID(message.id)) ? removedStore : emlStore
+                if let prefix = store.readPrefix(emlPath, maxBytes: 65_536) {
+                    let parsed = MessageMetaParser.parseHeaderBlock(prefix)
+                    info.rawHeaderText = parsed.rawHeaderText
+                    info.hasRawSource = true
+                    info.authentication = MessageMetaParser.parseAuthentication(headers: parsed.headers)
+                    info.replyTo = MessageMetaParser.cleanHeaderValue(parsed.headers["reply-to"])
+                    info.returnPath = MessageMetaParser.cleanHeaderValue(parsed.headers["return-path"])
+                    info.inReplyTo = MessageMetaParser.cleanHeaderValue(parsed.headers["in-reply-to"])
+                    info.listUnsubscribe = MessageMetaParser.cleanHeaderValue(parsed.headers["list-unsubscribe"])
+                    if info.rfcMessageID == nil {
+                        info.rfcMessageID = MessageMetaParser.cleanHeaderValue(parsed.headers["message-id"])
+                    }
+                }
+            }
+        }
+        return info
+    }
+
+    /// Reads the stored `.eml` source text (capped to keep UI responsive on huge multi-megabyte attachments).
+    func rawEMLPreviewText(accountID: UUID, messageID: String, maxBytes: Int = 512_000) -> (text: String, truncated: Bool)? {
+        guard let stored = storedEML(accountID: accountID, id: messageID) else { return nil }
+        let truncated = stored.data.count > maxBytes
+        let slice = truncated ? stored.data.prefix(maxBytes) : stored.data
+        let text = String(data: slice, encoding: .utf8)
+            ?? String(data: slice, encoding: .isoLatin1)
+            ?? ""
+        return (text, truncated)
+    }
+
+    // MARK: - Account Directory (Overview)
+
+    /// Deduplicated message rows (one per `content_key`) for building an account's Services & Contacts overview.
+    func directoryMessageRows(accountID: UUID, includeSpamAndTrash: Bool) -> [AccountDirectoryMessageRow] {
+        read([]) { db in
+            let filterClause = includeSpamAndTrash
+                ? ""
+                : """
+                  AND m.content_key NOT IN (
+                      SELECT content_key FROM messages
+                      WHERE account_id = ?1 AND mailbox_kind IN ('spam', 'trash')
+                  )
+                  """
+            let sql = """
+            SELECT m.content_key, m.from_addr, m.to_json, m.cc_json, m.date_ts, m.mailbox_kind, m.is_unread
+            FROM messages m
+            WHERE m.account_id = ?1
+            \(filterClause)
+            ORDER BY CASE m.mailbox_kind
+                WHEN 'inbox' THEN 0
+                WHEN 'sent' THEN 1
+                WHEN 'archive' THEN 2
+                WHEN 'all' THEN 3
+                ELSE 4
+            END, m.date_ts DESC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+
+            var seenKeys: Set<String> = []
+            var rows: [AccountDirectoryMessageRow] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let contentKey = columnText(stmt, 0), !contentKey.isEmpty else { continue }
+                guard seenKeys.insert(contentKey).inserted else { continue }
+                let from = columnText(stmt, 1) ?? ""
+                let to = decodeStringArray(columnText(stmt, 2))
+                let cc = decodeStringArray(columnText(stmt, 3))
+                let date = sqlite3_column_type(stmt, 4) == SQLITE_NULL
+                    ? nil
+                    : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4))
+                let kind = columnText(stmt, 5)
+                let isUnread = sqlite3_column_int(stmt, 6) != 0
+                rows.append(AccountDirectoryMessageRow(
+                    contentKey: contentKey,
+                    from: from,
+                    to: to,
+                    cc: cc,
+                    date: date,
+                    mailboxKind: kind,
+                    isUnread: isUnread
+                ))
+            }
+            return rows
+        }
+    }
+
+    /// Deduplicated messages (newest first) involving any email address in `addresses` for an account's directory drill-down.
+    func directoryMessages(
+        accountID: UUID,
+        accountEmail: String,
+        addresses: Set<String>,
+        includeSpamAndTrash: Bool,
+        limit: Int = 500
+    ) -> [MailSummary] {
+        guard !addresses.isEmpty else { return [] }
+        let normalizedTargets = Set(addresses.map { $0.lowercased() })
+        let selfEmail = accountEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        return read([]) { db in
+            let filterClause = includeSpamAndTrash
+                ? ""
+                : """
+                  AND m.content_key NOT IN (
+                      SELECT content_key FROM messages
+                      WHERE account_id = ?1 AND mailbox_kind IN ('spam', 'trash')
+                  )
+                  """
+            let sql = """
+            SELECT m.content_key, m.message_id, m.account_email, m.thread_id, m.from_addr, m.to_json, m.cc_json,
+                   m.subject, m.date_ts, m.snippet, m.is_unread, m.labels_json, m.mailbox, m.mailbox_kind, m.rfc_message_id
+            FROM messages m
+            WHERE m.account_id = ?1
+            \(filterClause)
+            ORDER BY m.date_ts DESC,
+                CASE m.mailbox_kind
+                    WHEN 'inbox' THEN 0
+                    WHEN 'sent' THEN 1
+                    WHEN 'archive' THEN 2
+                    WHEN 'all' THEN 3
+                    ELSE 4
+                END;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, accountID.uuidString)
+
+            var seenKeys: Set<String> = []
+            var results: [MailSummary] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let contentKey = columnText(stmt, 0), !contentKey.isEmpty else { continue }
+                guard !seenKeys.contains(contentKey) else { continue }
+                let from = columnText(stmt, 4) ?? ""
+                let to = decodeStringArray(columnText(stmt, 5))
+                let cc = decodeStringArray(columnText(stmt, 6))
+                let kind = columnText(stmt, 13)
+
+                let parsedFrom = AccountDirectoryClassifier.parseAddress(from)
+                let isSentBySelf = (parsedFrom?.email == selfEmail) || (kind == "sent")
+                let matches: Bool
+                if isSentBySelf {
+                    matches = (to + cc).contains { raw in
+                        guard let email = AccountDirectoryClassifier.parseAddress(raw)?.email else { return false }
+                        return normalizedTargets.contains(email)
+                    }
+                } else {
+                    matches = parsedFrom.map { normalizedTargets.contains($0.email) } ?? false
+                }
+                guard matches else { continue }
+                seenKeys.insert(contentKey)
+
+                guard let id = columnText(stmt, 1) else { continue }
+                let email = columnText(stmt, 2) ?? accountEmail
+                let threadID = columnText(stmt, 3)
+                let subject = columnText(stmt, 7) ?? ""
+                let date = sqlite3_column_type(stmt, 8) == SQLITE_NULL
+                    ? nil
+                    : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 8))
+                let snippet = columnText(stmt, 9) ?? ""
+                let isUnread = sqlite3_column_int(stmt, 10) != 0
+                let labels = decodeStringArray(columnText(stmt, 11))
+                let mailbox = columnText(stmt, 12)
+                let rfcID = columnText(stmt, 14)
+
+                results.append(MailSummary(
+                    id: id,
+                    accountID: accountID,
+                    accountEmail: email,
+                    threadID: threadID,
+                    from: from,
+                    to: to,
+                    subject: subject,
+                    date: date,
+                    snippet: snippet,
+                    isUnread: isUnread,
+                    labels: labels,
+                    mailbox: mailbox,
+                    mailboxKind: kind,
+                    rfcMessageID: rfcID
+                ))
+                if results.count >= limit { break }
+            }
+            return results
+        }
     }
 
     /// Writes a message's `.eml` and indexes its text. `attachments` replaces the attachment list when given;

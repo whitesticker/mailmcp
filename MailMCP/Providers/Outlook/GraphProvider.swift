@@ -1,6 +1,6 @@
 import Foundation
 
-final class GraphProvider: MailProviding, @unchecked Sendable {
+final class GraphProvider: MailProviding, AttachmentProgressProviding, @unchecked Sendable {
     private let account: MailAccount
     private var tokens: OAuthTokens
     private let onTokens: @MainActor (OAuthTokens) -> Void
@@ -263,7 +263,24 @@ final class GraphProvider: MailProviding, @unchecked Sendable {
     }
 
     func getAttachment(messageID: String, attachmentID: String) async throws -> MailAttachmentData {
-        let json = try await getJSON(path: "me/messages/\(messageID)/attachments/\(attachmentID)")
+        try await getAttachment(messageID: messageID, attachmentID: attachmentID, expectedSize: nil, onProgress: { _ in })
+    }
+
+    func getAttachment(
+        messageID: String,
+        attachmentID: String,
+        expectedSize: Int?,
+        onProgress: @escaping @Sendable (Double?) -> Void
+    ) async throws -> MailAttachmentData {
+        let estimatedHTTPBytes = expectedSize.map { Int64(Double($0) * 1.35) + 512 }
+        let data = try await authorizedWithProgress(
+            path: "me/messages/\(messageID)/attachments/\(attachmentID)",
+            expectedBytes: estimatedHTTPBytes,
+            onProgress: onProgress
+        )
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw MailMCPError.provider("Graph returned non-JSON")
+        }
         return MailAttachmentData(
             meta: MailAttachmentMeta(
                 id: attachmentID,
@@ -436,6 +453,43 @@ final class GraphProvider: MailProviding, @unchecked Sendable {
             tokens = try await OAuthClient.refresh(tokens: tokens)
             await MainActor.run { onTokens(tokens) }
             let retry = try await HTTPJSON.request(url: url, method: method, token: tokens.accessToken, body: body, headers: headers)
+            if !(200..<300).contains(retry.1.statusCode) {
+                throw MailMCPError.provider(String(data: retry.0, encoding: .utf8) ?? "Graph HTTP \(retry.1.statusCode)")
+            }
+            return retry.0
+        }
+        if !(200..<300).contains(response.statusCode) {
+            throw MailMCPError.provider(String(data: data, encoding: .utf8) ?? "Graph HTTP \(response.statusCode)")
+        }
+        return data
+    }
+
+    private func authorizedWithProgress(
+        path: String,
+        expectedBytes: Int64?,
+        onProgress: @escaping @Sendable (Double?) -> Void
+    ) async throws -> Data {
+        try await refreshIfNeeded()
+        guard let url = URL(string: "https://graph.microsoft.com/v1.0/\(path)") else {
+            throw MailMCPError.provider("Bad Graph URL")
+        }
+        let (data, response) = try await HTTPJSON.requestWithProgress(
+            url: url,
+            method: "GET",
+            token: tokens.accessToken,
+            expectedBytes: expectedBytes,
+            onProgress: onProgress
+        )
+        if response.statusCode == 401 {
+            tokens = try await OAuthClient.refresh(tokens: tokens)
+            await MainActor.run { onTokens(tokens) }
+            let retry = try await HTTPJSON.requestWithProgress(
+                url: url,
+                method: "GET",
+                token: tokens.accessToken,
+                expectedBytes: expectedBytes,
+                onProgress: onProgress
+            )
             if !(200..<300).contains(retry.1.statusCode) {
                 throw MailMCPError.provider(String(data: retry.0, encoding: .utf8) ?? "Graph HTTP \(retry.1.statusCode)")
             }

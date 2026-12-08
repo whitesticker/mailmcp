@@ -49,9 +49,24 @@ enum AttachmentFiles {
     }
 
     /// Fetches an attachment off the main thread and writes it to `url`, marked as downloaded like Mail's files.
-    static func write(_ attachmentID: String, filename: String, messageID: String, from mail: any MailProviding, to url: URL) async throws {
+    static func write(
+        _ attachmentID: String,
+        filename: String,
+        messageID: String,
+        expectedSize: Int? = nil,
+        from mail: any MailProviding,
+        to url: URL,
+        onProgress: (@Sendable (Double?) -> Void)? = nil
+    ) async throws {
         try await Task.detached(priority: .userInitiated) {
-            try await fetch(attachmentID, filename: filename, messageID: messageID, from: mail).write(to: url, options: .atomic)
+            try await fetch(
+                attachmentID,
+                filename: filename,
+                messageID: messageID,
+                expectedSize: expectedSize,
+                from: mail,
+                onProgress: onProgress
+            ).write(to: url, options: .atomic)
         }.value
         markQuarantined(url)
     }
@@ -99,12 +114,31 @@ enum AttachmentFiles {
         return item
     }
 
-    private static func fetch(_ attachmentID: String, filename: String, messageID: String, from mail: any MailProviding) async throws -> Data {
+    private static func fetch(
+        _ attachmentID: String,
+        filename: String,
+        messageID: String,
+        expectedSize: Int?,
+        from mail: any MailProviding,
+        onProgress: (@Sendable (Double?) -> Void)?
+    ) async throws -> Data {
         if let cached = mail as? CachedMailProvider,
-           let part = try await cached.attachmentBytes(messageID: messageID, attachmentID: attachmentID) {
+           let part = try await cached.attachmentBytes(messageID: messageID, attachmentID: attachmentID, onProgress: onProgress) {
             return part.data
         }
-        let payload = try await mail.getAttachment(messageID: messageID, attachmentID: attachmentID)
+        let payload: MailAttachmentData
+        if let progressive = mail as? any AttachmentProgressProviding {
+            payload = try await progressive.getAttachment(
+                messageID: messageID,
+                attachmentID: attachmentID,
+                expectedSize: expectedSize,
+                onProgress: onProgress ?? { _ in }
+            )
+        } else {
+            onProgress?(nil)
+            payload = try await mail.getAttachment(messageID: messageID, attachmentID: attachmentID)
+            onProgress?(1)
+        }
         var base64 = payload.dataBase64
         if base64.count % 4 != 0 {
             base64 += String(repeating: "=", count: 4 - base64.count % 4)
@@ -126,6 +160,34 @@ enum AttachmentFiles {
     }
 }
 
+enum AttachmentDownloadState: Equatable, Sendable {
+    case idle
+    case downloading(progress: Double?)
+    case failed(String)
+
+    var isDownloading: Bool {
+        if case .downloading = self { return true }
+        return false
+    }
+}
+
+struct AttachmentBatchProgress: Equatable, Sendable {
+    var completed: Int
+    var total: Int
+    var currentFilename: String
+
+    var fraction: Double {
+        guard total > 0 else { return 0 }
+        return min(max(Double(completed) / Double(total), 0), 1)
+    }
+}
+
+struct AttachmentFailureBanner: Equatable, Sendable {
+    var attachment: MailAttachmentMeta
+    var message: String
+    var destinationURL: URL?
+}
+
 /// Attachments the way Mail shows them: file icons with name and size under the message. Click selects; Space
 /// opens Quick Look and the arrow keys step through; double-click opens in the default app; dragging or the context
 /// menu saves.
@@ -137,17 +199,69 @@ struct AttachmentStrip: View {
     @StateObject private var preview = AttachmentPreviewController()
 
     var body: some View {
+        let batch = model.saveAllProgress[message.id]
+        let failure = model.attachmentFailures[message.id]
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "paperclip")
                 Text(summary)
+                if let batch {
+                    HStack(spacing: 6) {
+                        ProgressView(value: batch.fraction)
+                            .progressViewStyle(.linear)
+                            .frame(width: 72)
+                        Text("Saving \(min(batch.completed + 1, batch.total)) of \(batch.total)…")
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 4)
+                }
                 Spacer(minLength: 8)
-                Button("Save All…") { model.saveAllAttachments(in: message) }
-                    .buttonStyle(.borderless)
-                    .help("Save every attachment to a folder you choose")
+                Button(batch != nil ? "Saving…" : "Save All…") {
+                    model.saveAllAttachments(in: message)
+                }
+                .buttonStyle(.borderless)
+                .disabled(batch != nil)
+                .help("Save every attachment to a folder you choose")
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+
+            if let failure {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Text("\(failure.attachment.filename): \(failure.message)")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Retry") {
+                        model.retryAttachmentFailure(in: message)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    Button {
+                        model.dismissAttachmentFailure(for: message.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Dismiss")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.red.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Color.red.opacity(0.22), lineWidth: 1)
+                )
+            }
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 4) {
                     ForEach(Array(message.attachments.enumerated()), id: \.element.id) { index, attachment in
@@ -168,11 +282,15 @@ struct AttachmentStrip: View {
                 onOpen: { if let selection { open(selection) } }
             )
         )
-        .onAppear(perform: configurePreview)
+        .onAppear {
+            configurePreview()
+            model.refreshAttachmentLocalStates(for: message)
+        }
         .onDisappear { preview.reset() }
         .onChange(of: message.id) { _, _ in
             selection = nil
             configurePreview()
+            model.refreshAttachmentLocalStates(for: message)
         }
     }
 
@@ -185,10 +303,32 @@ struct AttachmentStrip: View {
 
     private func tile(_ attachment: MailAttachmentMeta, index: Int) -> some View {
         let selected = selection == index
+        let downloadState = model.attachmentDownloadState(messageID: message.id, attachmentID: attachment.id)
+        let localState = model.attachmentLocalState(messageID: message.id, attachmentID: attachment.id)
+        let isUnavailable = localState == .unavailable && !downloadState.isDownloading
+
         return VStack(spacing: 3) {
-            Image(nsImage: AttachmentFiles.icon(for: attachment))
-                .resizable()
-                .frame(width: 44, height: 44)
+            ZStack {
+                Image(nsImage: AttachmentFiles.icon(for: attachment))
+                    .resizable()
+                    .frame(width: 44, height: 44)
+                    .opacity(downloadState.isDownloading ? 0.42 : (isUnavailable ? 0.45 : 1.0))
+
+                switch downloadState {
+                case .downloading(let progress):
+                    AttachmentProgressRing(progress: progress)
+                case .failed:
+                    badgeOverlay(systemImage: "exclamationmark.circle.fill", tint: .red)
+                case .idle:
+                    if localState == .remote {
+                        badgeOverlay(systemImage: "icloud.and.arrow.down", tint: .secondary)
+                    } else if localState == .unavailable {
+                        badgeOverlay(systemImage: "exclamationmark.icloud", tint: .orange)
+                    }
+                }
+            }
+            .frame(width: 46, height: 46)
+
             Text(attachment.filename)
                 .font(.caption)
                 .lineLimit(2)
@@ -196,8 +336,19 @@ struct AttachmentStrip: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 3)
                 .background(RoundedRectangle(cornerRadius: 3).fill(selected ? Color.accentColor : .clear))
-                .foregroundStyle(selected ? Color.white : Color.primary)
-            if let size = attachment.size {
+                .foregroundStyle(selected ? Color.white : (isUnavailable ? Color.secondary : Color.primary))
+
+            if case .downloading(let progress) = downloadState {
+                Text(progress.map { "Downloading \(Int(($0 * 100).rounded()))%" } ?? "Downloading…")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Color.accentColor)
+                    .lineLimit(1)
+            } else if isUnavailable {
+                Text("Not cached")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+            } else if let size = attachment.size {
                 Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -215,14 +366,57 @@ struct AttachmentStrip: View {
                 select(index)
                 preview.show(at: index)
             }
+            .disabled(isUnavailable)
             Button("Open") { open(index) }
+                .disabled(isUnavailable)
             Divider()
             Button("Save…") { model.saveAttachment(attachment, in: message) }
+                .disabled(isUnavailable)
             Button("Save All…") { model.saveAllAttachments(in: message) }
         }
-        .help("\(attachment.filename) — Space to preview, double-click to open, drag to save")
+        .help(tileHelp(attachment: attachment, localState: localState, downloadState: downloadState))
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+    }
+
+    private func badgeOverlay(systemImage: String, tint: Color) -> some View {
+        VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                Image(systemName: systemImage)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .padding(3)
+                    .background(.regularMaterial, in: Circle())
+                    .overlay(Circle().stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
+            }
+        }
+    }
+
+    private func tileHelp(
+        attachment: MailAttachmentMeta,
+        localState: AttachmentLocalState,
+        downloadState: AttachmentDownloadState
+    ) -> String {
+        switch downloadState {
+        case .downloading(let progress):
+            if let progress {
+                return "\(attachment.filename) — Downloading (\(Int((progress * 100).rounded()))%)"
+            }
+            return "\(attachment.filename) — Downloading from server…"
+        case .failed(let error):
+            return "\(attachment.filename) — Download failed: \(error)"
+        case .idle:
+            switch localState {
+            case .cached:
+                return "\(attachment.filename) (stored on this Mac) — Space to preview, double-click to open, drag to save"
+            case .remote:
+                return "\(attachment.filename) (on server — downloads when opened or saved) — Space to preview, double-click to open"
+            case .unavailable:
+                return "\(attachment.filename) — Not cached before this message was removed from the server"
+            }
+        }
     }
 
     private func configurePreview() {
@@ -272,6 +466,35 @@ struct AttachmentStrip: View {
         guard message.attachments.indices.contains(index) else { return }
         select(index)
         model.openAttachment(message.attachments[index], in: message)
+    }
+}
+
+private struct AttachmentProgressRing: View {
+    let progress: Double?
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(.regularMaterial)
+                .frame(width: 26, height: 26)
+                .overlay(Circle().stroke(Color.primary.opacity(0.1), lineWidth: 0.5))
+
+            if let progress {
+                Circle()
+                    .stroke(Color.primary.opacity(0.16), lineWidth: 2.5)
+                    .frame(width: 18, height: 18)
+                Circle()
+                    .trim(from: 0, to: min(max(progress, 0.04), 1))
+                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 18, height: 18)
+                    .animation(.easeOut(duration: 0.12), value: progress)
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.75)
+            }
+        }
     }
 }
 

@@ -38,6 +38,15 @@ final class EMLStore: @unchecked Sendable {
         return try? Data(contentsOf: root.appendingPathComponent(relativePath))
     }
 
+    /// Reads only the leading bytes of a stored `.eml` (for fast header inspection without loading large attachments).
+    func readPrefix(_ relativePath: String, maxBytes: Int = 65_536) -> Data? {
+        guard !relativePath.isEmpty, maxBytes > 0 else { return nil }
+        let url = root.appendingPathComponent(relativePath)
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        return try? handle.read(upToCount: maxBytes)
+    }
+
     func delete(_ relativePath: String) {
         guard !relativePath.isEmpty else { return }
         try? fileManager.removeItem(at: root.appendingPathComponent(relativePath))
