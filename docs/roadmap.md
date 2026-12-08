@@ -1,5 +1,12 @@
 # Roadmap
 
+## MCP Token Efficiency
+
+Investigate ways to reduce token consumption for invoking agents by making MCP tool return payloads more compact and selective without losing needed context.
+
+- [ ] **Audit tool response payloads:** measure token usage across `search_messages`, `list_messages`, `get_message`, `get_thread`, `list_folders`, and `list_accounts` (repeated fields, verbose keys, HTML/boilerplate bloat, quoted reply chains, redundant account metadata).
+- [ ] **Compact & field-selectable responses:** evaluate concise response formats, optional `fields` / `format` parameters (e.g. `compact` vs `full`), smarter body/quote trimming, and deduplicating repeated thread/account headers.
+
 ## Gmail OAuth
 
 Try connecting a Gmail mailbox with Google OAuth instead of an IMAP app password. Current scopes are `gmail.modify` and `gmail.send`.
