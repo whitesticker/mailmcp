@@ -2,7 +2,7 @@ import Combine
 import SwiftUI
 
 enum GlobalSearchTab: String, CaseIterable, Identifiable {
-    case filters = "Filters"
+    case filters = "Accounts"
     case saved = "Saved"
     var id: String { rawValue }
 }
@@ -612,7 +612,7 @@ struct GlobalSearchMiddleColumn: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Picker("Search Sidebar", selection: $model.middleTab) {
-                    Text("Filters").tag(GlobalSearchTab.filters)
+                    Text("Accounts").tag(GlobalSearchTab.filters)
                     Text(model.pinnedSearches.isEmpty ? "Saved" : "Saved (\(model.pinnedSearches.count))")
                         .tag(GlobalSearchTab.saved)
                 }
@@ -637,7 +637,7 @@ struct GlobalSearchMiddleColumn: View {
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
         }
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(Color(nsColor: .controlBackgroundColor).ignoresSafeArea(edges: .top))
         .onAppear {
             model.start(appState: appState)
             for account in accounts where appState.mailFolders(for: account).isEmpty {
@@ -1007,6 +1007,7 @@ struct GlobalSearchDetailView: View {
     @AppStorage("reader.listColumnWidth") private var listWidth: Double = 340
     @FocusState private var searchFocused: Bool
     @State private var showFreshnessPopover = false
+    @State private var showSyntaxPopover = false
 
     private static let listRange: ClosedRange<Double> = 240...600
     private static let readerMinWidth: Double = 300
@@ -1025,8 +1026,6 @@ struct GlobalSearchDetailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            searchInputHeader
-            Divider()
             GlobalQuickFilterBar(model: model)
             Divider()
 
@@ -1042,6 +1041,11 @@ struct GlobalSearchDetailView: View {
                         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
                 }
+            }
+        }
+        .toolbar {
+            DetailSearchToolbar {
+                searchInputField
             }
         }
         .overlay(alignment: .bottom) {
@@ -1070,7 +1074,6 @@ struct GlobalSearchDetailView: View {
         .onChange(of: model.selectedHitID) { _, newValue in
             model.selectHit(newValue)
         }
-        .toolbar { ReaderToolbar(model: model.activeReader) }
         .modifier(ReaderAlerts(model: model.alertingReader))
     }
 
@@ -1080,74 +1083,89 @@ struct GlobalSearchDetailView: View {
         }
     }
 
-    private var searchInputHeader: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("Search across all mail… (Return saves to Recent)", text: $model.criteria.query)
-                    .textFieldStyle(.plain)
-                    .font(.title3)
-                    .focused($searchFocused)
-                    .onChange(of: model.criteria.query) { _, _ in model.queryChanged() }
-                    .onSubmit {
-                        model.recordCurrentSearch(pinImmediately: false)
-                        model.runSearch(debounced: false)
-                    }
-
-                if !model.criteria.query.isEmpty {
-                    Button {
-                        model.criteria.query = ""
-                        model.queryChanged()
-                        searchFocused = true
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Clear search text")
+    private var searchInputField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.body)
+                .foregroundStyle(.secondary)
+            TextField("Search across all mail… (Return saves to Recent)", text: $model.criteria.query)
+                .textFieldStyle(.plain)
+                .font(.title3)
+                .focused($searchFocused)
+                .onChange(of: model.criteria.query) { _, _ in model.queryChanged() }
+                .onSubmit {
+                    model.recordCurrentSearch(pinImmediately: false)
+                    model.runSearch(debounced: false)
                 }
 
-                if !model.criteria.isEmpty {
-                    Button {
-                        model.recordCurrentSearch(pinImmediately: true)
-                    } label: {
-                        Image(systemName: "pin")
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Pin current query and filters to Saved Searches")
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.14), lineWidth: 1))
-
-            // Syntax hints for operators NOT present on the Quick Filter bar
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    Text("Syntax:")
-                        .font(.caption2)
+            if !model.criteria.query.isEmpty {
+                Button {
+                    model.criteria.query = ""
+                    model.queryChanged()
+                    searchFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Clear search text")
+            }
+
+            if !model.criteria.isEmpty {
+                Button {
+                    model.recordCurrentSearch(pinImmediately: true)
+                } label: {
+                    Image(systemName: "pin")
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .help("Pin current query and filters to Saved Searches")
+            }
+
+            Button {
+                showSyntaxPopover.toggle()
+            } label: {
+                Image(systemName: "questionmark.circle")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Search syntax operators")
+            .popover(isPresented: $showSyntaxPopover, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Search Operators")
+                        .font(.headline)
                     ForEach(Self.syntaxHints, id: \.label) { hint in
-                        Button(hint.label) {
+                        Button {
                             model.appendSyntaxToken(hint.insert)
+                            showSyntaxPopover = false
                             searchFocused = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(hint.label)
+                                    .font(.caption.monospaced().weight(.medium))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                                Text(hint.help)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
                         }
-                        .font(.caption2.monospaced())
                         .buttonStyle(.plain)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.12), in: Capsule())
-                        .help(hint.help)
                     }
                 }
+                .padding(12)
+                .frame(width: 340)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .frame(minWidth: 220, maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.primary.opacity(0.14), lineWidth: 1))
     }
 
     private var resultsListPane: some View {

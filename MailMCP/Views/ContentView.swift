@@ -72,6 +72,7 @@ struct ContentView: View {
     @State private var renamingTag: TagSummary?
     @State private var deletingTag: TagSummary?
     @StateObject private var globalSearchModel = GlobalSearchModel()
+    @StateObject private var ordersModel = OrdersModel()
     var body: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
             VStack(spacing: 0) {
@@ -81,6 +82,9 @@ struct ContentView: View {
                         Label("Search", systemImage: "magnifyingglass")
                             .badge(globalSearchModel.criteria.isEmpty ? 0 : globalSearchModel.totalMatching)
                             .tag(ContentSelection.search)
+                        Label("Orders", systemImage: "shippingbox")
+                            .badge(ordersModel.activeCount)
+                            .tag(ContentSelection.orders)
                     }
                     if !appState.pendingSends.isEmpty {
                         Section("Needs confirmation") {
@@ -138,6 +142,8 @@ struct ContentView: View {
                 switch selected {
                 case .search:
                     GlobalSearchMiddleColumn(model: globalSearchModel)
+                case .orders:
+                    OrdersFilterColumn(model: ordersModel)
                 case .settings:
                     SettingsItemList(item: $settingsItem)
                 case .pending:
@@ -161,6 +167,8 @@ struct ContentView: View {
                 switch selected {
                 case .search:
                     GlobalSearchDetailView(model: globalSearchModel)
+                case .orders:
+                    OrdersDetailView(model: ordersModel)
                 case .settings:
                     SettingsItemDetail(item: settingsItem)
                 case .pending:
@@ -227,6 +235,8 @@ struct ContentView: View {
         switch selected {
         case .search:
             return "Search"
+        case .orders:
+            return "Orders"
         case .settings:
             return "Settings"
         case .pending:
@@ -877,6 +887,7 @@ struct AccountDetailView: View {
 
 enum ContentSelection: Hashable {
     case search
+    case orders
     case settings
     case pending
     case account(UUID)

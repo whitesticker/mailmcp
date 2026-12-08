@@ -269,9 +269,9 @@ struct OnboardingView: View {
 
     private var currentVaultSubtitle: String {
         if let customVaultURL {
-            return customVaultURL.path
+            return Paths.friendlyDisplayPath(customVaultURL.path)
         }
-        return selectedUnlockVault?.localPath ?? Paths.defaultVaultURL.path
+        return selectedUnlockVault?.displayPath ?? Paths.friendlyDisplayPath(Paths.defaultVaultURL.path)
     }
 
     // MARK: - Create New Vault Mode

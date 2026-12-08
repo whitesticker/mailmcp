@@ -1921,6 +1921,138 @@ final class MailboxCacheStore: @unchecked Sendable {
         notifyChange()
     }
 
+    /// Exports local tags and tag assignments scoped to `accountIDs` for encrypted cross-device state sync.
+    func exportSyncedTags(accountIDs: [UUID], deviceID: String) -> (
+        tags: [String: SyncedTagDefinition],
+        messageTags: [String: SyncedMessageTag],
+        threadTags: [String: SyncedThreadTag]
+    ) {
+        let allowedAccounts = Set(accountIDs.map(\.uuidString))
+        return read(([:], [:], [:])) { db in
+            var tags: [String: SyncedTagDefinition] = [:]
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT key, name, color, created_at FROM tagdb.tags;", -1, &stmt, nil) == SQLITE_OK, let stmt {
+                defer { sqlite3_finalize(stmt) }
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let key = columnText(stmt, 0) ?? ""
+                    let name = columnText(stmt, 1) ?? ""
+                    let color = columnText(stmt, 2)
+                    let created = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+                    tags[key] = SyncedTagDefinition(key: key, name: name, color: color, updatedAt: created, deleted: false, deviceID: deviceID)
+                }
+            }
+
+            var messageTags: [String: SyncedMessageTag] = [:]
+            var mStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT account_id, content_key, tag_key, source, created_at FROM tagdb.message_tags;", -1, &mStmt, nil) == SQLITE_OK, let mStmt {
+                defer { sqlite3_finalize(mStmt) }
+                while sqlite3_step(mStmt) == SQLITE_ROW {
+                    let acc = columnText(mStmt, 0) ?? ""
+                    guard allowedAccounts.isEmpty || allowedAccounts.contains(acc) else { continue }
+                    let rec = SyncedMessageTag(
+                        accountID: acc,
+                        contentKey: columnText(mStmt, 1) ?? "",
+                        tagKey: columnText(mStmt, 2) ?? "",
+                        source: columnText(mStmt, 3) ?? "user",
+                        updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(mStmt, 4)),
+                        deleted: false,
+                        deviceID: deviceID
+                    )
+                    messageTags[rec.compositeKey] = rec
+                }
+            }
+
+            var threadTags: [String: SyncedThreadTag] = [:]
+            var tStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT account_id, thread_key, tag_key, source, created_at FROM tagdb.thread_tags;", -1, &tStmt, nil) == SQLITE_OK, let tStmt {
+                defer { sqlite3_finalize(tStmt) }
+                while sqlite3_step(tStmt) == SQLITE_ROW {
+                    let acc = columnText(tStmt, 0) ?? ""
+                    guard allowedAccounts.isEmpty || allowedAccounts.contains(acc) else { continue }
+                    let rec = SyncedThreadTag(
+                        accountID: acc,
+                        threadKey: columnText(tStmt, 1) ?? "",
+                        tagKey: columnText(tStmt, 2) ?? "",
+                        source: columnText(tStmt, 3) ?? "user",
+                        updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(tStmt, 4)),
+                        deleted: false,
+                        deviceID: deviceID
+                    )
+                    threadTags[rec.compositeKey] = rec
+                }
+            }
+            return (tags, messageTags, threadTags)
+        }
+    }
+
+    /// Applies merged cross-device tag definitions and assignments into `tagdb`.
+    func applySyncedTags(
+        tags: [String: SyncedTagDefinition],
+        messageTags: [String: SyncedMessageTag],
+        threadTags: [String: SyncedThreadTag],
+        accountIDs: [UUID]
+    ) {
+        guard !tags.isEmpty || !messageTags.isEmpty || !threadTags.isEmpty else { return }
+        let allowedAccounts = Set(accountIDs.map(\.uuidString))
+        var changed = false
+        write(()) { db in
+            exec("BEGIN IMMEDIATE TRANSACTION;", on: db)
+            for tag in tags.values {
+                if tag.deleted {
+                    run("DELETE FROM tagdb.tags WHERE key = ?1;", [.text(tag.key)], on: db)
+                    if sqlite3_changes(db) > 0 { changed = true }
+                } else {
+                    let colorParam: SQLBindValue = tag.color.map { .text($0) } ?? .null
+                    run(
+                        """
+                        INSERT INTO tagdb.tags (key, name, color, created_at) VALUES (?1, ?2, ?3, ?4)
+                        ON CONFLICT(key) DO UPDATE SET name = excluded.name, color = COALESCE(excluded.color, tagdb.tags.color);
+                        """,
+                        [.text(tag.key), .text(tag.name), colorParam, .double(tag.updatedAt.timeIntervalSince1970)],
+                        on: db
+                    )
+                    if sqlite3_changes(db) > 0 { changed = true }
+                }
+            }
+            for mt in messageTags.values where allowedAccounts.isEmpty || allowedAccounts.contains(mt.accountID) {
+                if mt.deleted {
+                    run(
+                        "DELETE FROM tagdb.message_tags WHERE account_id = ?1 AND content_key = ?2 AND tag_key = ?3;",
+                        [.text(mt.accountID), .text(mt.contentKey), .text(mt.tagKey)],
+                        on: db
+                    )
+                } else {
+                    run(
+                        "INSERT OR IGNORE INTO tagdb.message_tags (account_id, content_key, tag_key, source, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+                        [.text(mt.accountID), .text(mt.contentKey), .text(mt.tagKey), .text(mt.source), .double(mt.updatedAt.timeIntervalSince1970)],
+                        on: db
+                    )
+                }
+                if sqlite3_changes(db) > 0 { changed = true }
+            }
+            for tt in threadTags.values where allowedAccounts.isEmpty || allowedAccounts.contains(tt.accountID) {
+                if tt.deleted {
+                    run(
+                        "DELETE FROM tagdb.thread_tags WHERE account_id = ?1 AND thread_key = ?2 AND tag_key = ?3;",
+                        [.text(tt.accountID), .text(tt.threadKey), .text(tt.tagKey)],
+                        on: db
+                    )
+                } else {
+                    run(
+                        "INSERT OR IGNORE INTO tagdb.thread_tags (account_id, thread_key, tag_key, source, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+                        [.text(tt.accountID), .text(tt.threadKey), .text(tt.tagKey), .text(tt.source), .double(tt.updatedAt.timeIntervalSince1970)],
+                        on: db
+                    )
+                }
+                if sqlite3_changes(db) > 0 { changed = true }
+            }
+            exec("COMMIT;", on: db)
+        }
+        if changed {
+            notifyChange()
+        }
+    }
+
     // MARK: - Local Search
 
     func search(

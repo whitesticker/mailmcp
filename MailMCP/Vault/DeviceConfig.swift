@@ -22,6 +22,20 @@ struct VaultDescriptor: Codable, Identifiable, Hashable, Sendable {
         guard let syncPath, !syncPath.isEmpty else { return nil }
         return URL(fileURLWithPath: syncPath, isDirectory: true).appendingPathComponent("MailMCP.vault")
     }
+
+    /// Encrypted per-device state folder (`<syncFolder>/state/`) beside `MailMCP.vault`.
+    var stateDirectoryURL: URL? {
+        guard let syncPath, !syncPath.isEmpty else { return nil }
+        return URL(fileURLWithPath: syncPath, isDirectory: true).appendingPathComponent("state", isDirectory: true)
+    }
+
+    /// Friendly location shown on the Unlock screen and Vault list (prefers synced iCloud folder over internal local mirror).
+    var displayPath: String {
+        if let syncPath, !syncPath.isEmpty {
+            return Paths.friendlyDisplayPath(syncPath)
+        }
+        return Paths.friendlyDisplayPath(localPath)
+    }
 }
 
 struct VaultRegistry: Codable, Sendable {
@@ -31,6 +45,10 @@ struct VaultRegistry: Codable, Sendable {
     var keepRunningOnCommandQ: Bool
     var persistToolHistory: Bool
     var toolHistoryLimit: Int
+    /// Obsidian-style top-level sync root folder (defaults to `iCloud Drive/MailMCP` when nil).
+    var cloudSyncRootPath: String?
+    /// Stable per-Mac identifier so each device writes its own `state/device-<id>.enc` without conflicts.
+    var deviceID: String
 
     static let empty = VaultRegistry(
         vaults: [],
@@ -41,6 +59,7 @@ struct VaultRegistry: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case vaults, activeID, mcpExposure, keepRunningOnCommandQ, persistToolHistory, toolHistoryLimit
+        case cloudSyncRootPath, deviceID
     }
 
     init(
@@ -49,7 +68,9 @@ struct VaultRegistry: Codable, Sendable {
         mcpExposure: MCPExposure,
         keepRunningOnCommandQ: Bool = true,
         persistToolHistory: Bool = false,
-        toolHistoryLimit: Int = MCPCallLog.defaultHistoryLimit
+        toolHistoryLimit: Int = MCPCallLog.defaultHistoryLimit,
+        cloudSyncRootPath: String? = nil,
+        deviceID: String = UUID().uuidString
     ) {
         self.vaults = vaults
         self.activeID = activeID
@@ -57,6 +78,8 @@ struct VaultRegistry: Codable, Sendable {
         self.keepRunningOnCommandQ = keepRunningOnCommandQ
         self.persistToolHistory = persistToolHistory
         self.toolHistoryLimit = MCPCallLog.clampedLimit(toolHistoryLimit)
+        self.cloudSyncRootPath = cloudSyncRootPath
+        self.deviceID = deviceID
     }
 
     init(from decoder: Decoder) throws {
@@ -69,6 +92,8 @@ struct VaultRegistry: Codable, Sendable {
         toolHistoryLimit = MCPCallLog.clampedLimit(
             try container.decodeIfPresent(Int.self, forKey: .toolHistoryLimit) ?? MCPCallLog.defaultHistoryLimit
         )
+        cloudSyncRootPath = try container.decodeIfPresent(String.self, forKey: .cloudSyncRootPath)
+        deviceID = try container.decodeIfPresent(String.self, forKey: .deviceID) ?? UUID().uuidString
     }
 
     var active: VaultDescriptor? {
@@ -227,6 +252,76 @@ enum Paths {
 
     static var removedMailDirectory: URL {
         applicationSupport.appendingPathComponent("removed-mail.noindex", isDirectory: true)
+    }
+
+    static var orderAICacheURL: URL {
+        applicationSupport.appendingPathComponent("order-ai-cache.json")
+    }
+
+    static var orderListCacheURL: URL {
+        applicationSupport.appendingPathComponent("order-list-cache.json")
+    }
+
+    static var orderOverridesURL: URL {
+        applicationSupport.appendingPathComponent("order-overrides.json")
+    }
+
+    static var orderFeedbackURL: URL {
+        applicationSupport.appendingPathComponent("order-feedback.json")
+    }
+
+    static var orderIntelligenceSettingsURL: URL {
+        applicationSupport.appendingPathComponent("order-intelligence-settings.json")
+    }
+
+    /// Default Obsidian-style top-level app folder in iCloud Drive (`iCloud Drive/MailMCP/`).
+    static var defaultICloudRootURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
+            .appendingPathComponent("MailMCP", isDirectory: true)
+    }
+
+    static var isICloudDriveAvailable: Bool {
+        let cloudDocs = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: cloudDocs.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    static func effectiveCloudRootURL(customPath: String?) -> URL {
+        if let customPath, !customPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return URL(fileURLWithPath: customPath, isDirectory: true)
+        }
+        return defaultICloudRootURL
+    }
+
+    static func sanitizedFolderName(_ raw: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+        let parts = raw.components(separatedBy: forbidden).joined(separator: "-")
+        let trimmed = parts.trimmingCharacters(in: .whitespacesAndNewlines.union(.init(charactersIn: ".")))
+        return trimmed.isEmpty ? "Personal" : trimmed
+    }
+
+    /// One subfolder per vault inside the top-level cloud root (e.g. `iCloud Drive/MailMCP/Personal/`).
+    static func defaultVaultSyncFolder(vaultName: String, customRootPath: String? = nil) -> URL {
+        effectiveCloudRootURL(customPath: customRootPath)
+            .appendingPathComponent(sanitizedFolderName(vaultName), isDirectory: true)
+    }
+
+    static func friendlyDisplayPath(_ path: String) -> String {
+        let cloudDocs = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs").path
+        if path == cloudDocs {
+            return "iCloud Drive"
+        }
+        if path.hasPrefix(cloudDocs + "/") {
+            return "iCloud Drive/" + String(path.dropFirst(cloudDocs.count + 1))
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path.hasPrefix(home + "/") {
+            return "~/" + String(path.dropFirst(home.count + 1))
+        }
+        return path
     }
 
     static func localVaultURL(id: UUID) -> URL {

@@ -1529,6 +1529,7 @@ struct ReaderRowMenu: View {
         Menu(conversation && row.count > 1 ? "Tag Conversation" : "Tag") {
             TagMenuItems(model: model, id: message.id, conversation: conversation)
         }
+        MarkAsOrderMenuItems(accountID: message.accountID, messageID: message.id)
         Divider()
         if model.canArchive {
             Button("Archive") { model.remove(id: message.id, .archive) }
@@ -2053,6 +2054,7 @@ private struct MessageDetail: View {
             if !allowRemote, let html = message.bodyHTML, MailBodyDocument.hasRemoteContent(html) {
                 remoteContentBanner
             }
+            MessageTrackingBanner(message: message)
             Divider()
             if stacked {
                 let quoted = MailBodyDocument.hasQuotedHistory(message)
@@ -2102,6 +2104,7 @@ private struct MessageDetail: View {
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    MarkAsOrderHeaderMenu(accountID: message.accountID, messageID: message.id)
                     copyLinkButton
                 }
             }
@@ -2128,7 +2131,10 @@ private struct MessageDetail: View {
                 }
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if stacked { copyLinkButton }
+                if stacked {
+                    MarkAsOrderHeaderMenu(accountID: message.accountID, messageID: message.id)
+                    copyLinkButton
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

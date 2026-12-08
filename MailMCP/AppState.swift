@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import IOKit.ps
 import SwiftUI
@@ -47,6 +48,7 @@ struct MessageOpenRequest: Identifiable, Equatable {
 enum SettingsPane: String, CaseIterable, Identifiable {
     case safety
     case sync
+    case intelligence
     case cache
     case oauth
     case vault
@@ -58,6 +60,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .safety: return "Safety"
         case .sync: return "Sync"
+        case .intelligence: return "Order Intelligence"
         case .cache: return "Storage"
         case .oauth: return "OAuth"
         case .vault: return "Vault"
@@ -69,6 +72,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .safety: return "lock.shield"
         case .sync: return "arrow.triangle.2.circlepath"
+        case .intelligence: return "shippingbox"
         case .cache: return "internaldrive"
         case .oauth: return "key"
         case .vault: return "externaldrive"
@@ -127,6 +131,16 @@ final class AppState: ObservableObject {
     private var statsRefresh: Task<Void, Never>?
     private var statsRefreshAgain = false
     @Published private(set) var statsGeneration = 0
+    @Published var orderIntelligenceSettings: OrderIntelligenceSettings = OrderIntelligenceSettingsStore().load()
+    @Published private(set) var orderIntelligenceRunning = false
+    @Published private(set) var orderIntelligenceStatus = ""
+    @Published private(set) var orderIntelligenceProgress: (done: Int, total: Int)? = nil
+    @Published private(set) var orderIntelligenceBackfillStats: OrderIntelligenceBackfillStats = .empty
+    @Published private(set) var orderIntelligenceStatsLoading = false
+    @Published private(set) var orderIntelligenceCPUPercent: Double? = nil
+    @Published private(set) var orderIntelligenceRevision: Int = 0
+    @Published private(set) var orderFeedbackRevision: Int = 0
+    @Published private(set) var lastStateSyncSummary: String = ""
 
     var mcpAgentCount: Int { MCPActivityStore.shared.agentCount }
 
@@ -134,9 +148,20 @@ final class AppState: ObservableObject {
 
     private var stores: [UUID: VaultStore] = [:]
     private var watchers: [UUID: VaultSyncWatcher] = [:]
+    private var stateWatchers: [UUID: VaultSyncWatcher] = [:]
     private var syncDebounce: Task<Void, Never>?
+    private var stateSyncDebounce: Task<Void, Never>?
     private var cacheObserver: NSObjectProtocol?
     private var autoSyncTask: Task<Void, Never>?
+    private var orderIntelligenceTask: Task<Void, Never>?
+    private var orderIntelligenceTimer: Task<Void, Never>?
+    private var orderIntelligenceStatsTask: Task<Void, Never>?
+    private let orderCPUSampler = SystemCPUSampler()
+    private var orderIdleTracker = SystemIdleWindowTracker()
+    private var orderScreenObservers: [NSObjectProtocol] = []
+    private var activeOrderPassIsBackgroundBackfill = false
+    private var orderPassAbortReason: String? = nil
+    private var hasRunOrderIntelligenceThisSession = false
 
     var vaultExists: Bool {
         !registry.vaults.isEmpty || FileManager.default.fileExists(atPath: Paths.defaultVaultURL.path)
@@ -252,12 +277,20 @@ final class AppState: ObservableObject {
         let store = VaultStore(vaultURL: url)
         try store.create(passphrase: passphrase, name: name, vaultID: id, at: url)
         stores[id] = store
+        let defaultSyncPath: String? = (Paths.isICloudDriveAvailable || registry.cloudSyncRootPath != nil)
+            ? Paths.defaultVaultSyncFolder(vaultName: name, customRootPath: registry.cloudSyncRootPath).path
+            : nil
+        if let defaultSyncPath {
+            try? store.mutate { payload in
+                payload.settings.syncFolderPath = defaultSyncPath
+            }
+        }
         registry.upsert(
             VaultDescriptor(
                 id: id,
                 name: name,
                 localPath: url.path,
-                syncPath: nil,
+                syncPath: defaultSyncPath,
                 lastSyncedHash: store.lastWrittenHash,
                 lastSyncAt: nil,
                 lastSyncStatus: ""
@@ -266,6 +299,9 @@ final class AppState: ObservableObject {
         registry.activeID = id
         persistRegistry()
         applyUnlockedState()
+        if defaultSyncPath != nil {
+            _ = try? syncNow(vaultID: id)
+        }
     }
 
     func unlock(passphrase: String, vaultID: UUID? = nil) throws {
@@ -402,6 +438,7 @@ final class AppState: ObservableObject {
         statusMessage = "Vault locked."
         stopAllWatchers()
         stopAutoSyncScheduler()
+        stopOrderIntelligenceScheduler()
         cancelAllExports()
     }
 
@@ -690,8 +727,473 @@ final class AppState: ObservableObject {
         if result.outcome == .pulled {
             applyUnlockedState(preserveStatus: true)
         }
+        syncVaultStateNow(vaultID: id)
         statusMessage = result.message
         return result
+    }
+
+    // MARK: - Obsidian-style iCloud Root, Cross-Device State Sync, Launch at Login & Order Intelligence
+
+    var cloudSyncRootURL: URL {
+        Paths.effectiveCloudRootURL(customPath: registry.cloudSyncRootPath)
+    }
+
+    func setCloudSyncRoot(_ url: URL?) {
+        registry.cloudSyncRootPath = url?.path
+        persistRegistry()
+        statusMessage = url == nil
+            ? "Default sync folder reset to iCloud Drive/MailMCP"
+            : "Default sync root set to \(url!.path)"
+    }
+
+    func enableDefaultICloudSync(vaultID: UUID? = nil) throws {
+        let id = vaultID ?? activeVaultID
+        guard let id, let descriptor = registry.descriptor(id: id) else {
+            throw MailMCPError.vaultNotFound
+        }
+        let target = Paths.defaultVaultSyncFolder(vaultName: descriptor.name, customRootPath: registry.cloudSyncRootPath)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try setSyncFolder(target)
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) throws {
+        try LaunchAtLogin.setEnabled(enabled)
+        objectWillChange.send()
+        statusMessage = enabled ? "MailMCP will open at login." : "Removed MailMCP from login items."
+    }
+
+    func syncVaultStateNow(vaultID: UUID? = nil) {
+        let targetIDs: [UUID] = vaultID.map { [$0] } ?? Array(stores.keys)
+        let deviceID = registry.deviceID
+        var jobs: [(vaultID: UUID, accountIDs: [UUID], stateDir: URL, key: SymmetricKey)] = []
+        for id in targetIDs {
+            guard let store = stores[id],
+                  let key = store.key,
+                  let payload = store.payload,
+                  let descriptor = registry.descriptor(id: id),
+                  let stateDir = descriptor.stateDirectoryURL else { continue }
+            jobs.append((id, payload.accounts.map(\.id), stateDir, key))
+        }
+        guard !jobs.isEmpty else { return }
+
+        Task.detached(priority: .utility) {
+            var totalDevices = 0
+            var totalAnalyses = 0
+            var totalTags = 0
+            var totalSkipped = 0
+            for job in jobs {
+                if let summary = try? VaultStateSync.syncVaultState(
+                    vaultID: job.vaultID,
+                    accountIDs: job.accountIDs,
+                    stateDirectory: job.stateDir,
+                    deviceID: deviceID,
+                    key: job.key
+                ) {
+                    totalDevices += summary.deviceFilesRead
+                    totalAnalyses += summary.mergedAnalyses
+                    totalTags += summary.mergedTags
+                    totalSkipped += summary.skippedFiles
+                }
+            }
+            let summaryLine: String = {
+                var parts = ["\(totalAnalyses) AI analyses", "\(totalTags) tags"]
+                if totalDevices > 0 { parts.append("\(totalDevices) device file\(totalDevices == 1 ? "" : "s")") }
+                if totalSkipped > 0 { parts.append("\(totalSkipped) skipped") }
+                return "Synced state (" + parts.joined(separator: ", ") + ")"
+            }()
+            await MainActor.run {
+                self.lastStateSyncSummary = summaryLine
+                self.orderIntelligenceRevision &+= 1
+            }
+        }
+    }
+
+    private func handleExternalStateChange(vaultID: UUID) {
+        stateSyncDebounce?.cancel()
+        stateSyncDebounce = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
+            self?.syncVaultStateNow(vaultID: vaultID)
+        }
+    }
+
+    var isOrderIntelligenceAvailable: Bool {
+        OrderAnalyzerFactory.makeDefault().isAvailable
+    }
+
+    var orderIntelligenceAvailability: String {
+        OrderAnalyzerFactory.makeDefault().availabilityMessage
+    }
+
+    func updateOrderIntelligenceSettings(_ updated: OrderIntelligenceSettings) {
+        orderIntelligenceSettings = updated
+        OrderIntelligenceSettingsStore().save(updated)
+        if !updated.enabled {
+            orderIntelligenceTask?.cancel()
+            orderIntelligenceRunning = false
+            orderIntelligenceProgress = nil
+            orderIntelligenceStatus = "Off"
+        } else {
+            startOrderIntelligenceScheduler()
+        }
+    }
+
+    var orderIntelligenceCachedCount: Int {
+        let _ = orderIntelligenceRevision
+        return OrderAICacheStore().loadAll().count
+    }
+
+    func markEmailAsOrder(
+        accountID: UUID,
+        messageID: String,
+        targetOrder: OrderRecord? = nil
+    ) {
+        let store = OrderFeedbackStore()
+        store.promoteEmail(
+            accountID: accountID,
+            messageID: messageID,
+            targetAnchorEmailKey: targetOrder?.emails.first?.id,
+            deviceID: registry.deviceID
+        )
+        orderFeedbackRevision &+= 1
+        if let targetOrder {
+            statusMessage = "Added email to \(targetOrder.merchant) order."
+        } else {
+            statusMessage = "Marked email as an order."
+        }
+        syncVaultStateNow()
+    }
+
+    func recentCachedOrdersForPromotion(limit: Int = 12) -> [OrderRecord] {
+        let cache = OrderListCacheStore()
+        let orders = cache.load(timeRange: .days30, includeSpam: true)?.orders
+            ?? cache.load(timeRange: .days90, includeSpam: true)?.orders
+            ?? []
+        return Array(orders.prefix(limit))
+    }
+
+    var isOrderIntelligencePaused: Bool {
+        orderIntelligenceSettings.isPaused()
+    }
+
+    func pauseOrderIntelligence(hours: Int = 6) {
+        var updated = orderIntelligenceSettings
+        let until = Date().addingTimeInterval(TimeInterval(hours) * 3600)
+        updated.pausedUntil = until
+        orderIntelligenceSettings = updated
+        OrderIntelligenceSettingsStore().save(updated)
+
+        if orderIntelligenceRunning {
+            orderPassAbortReason = "Paused until \(until.formatted(date: .omitted, time: .shortened))"
+            orderIntelligenceTask?.cancel()
+            orderIntelligenceTask = nil
+            orderIntelligenceRunning = false
+            orderIntelligenceProgress = nil
+            activeOrderPassIsBackgroundBackfill = false
+        }
+        orderIntelligenceStatus = "Paused until \(until.formatted(date: .omitted, time: .shortened))"
+    }
+
+    func resumeOrderIntelligence() {
+        var updated = orderIntelligenceSettings
+        updated.pausedUntil = nil
+        orderIntelligenceSettings = updated
+        OrderIntelligenceSettingsStore().save(updated)
+        orderIntelligenceStatus = "Waiting for idle…"
+        startOrderIntelligenceScheduler()
+    }
+
+    /// Quickly computes all-time analyzed vs. remaining candidate counts via SQLite summaries only (no `.eml` reads).
+    func refreshOrderIntelligenceBackfillStats() {
+        guard isUnlocked else { return }
+        let allAccounts = unlockedVaults.flatMap(\.accounts)
+        guard !allAccounts.isEmpty else {
+            orderIntelligenceBackfillStats = .empty
+            return
+        }
+        orderIntelligenceStatsTask?.cancel()
+        orderIntelligenceStatsLoading = true
+        orderIntelligenceStatsTask = Task.detached(priority: .utility) {
+            let source = LocalOrderMailSource()
+            let summaries = (try? source.fetchAllOrderSummaries(
+                accounts: allAccounts,
+                after: nil,
+                includeSpam: true
+            )) ?? []
+            let computed = OrderIntelligenceRunner.computeBackfillStats(
+                summaries: summaries,
+                aiCacheStore: OrderAICacheStore()
+            ).stats
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                self.orderIntelligenceBackfillStats = computed
+                self.orderIntelligenceStatsLoading = false
+            }
+        }
+    }
+
+    /// Triggers an initial recent-30d Apple Intelligence pass when opening the Orders page if enabled and not yet run this session (or never run before).
+    func runOrderIntelligenceOnOrdersOpenIfNeeded() {
+        guard isUnlocked, orderIntelligenceSettings.enabled, isOrderIntelligenceAvailable else { return }
+        guard !orderIntelligenceRunning, !orderIntelligenceSettings.isPaused() else { return }
+        let neverRunBefore = OrderAICacheStore().loadAll().isEmpty
+        if neverRunBefore || (orderIntelligenceSettings.analyzeRecentOnOpen && !hasRunOrderIntelligenceThisSession) {
+            runOrderIntelligencePass(heavy: false)
+        }
+    }
+
+    func runOrderIntelligencePass(heavy: Bool, ignoreScheduleWindow: Bool = false) {
+        guard isUnlocked else { return }
+        guard !orderIntelligenceRunning else { return }
+        let analyzer = OrderAnalyzerFactory.makeDefault()
+        guard orderIntelligenceSettings.enabled, analyzer.isAvailable else {
+            orderIntelligenceStatus = orderIntelligenceSettings.enabled ? analyzer.availabilityMessage : "Off"
+            return
+        }
+        hasRunOrderIntelligenceThisSession = true
+
+        let currentSettings = orderIntelligenceSettings
+        let enforceBackgroundGuard = heavy && !ignoreScheduleWindow
+        if enforceBackgroundGuard {
+            let now = Date()
+            if let deferReason = OrderIntelligenceSchedulePolicy.backfillStartDeferReason(
+                settings: currentSettings,
+                now: now,
+                powerDeferReason: PowerState.deferReason(),
+                cpuPercent: orderIdleTracker.latestCPUPercent,
+                isDisplayAsleepOrLocked: orderIdleTracker.isDisplayAsleepOrLocked,
+                sustainedLowCPUSeconds: orderIdleTracker.sustainedLowCPUSeconds(at: now)
+            ) {
+                orderIntelligenceStatus = deferReason
+                return
+            }
+        }
+
+        let allAccounts = unlockedVaults.flatMap(\.accounts)
+        guard !allAccounts.isEmpty else { return }
+        let deviceID = registry.deviceID
+        let cutoff: Date? = heavy ? nil : OrdersTimeRange.days30.cutoffDate()
+        let batchLimit = heavy ? currentSettings.maxHeavyBatchSize : currentSettings.maxRecentBatchSize
+
+        orderIntelligenceRunning = true
+        activeOrderPassIsBackgroundBackfill = enforceBackgroundGuard
+        orderPassAbortReason = nil
+        orderIntelligenceProgress = nil
+        orderIntelligenceStatus = heavy ? "Running historical backfill…" : "Analyzing recent orders…"
+
+        orderIntelligenceTask = Task.detached(priority: heavy ? .background : .utility) {
+            let source = LocalOrderMailSource()
+            let aiCacheStore = OrderAICacheStore()
+
+            // Unlimited rule-pre-filtered SQLite summary scan (newest-first) to count progress & skip already-cached `.eml` reads
+            let summaries = (try? source.fetchAllOrderSummaries(
+                accounts: allAccounts,
+                after: cutoff,
+                includeSpam: true
+            )) ?? []
+
+            let (computedStats, pendingSummaries) = OrderIntelligenceRunner.computeBackfillStats(
+                summaries: summaries,
+                aiCacheStore: aiCacheStore
+            )
+            if heavy {
+                await MainActor.run { [weak self] in
+                    self?.orderIntelligenceBackfillStats = computedStats
+                }
+            }
+
+            let slice = Array(pendingSummaries.prefix(batchLimit))
+            let batchInputs = (try? source.loadEmailInputs(for: slice, accounts: allAccounts)) ?? []
+
+            let summary = await OrderIntelligenceRunner.runBatch(
+                candidates: batchInputs,
+                deviceID: deviceID,
+                maxBatch: batchLimit,
+                analyzer: analyzer,
+                aiCacheStore: aiCacheStore,
+                shouldContinue: {
+                    if enforceBackgroundGuard {
+                        return OrderIntelligenceSchedulePolicy.backfillContinueDeferReason(
+                            settings: OrderIntelligenceSettingsStore().load(),
+                            powerDeferReason: PowerState.deferReason(),
+                            cpuPercent: nil
+                        )
+                    }
+                    return nil
+                },
+                onProgress: { done, total in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.orderIntelligenceProgress = (done, total)
+                        self.orderIntelligenceStatus = "Analyzing · \(done)/\(total)"
+                        if self.orderIntelligenceBackfillStats.totalCandidates > 0 {
+                            let newAnalyzed = min(
+                                self.orderIntelligenceBackfillStats.totalCandidates,
+                                self.orderIntelligenceBackfillStats.analyzedCount + 1
+                            )
+                            self.orderIntelligenceBackfillStats.analyzedCount = newAnalyzed
+                            self.orderIntelligenceBackfillStats.remainingCount = max(
+                                0,
+                                self.orderIntelligenceBackfillStats.totalCandidates - newAnalyzed
+                            )
+                        }
+                    }
+                }
+            )
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                let externalAbort = self.orderPassAbortReason
+                self.orderIntelligenceRunning = false
+                self.activeOrderPassIsBackgroundBackfill = false
+                self.orderPassAbortReason = nil
+                self.orderIntelligenceProgress = nil
+                if summary.analyzedCount > 0 {
+                    self.orderIntelligenceRevision &+= 1
+                    self.syncVaultStateNow()
+                }
+                self.refreshOrderIntelligenceBackfillStats()
+
+                if let externalAbort {
+                    self.orderIntelligenceStatus = externalAbort
+                } else if let deferReason = summary.deferReason {
+                    self.orderIntelligenceStatus = deferReason
+                } else if pendingSummaries.count <= summary.analyzedCount {
+                    self.orderIntelligenceStatus = "All caught up"
+                } else if summary.analyzedCount > 0 {
+                    let rem = max(0, pendingSummaries.count - summary.analyzedCount)
+                    self.orderIntelligenceStatus = "Analyzed \(summary.analyzedCount) (\(rem) remaining)"
+                } else {
+                    self.orderIntelligenceStatus = "Idle"
+                }
+            }
+        }
+    }
+
+    private func startOrderIntelligenceScheduler() {
+        stopOrderIntelligenceScheduler()
+        guard isUnlocked, orderIntelligenceSettings.enabled, isOrderIntelligenceAvailable else { return }
+
+        // Observe display sleep/wake and screen lock/unlock for immediate idle detection
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let distCenter = DistributedNotificationCenter.default()
+        orderScreenObservers = [
+            wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.orderIdleTracker.isDisplayAsleepOrLocked = true }
+            },
+            wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.orderIdleTracker.isDisplayAsleepOrLocked = false }
+            },
+            distCenter.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.orderIdleTracker.isDisplayAsleepOrLocked = true }
+            },
+            distCenter.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.orderIdleTracker.isDisplayAsleepOrLocked = false }
+            }
+        ]
+
+        // Seed initial CPU tick baseline & compute all-time remaining stats
+        _ = orderCPUSampler.samplePercent()
+        refreshOrderIntelligenceBackfillStats()
+
+        orderIntelligenceTimer = Task { [weak self] in
+            // Initial gentle recent-30d enrichment shortly after unlock when analyzeRecentOnOpen is enabled (or first-ever run)
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled, let self, self.isUnlocked else { return }
+            if !self.orderIntelligenceSettings.isPaused(),
+               (self.orderIntelligenceSettings.analyzeRecentOnOpen || OrderAICacheStore().loadAll().isEmpty) {
+                self.runOrderIntelligencePass(heavy: false)
+            }
+
+            // Lightweight 2-second CPU & idle monitor:
+            // - Immediately aborts active background backfill if CPU spikes > abortCPUThresholdPercent (50%)
+            // - Automatically starts all-time backfill when plugged in + (screen asleep/locked OR CPU <= 25% for 60s)
+            var tickCount = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, self.isUnlocked, self.orderIntelligenceSettings.enabled else { continue }
+                tickCount += 1
+
+                let now = Date()
+                let settings = self.orderIntelligenceSettings
+                let cpu = self.orderCPUSampler.samplePercent()
+                self.orderIntelligenceCPUPercent = cpu
+                if let cpu {
+                    self.orderIdleTracker.recordSample(
+                        cpuPercent: cpu,
+                        at: now,
+                        lowThreshold: settings.startCPUThresholdPercent
+                    )
+                }
+
+                // Clear expired 6-hour pause automatically
+                if let until = settings.pausedUntil, until <= now {
+                    var cleared = settings
+                    cleared.pausedUntil = nil
+                    self.orderIntelligenceSettings = cleared
+                    OrderIntelligenceSettingsStore().save(cleared)
+                }
+
+                if self.orderIntelligenceRunning {
+                    if self.activeOrderPassIsBackgroundBackfill,
+                       let abortReason = OrderIntelligenceSchedulePolicy.backfillContinueDeferReason(
+                        settings: self.orderIntelligenceSettings,
+                        now: now,
+                        powerDeferReason: PowerState.deferReason(),
+                        cpuPercent: cpu
+                       ) {
+                        self.orderPassAbortReason = abortReason
+                        self.orderIntelligenceTask?.cancel()
+                    }
+                    continue
+                }
+
+                // Periodically refresh all-time candidate stats every ~5 minutes while idle
+                if tickCount % 150 == 0 {
+                    self.refreshOrderIntelligenceBackfillStats()
+                }
+
+                let remaining = self.orderIntelligenceBackfillStats.remainingCount
+                if self.orderIntelligenceBackfillStats.updatedAt != .distantPast && remaining == 0 {
+                    if !self.orderIntelligenceSettings.isPaused() {
+                        self.orderIntelligenceStatus = "All caught up"
+                    }
+                    continue
+                }
+
+                if let deferReason = OrderIntelligenceSchedulePolicy.backfillStartDeferReason(
+                    settings: self.orderIntelligenceSettings,
+                    now: now,
+                    powerDeferReason: PowerState.deferReason(),
+                    cpuPercent: cpu,
+                    isDisplayAsleepOrLocked: self.orderIdleTracker.isDisplayAsleepOrLocked,
+                    sustainedLowCPUSeconds: self.orderIdleTracker.sustainedLowCPUSeconds(at: now)
+                ) {
+                    self.orderIntelligenceStatus = deferReason
+                } else if remaining > 0 {
+                    self.runOrderIntelligencePass(heavy: true, ignoreScheduleWindow: false)
+                }
+            }
+        }
+    }
+
+    private func stopOrderIntelligenceScheduler() {
+        for obs in orderScreenObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            DistributedNotificationCenter.default().removeObserver(obs)
+        }
+        orderScreenObservers.removeAll()
+        orderIntelligenceTimer?.cancel()
+        orderIntelligenceTimer = nil
+        orderIntelligenceStatsTask?.cancel()
+        orderIntelligenceStatsTask = nil
+        orderIntelligenceTask?.cancel()
+        orderIntelligenceTask = nil
+        orderIntelligenceRunning = false
+        activeOrderPassIsBackgroundBackfill = false
+        orderPassAbortReason = nil
+        orderIntelligenceProgress = nil
+        hasRunOrderIntelligenceThisSession = false
     }
 
     func prepareMerge(from url: URL, passphrase: String) throws {
@@ -1576,6 +2078,8 @@ final class AppState: ObservableObject {
         startWatchers()
         consumePendingIMAPImportIfNeeded()
         startAutoSyncScheduler()
+        syncVaultStateNow()
+        startOrderIntelligenceScheduler()
     }
 
     private var isConsumingIMAPImport = false
@@ -1613,12 +2117,26 @@ final class AppState: ObservableObject {
             }
             watcher.start()
             watchers[id] = watcher
+
+            if let stateDir = descriptor.stateDirectoryURL {
+                try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+                let marker = stateDir.appendingPathComponent("device-\(registry.deviceID).enc")
+                let stateWatcher = VaultSyncWatcher(url: marker) { [weak self] in
+                    Task { @MainActor in
+                        self?.handleExternalStateChange(vaultID: id)
+                    }
+                }
+                stateWatcher.start()
+                stateWatchers[id] = stateWatcher
+            }
         }
     }
 
     private func stopWatcher(_ id: UUID) {
         watchers[id]?.stop()
         watchers.removeValue(forKey: id)
+        stateWatchers[id]?.stop()
+        stateWatchers.removeValue(forKey: id)
     }
 
     private func stopAllWatchers() {
@@ -1626,6 +2144,10 @@ final class AppState: ObservableObject {
             watcher.stop()
         }
         watchers.removeAll()
+        for watcher in stateWatchers.values {
+            watcher.stop()
+        }
+        stateWatchers.removeAll()
     }
 }
 
