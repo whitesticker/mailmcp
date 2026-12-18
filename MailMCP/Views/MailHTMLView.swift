@@ -145,6 +145,11 @@ struct MailHTMLView: NSViewRepresentable {
     var findStepForward: Bool = true
     var onFindResult: ((Int, Int) -> Void)? = nil
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: WKWebView, context: Context) -> CGSize? {
+        guard onContentHeight == nil else { return nil }
+        return proposal.replacingUnspecifiedDimensions(by: CGSize(width: 400, height: 300))
+    }
+
     func makeCoordinator() -> Coordinator {
         Coordinator()
     }

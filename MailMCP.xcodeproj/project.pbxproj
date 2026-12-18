@@ -146,6 +146,7 @@
 		EE03BD642FB56C9E64E962DF /* SnoozeStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85421CFF4AEA3C549127418C /* SnoozeStore.swift */; };
 		EED4C264EAF4B8CE426BF473 /* IMAPResponse.swift in Sources */ = {isa = PBXBuildFile; fileRef = 669945D000C510E162F00BDD /* IMAPResponse.swift */; };
 		F08CBDE33C7135C42DAD948C /* MCPToolCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53060A0311A1A60896048E08 /* MCPToolCatalog.swift */; };
+		F0A0497546E089DCF99D8206 /* PanelSearchBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B0E25B8BB6B1EBF751EAAE /* PanelSearchBar.swift */; };
 		F1ACEC5ECE6FC3FBB3257DA0 /* MailQueryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D26D36C4F8D389C463AF5E9 /* MailQueryTests.swift */; };
 		F507DADEB462F075FAFA7693 /* MCPActivityStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42974B291F4C36881BDAB7BC /* MCPActivityStore.swift */; };
 		F5205E5DFE70AD659DAD6FE6 /* SyncSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 247E717DB1C0C619F611BAAF /* SyncSettingsView.swift */; };
@@ -255,6 +256,7 @@
 		D367E0A45B72352A6A07983A /* EML.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EML.swift; sourceTree = "<group>"; };
 		D4F496757F45C4DEC6799052 /* OAuthClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OAuthClient.swift; sourceTree = "<group>"; };
 		D741A19E7664D16B1815008F /* AccountDirectoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountDirectoryTests.swift; sourceTree = "<group>"; };
+		D9B0E25B8BB6B1EBF751EAAE /* PanelSearchBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelSearchBar.swift; sourceTree = "<group>"; };
 		D9B95B7FB9AD212473B242DA /* MailTags.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailTags.swift; sourceTree = "<group>"; };
 		DFF9B3F8239B44DC92234C4C /* MailMCPTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailMCPTools.swift; sourceTree = "<group>"; };
 		E126102F4839C1F23053CE4D /* VaultSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSync.swift; sourceTree = "<group>"; };
@@ -382,6 +384,7 @@
 				1787AA97600ED68E2843E5A1 /* MessageMetaView.swift */,
 				12D0548DB037A1D52C23CE8D /* OnboardingView.swift */,
 				59FEF057B0ADE52CA8F7E198 /* OrdersView.swift */,
+				D9B0E25B8BB6B1EBF751EAAE /* PanelSearchBar.swift */,
 				42E6B4613682F17398F336A3 /* PendingSendsView.swift */,
 				6F9A065F732E15D7E1EC7A05 /* SettingsView.swift */,
 				247E717DB1C0C619F611BAAF /* SyncSettingsView.swift */,
@@ -813,6 +816,7 @@
 				60ECD9A63E98C79AD10727E1 /* OrderIntelligence.swift in Sources */,
 				96B0DC651C79713938CEAE8D /* OrderTrackingEngine.swift in Sources */,
 				429080B4FF0DB6459B0DE6C9 /* OrdersView.swift in Sources */,
+				F0A0497546E089DCF99D8206 /* PanelSearchBar.swift in Sources */,
 				0D6D51A82DA1695A5FB2F302 /* PendingSendsView.swift in Sources */,
 				8C43862D7720B0081EE21405 /* RFC822.swift in Sources */,
 				1FAE3C697836D9737DBB5272 /* SMTPClient.swift in Sources */,

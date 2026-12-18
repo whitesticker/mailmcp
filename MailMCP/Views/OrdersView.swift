@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 // MARK: - Orders ViewModel
@@ -44,7 +45,12 @@ final class OrdersModel: ObservableObject {
     @Published private(set) var isLoadingMessage: Bool = false
     @Published var toastMessage: String?
 
+    /// Fallback reader host when no linked email is selected.
+    let idleReader = MailboxReaderModel(accountID: UUID(), folder: "", tag: nil, isSearchHost: true)
+
     private weak var appState: AppState?
+    private var readerHosts: [UUID: MailboxReaderModel] = [:]
+    private var readerObservers: [UUID: AnyCancellable] = [:]
     private let overrideStore: OrderOverrideStore
     private let feedbackStore: OrderFeedbackStore
     private let listCacheStore: OrderListCacheStore
@@ -177,6 +183,25 @@ final class OrdersModel: ObservableObject {
             return found
         }
         return order.emails.first
+    }
+
+    var activeReader: MailboxReaderModel {
+        guard let event = selectedEvent, let host = readerHosts[event.accountID] else { return idleReader }
+        return host
+    }
+
+    var alertingReader: MailboxReaderModel {
+        readerHosts.values.first { $0.actionError != nil || $0.newTagRequest != nil } ?? activeReader
+    }
+
+    private func readerHost(for accountID: UUID) -> MailboxReaderModel {
+        if let existing = readerHosts[accountID] { return existing }
+        let host = MailboxReaderModel(accountID: accountID, folder: "", tag: nil, isSearchHost: true)
+        readerObservers[accountID] = host.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        readerHosts[accountID] = host
+        return host
     }
 
     func start(appState: AppState) {
@@ -336,6 +361,50 @@ final class OrdersModel: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             self.selectedMessage = loaded
             self.isLoadingMessage = false
+            if let appState = self.appState {
+                var summary: MailSummary
+                if let loaded {
+                    summary = MailSummary(
+                        id: loaded.id,
+                        accountID: loaded.accountID,
+                        accountEmail: loaded.accountEmail,
+                        threadID: loaded.threadID,
+                        from: loaded.from,
+                        to: loaded.to,
+                        subject: loaded.subject,
+                        date: loaded.date,
+                        snippet: event.snippet,
+                        isUnread: loaded.isUnread,
+                        labels: loaded.labels,
+                        mailbox: loaded.mailbox,
+                        mailboxKind: loaded.mailboxKind,
+                        rfcMessageID: nil
+                    )
+                    summary.tags = loaded.tags
+                } else {
+                    summary = MailSummary(
+                        id: event.messageID,
+                        accountID: event.accountID,
+                        accountEmail: event.accountEmail,
+                        threadID: nil,
+                        from: event.from,
+                        to: [],
+                        subject: event.subject,
+                        date: event.date,
+                        snippet: event.snippet,
+                        isUnread: false,
+                        labels: [],
+                        mailbox: event.folder,
+                        mailboxKind: nil,
+                        rfcMessageID: nil
+                    )
+                }
+                let host = self.readerHost(for: event.accountID)
+                for (aid, other) in self.readerHosts where aid != event.accountID {
+                    other.select(nil)
+                }
+                host.openSearchSummary(summary, appState: appState)
+            }
         }
     }
 
@@ -922,40 +991,43 @@ private struct OrdersQuickFilterBar: View {
     }
 }
 
-/// Places a shared search bar cleanly inside the detail column's native macOS titlebar/toolbar area,
-/// keeping the bar at the very top of the window and restoring the native full-height column divider.
-struct DetailSearchToolbar<Content: View>: ToolbarContent {
-    @ViewBuilder let content: () -> Content
+// MARK: - 3-Panel Orders List Column (Panel 2)
 
-    var body: some ToolbarContent {
-        if #available(macOS 26, *) {
-            ToolbarItem(placement: .automatic) {
-                content()
-            }
-            .sharedBackgroundVisibility(.hidden)
-            ToolbarSpacer(.flexible)
-        } else {
-            ToolbarItem(placement: .automatic) {
-                content()
-            }
-        }
-    }
-}
-
-// MARK: - Detail Workspace (Top Toolbar Search + Quick Filters + Resizable List + Lifecycle & Reader)
-
-struct OrdersDetailView: View {
+struct OrdersListColumn: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var model: OrdersModel
-    @AppStorage("reader.listColumnWidth") private var listWidth: Double = 340
+    @State private var showMerchantsPopover = false
     @State private var showFreshnessPopover = false
 
-    private static let listRange: ClosedRange<Double> = 240...600
-    private static let detailMinWidth: Double = 300
-
     var body: some View {
+        let accounts = appState.unlockedVaults.flatMap(\.accounts)
+        let hasUnsynced = !model.unsyncedAccounts.isEmpty
+        let ignoredCount = model.ignoredTotalCount
+
         VStack(spacing: 0) {
-            OrdersQuickFilterBar(model: model)
+            VStack(alignment: .leading, spacing: 8) {
+                UnifiedPanelSearchBar(
+                    text: $model.searchText,
+                    placeholder: "Search orders, items, order #, tracking #…"
+                )
+
+                // Row 1: Uniform no-pill dropdowns (Status, Accounts, Merchants, Time Range, Carrier, Spam)
+                FlowLayout(spacing: 10) {
+                    statusDropdown
+                    accountsDropdown(accounts: accounts)
+                    merchantsDropdown
+                    timeRangeDropdown
+                    if !model.availableCarriers.isEmpty {
+                        carrierDropdown
+                    }
+                    spamDropdown
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+
             Divider()
 
             if let error = model.lastError {
@@ -967,126 +1039,17 @@ struct OrdersDetailView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(Color.red.opacity(0.08))
                 Divider()
             }
 
-            GeometryReader { geometry in
-                let available = Double(geometry.size.width) - Double(ColumnResizeHandle.hitWidth)
-                let width = max(Self.listRange.lowerBound, min(listWidth, max(Self.listRange.lowerBound, available - Self.detailMinWidth)))
-                HStack(spacing: 0) {
-                    ordersListPane
-                        .frame(width: width)
-                        .frame(maxHeight: .infinity, alignment: .top)
-                    ColumnResizeHandle(width: $listWidth, range: Self.listRange)
-                    orderDetailPane
-                        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-                        .clipped()
-                }
-            }
-        }
-        .toolbar {
-            DetailSearchToolbar {
-                searchInputField
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if let toast = model.toastMessage {
-                Text(toast)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(.regularMaterial, in: Capsule())
-                    .shadow(radius: 4)
-                    .padding(.bottom, 16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .animation(.easeInOut(duration: 0.16), value: model.toastMessage)
-        .onAppear {
-            model.start(appState: appState)
-        }
-        .onChange(of: appState.cacheRevision) { _, _ in
-            model.cacheDidChange()
-        }
-        .onChange(of: appState.orderIntelligenceRevision) { _, _ in
-            model.cacheDidChange()
-        }
-        .onChange(of: appState.orderFeedbackRevision) { _, _ in
-            model.feedbackDidChange()
-        }
-        .onChange(of: model.selectedOrderID) { _, newID in
-            if let newID, let order = model.filteredOrders.first(where: { $0.id == newID }) {
-                if model.selectedEvent?.id == nil || !order.emails.contains(where: { $0.id == model.selectedEvent?.id }) {
-                    model.selectOrder(order)
-                }
-            }
-        }
-        .sheet(item: $model.mergeCandidateOrder) { sourceOrder in
-            MergeOrderPickerSheet(
-                sourceOrder: sourceOrder,
-                candidates: model.orders.filter { $0.id != sourceOrder.id },
-                onMerge: { target in
-                    model.mergeOrder(sourceOrder, into: target)
-                }
-            )
-        }
-        .sheet(isPresented: $model.showingIgnoredSheet) {
-            IgnoredOrdersSheet(
-                dismissed: model.feedbackState.activeDismissedEmails,
-                ignoredSenders: model.feedbackState.activeIgnoredSenders,
-                onRestoreEmail: { model.restoreDismissedEmail($0) },
-                onUnignoreSender: { model.unignoreSender($0) }
-            )
-        }
-    }
-
-    private var searchInputField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.body)
-                .foregroundStyle(.secondary)
-            TextField("Search orders by merchant, item, order #, tracking #…", text: $model.searchText)
-                .textFieldStyle(.plain)
-                .font(.title3)
-            if !model.searchText.isEmpty {
-                Button {
-                    model.searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Clear search text")
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .frame(minWidth: 220, maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.primary.opacity(0.14), lineWidth: 1))
-    }
-
-    // MARK: Orders List (Matches GlobalSearchDetailView.resultsListPane)
-
-    private var ordersListPane: some View {
-        let hasUnsynced = !model.unsyncedAccounts.isEmpty
-        return VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Text("\(model.filteredOrders.count) order\(model.filteredOrders.count == 1 ? "" : "s") · \(model.activeCount) active")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                if !model.selectedMerchants.isEmpty {
-                    Text("· \(model.selectedMerchants.count) merchant\(model.selectedMerchants.count == 1 ? "" : "s")")
-                        .font(.caption)
-                        .foregroundStyle(Color.accentColor)
-                        .lineLimit(1)
-                }
                 if !model.accountFreshness.isEmpty {
                     Button {
                         showFreshnessPopover.toggle()
@@ -1113,10 +1076,26 @@ struct OrdersDetailView: View {
                 } else if model.isScanning {
                     ProgressView().controlSize(.mini)
                 }
+                if model.hasActiveFilters {
+                    Button("Reset") { model.resetFilters() }
+                        .font(.caption2)
+                        .buttonStyle(.link)
+                }
+                Button {
+                    model.showingIgnoredSheet = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "eye.slash")
+                        Text(ignoredCount > 0 ? "Ignored (\(ignoredCount))" : "Ignored")
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Review emails and senders marked as not orders")
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(Color(nsColor: .windowBackgroundColor))
+            .padding(.vertical, 6)
 
             Divider()
 
@@ -1132,7 +1111,7 @@ struct OrdersDetailView: View {
                 ContentUnavailableView {
                     Label("No Matching Orders", systemImage: "shippingbox")
                 } description: {
-                    Text("Try widening the time range, adjusting quick filters, or syncing your mailboxes.")
+                    Text("Try widening the time range, adjusting filters, or syncing your mailboxes.")
                 } actions: {
                     if model.hasActiveFilters {
                         Button("Clear Search & Filters") { model.resetFilters() }
@@ -1153,21 +1132,267 @@ struct OrdersDetailView: View {
                         )
                         .tag(order.id as String?)
                         .contextMenu {
-                            orderFeedbackMenuItems(for: order)
+                            OrdersFeedbackMenuItems(model: model, order: order)
                         }
                     }
                 }
                 .listStyle(.inset)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .onAppear {
+            model.start(appState: appState)
+        }
+        .onChange(of: appState.cacheRevision) { _, _ in
+            model.cacheDidChange()
+        }
+        .onChange(of: appState.orderIntelligenceRevision) { _, _ in
+            model.cacheDidChange()
+        }
+        .onChange(of: appState.orderFeedbackRevision) { _, _ in
+            model.feedbackDidChange()
+        }
+        .onChange(of: model.selectedOrderID) { _, newID in
+            if let newID, let order = model.filteredOrders.first(where: { $0.id == newID }) {
+                if model.selectedEvent?.id == nil || !order.emails.contains(where: { $0.id == model.selectedEvent?.id }) {
+                    model.selectOrder(order)
+                }
+            }
+        }
+    }
+
+    private var statusDropdown: some View {
+        let active = model.statusFilter != .all
+        return Menu {
+            ForEach(OrdersStatusFilter.allCases) { filter in
+                let count = model.count(for: filter)
+                Button {
+                    model.statusFilter = filter
+                } label: {
+                    HStack {
+                        Text(count > 0 ? "\(filter.rawValue) (\(count))" : filter.rawValue)
+                        if model.statusFilter == filter {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            PanelDropdownLabel(
+                title: active ? model.statusFilter.rawValue : "Status",
+                icon: "shippingbox",
+                active: active
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private func accountsDropdown(accounts: [MailAccount]) -> some View {
+        let active = model.selectedAccountID != nil
+        let title: String = {
+            if let id = model.selectedAccountID, let acc = accounts.first(where: { $0.id == id }) {
+                return acc.displayName.isEmpty ? acc.email : acc.displayName
+            }
+            return "Accounts"
+        }()
+        return Menu {
+            Button {
+                model.selectedAccountID = nil
+            } label: {
+                HStack {
+                    Text("All Mailboxes (\(model.orders.count))")
+                    if model.selectedAccountID == nil { Image(systemName: "checkmark") }
+                }
+            }
+            Divider()
+            ForEach(accounts) { account in
+                let count = model.orderCount(forAccountID: account.id)
+                if count > 0 || model.selectedAccountID == account.id {
+                    let label = account.displayName.isEmpty ? account.email : account.displayName
+                    Button {
+                        model.selectedAccountID = (model.selectedAccountID == account.id) ? nil : account.id
+                    } label: {
+                        HStack {
+                            Text("\(label) (\(count))")
+                            if model.selectedAccountID == account.id { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            }
+        } label: {
+            PanelDropdownLabel(title: title, icon: "tray.2", active: active)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private var merchantsDropdown: some View {
+        let active = !model.selectedMerchants.isEmpty
+        let title: String = {
+            if model.selectedMerchants.count == 1,
+               let key = model.selectedMerchants.first,
+               let m = model.availableMerchants.first(where: { $0.key == key }) {
+                return m.displayName
+            }
+            return active ? "Merchants (\(model.selectedMerchants.count))" : "Merchants"
+        }()
+        return Button {
+            showMerchantsPopover.toggle()
+        } label: {
+            HStack(spacing: 3) {
+                PanelDropdownLabel(title: title, icon: "storefront", active: active)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $showMerchantsPopover, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Merchants").font(.headline)
+                    Spacer()
+                    if active {
+                        Button("Clear") { model.clearMerchantFilter() }
+                            .font(.caption)
+                            .buttonStyle(.link)
+                    }
+                }
+                Divider()
+                if model.availableMerchants.isEmpty {
+                    Text("No merchants found in current range.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(model.availableMerchants) { merchant in
+                                let isSelected = model.selectedMerchants.contains(merchant.key)
+                                Button {
+                                    model.toggleMerchant(merchant.key)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                            .font(.caption)
+                                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.5))
+                                        Text(merchant.displayName)
+                                            .font(.callout.weight(isSelected ? .semibold : .regular))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("\(merchant.count)")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 260)
+                }
+            }
+            .padding(12)
+            .frame(width: 240)
+        }
+    }
+
+    private var timeRangeDropdown: some View {
+        let active = model.timeRange != .days30
+        return Menu {
+            ForEach(OrdersTimeRange.allCases) { range in
+                Button {
+                    if model.timeRange != range {
+                        model.timeRange = range
+                        model.scopeDidChange()
+                    }
+                } label: {
+                    HStack {
+                        Text(range.rawValue)
+                        if model.timeRange == range { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        } label: {
+            PanelDropdownLabel(title: model.timeRange.rawValue, icon: "calendar", active: active)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private var carrierDropdown: some View {
+        let active = model.selectedCarrier != nil
+        return Menu {
+            Button {
+                model.selectedCarrier = nil
+            } label: {
+                HStack {
+                    Text("All Carriers")
+                    if model.selectedCarrier == nil { Image(systemName: "checkmark") }
+                }
+            }
+            Divider()
+            ForEach(model.availableCarriers, id: \.self) { carrier in
+                Button {
+                    model.selectedCarrier = carrier
+                } label: {
+                    HStack {
+                        Text(carrier)
+                        if model.selectedCarrier == carrier { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        } label: {
+            PanelDropdownLabel(title: model.selectedCarrier ?? "Carrier", icon: "box.truck", active: active)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private var spamDropdown: some View {
+        let isOn = model.includeSpam
+        return Menu {
+            Button {
+                if !model.includeSpam {
+                    model.includeSpam = true
+                    model.scopeDidChange()
+                }
+            } label: {
+                HStack {
+                    Text("Include Spam")
+                    if isOn { Image(systemName: "checkmark") }
+                }
+            }
+            Button {
+                if model.includeSpam {
+                    model.includeSpam = false
+                    model.scopeDidChange()
+                }
+            } label: {
+                HStack {
+                    Text("Hide Spam")
+                    if !isOn { Image(systemName: "checkmark") }
+                }
+            }
+        } label: {
+            PanelDropdownLabel(
+                title: isOn ? "Spam: Included" : "Spam: Hidden",
+                icon: "exclamationmark.octagon",
+                active: isOn,
+                activeTint: .orange
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
     }
 
     private var ordersFreshnessPopover: some View {
         let unsynced = model.unsyncedAccounts
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Order Coverage")
-                    .font(.headline)
+                Text("Order Coverage").font(.headline)
                 Spacer()
                 if !unsynced.isEmpty {
                     Button("Sync Now") {
@@ -1210,55 +1435,146 @@ struct OrdersDetailView: View {
         .padding(12)
         .frame(width: 300)
     }
+}
+
+private struct OrdersFeedbackMenuItems: View {
+    @ObservedObject var model: OrdersModel
+    let order: OrderRecord
+
+    var body: some View {
+        Menu("Set Status") {
+            ForEach(OrderLifecycleStatus.allCases, id: \.self) { st in
+                Button {
+                    model.setManualStatus(order, status: st)
+                } label: {
+                    HStack {
+                        Text(st.rawValue)
+                        if order.status == st { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+            if order.manualStatus != nil {
+                Divider()
+                Button("Reset to Automatic") {
+                    model.setManualStatus(order, status: nil)
+                }
+            }
+        }
+
+        if model.orders.count > 1 {
+            Button {
+                model.mergeCandidateOrder = order
+            } label: {
+                Label("Merge with Another Order…", systemImage: "arrow.triangle.merge")
+            }
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            model.dismissOrder(order, alsoIgnoreSender: false)
+        } label: {
+            Label("Not an Order", systemImage: "eye.slash")
+        }
+
+        if let senderKey = model.primarySenderKey(for: order) {
+            Button(role: .destructive) {
+                model.dismissOrder(order, alsoIgnoreSender: true)
+            } label: {
+                Label("Ignore Sender (\(senderKey))", systemImage: "hand.raised.slash")
+            }
+        }
+    }
+}
+
+// MARK: - 3-Panel Orders Detail Column (Panel 3: Lifecycle, Shipments, Linked Emails + Unified ReaderToolbar)
+
+struct OrdersDetailView: View {
+    @EnvironmentObject private var appState: AppState
+    @ObservedObject var model: OrdersModel
+
+    var body: some View {
+        orderDetailPane
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            .toolbar { ReaderToolbar(model: model.activeReader) }
+            .modifier(ReaderAlerts(model: model.alertingReader))
+            .overlay(alignment: .bottom) {
+                if let toast = model.toastMessage {
+                    Text(toast)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial, in: Capsule())
+                        .shadow(radius: 4)
+                        .padding(.bottom, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.16), value: model.toastMessage)
+            .sheet(item: $model.mergeCandidateOrder) { sourceOrder in
+                MergeOrderPickerSheet(
+                    sourceOrder: sourceOrder,
+                    candidates: model.orders.filter { $0.id != sourceOrder.id },
+                    onMerge: { target in
+                        model.mergeOrder(sourceOrder, into: target)
+                    }
+                )
+            }
+            .sheet(isPresented: $model.showingIgnoredSheet) {
+                IgnoredOrdersSheet(
+                    dismissed: model.feedbackState.activeDismissedEmails,
+                    ignoredSenders: model.feedbackState.activeIgnoredSenders,
+                    onRestoreEmail: { model.restoreDismissedEmail($0) },
+                    onUnignoreSender: { model.unignoreSender($0) }
+                )
+            }
+    }
 
     // MARK: Order Lifecycle Detail + Linked Emails
 
     private var orderDetailPane: some View {
-        VStack(spacing: 0) {
+        Group {
             if let order = model.selectedOrder {
-                HStack(spacing: 6) {
-                    Text(order.accountEmail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if let num = order.orderNumber {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                        Button {
-                            model.copyToClipboard(num, label: "Order #")
-                        } label: {
-                            Text("#\(num)")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Copy order number")
-                    }
-                    Spacer()
-                    Menu {
-                        orderFeedbackMenuItems(for: order)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "ellipsis.circle")
-                            Text("Actions")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .help("Mark delivered/canceled, merge orders, or dismiss as not an order")
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-                .background(Color(nsColor: .windowBackgroundColor))
-
-                Divider()
-
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
+                        HStack(spacing: 6) {
+                            Text(order.accountEmail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if let num = order.orderNumber {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.tertiary)
+                                Button {
+                                    model.copyToClipboard(num, label: "Order #")
+                                } label: {
+                                    Text("#\(num)")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Copy order number")
+                            }
+                            Spacer()
+                            Menu {
+                                OrdersFeedbackMenuItems(model: model, order: order)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "ellipsis.circle")
+                                    Text("Actions")
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .help("Mark delivered/canceled, merge orders, or dismiss as not an order")
+                        }
+
                         orderHeader(order)
                         lifecycleBar(order)
                         shipmentsSection(order)

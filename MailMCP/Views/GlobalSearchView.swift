@@ -999,6 +999,531 @@ private struct GlobalSavedSearchRow: View {
     }
 }
 
+// MARK: - 3-Panel Search Columns (Panel 2 List + Panel 3 Reader)
+
+struct GlobalSearchListColumn: View {
+    @EnvironmentObject private var appState: AppState
+    @ObservedObject var model: GlobalSearchModel
+    @State private var focusToken: Int = 0
+    @State private var showAccountsPopover = false
+    @State private var showSavedPopover = false
+    @State private var showSyntaxPopover = false
+    @State private var showCustomDatePopover = false
+    @State private var showFreshnessPopover = false
+    @State private var renameDraft = ""
+
+    private static let syntaxHints: [(label: String, insert: String, help: String)] = [
+        ("from:", "from:", "Match sender name or email (from:me for yourself)"),
+        ("to:", "to:", "Match recipient in To, Cc, or Bcc"),
+        ("subject:", "subject:", "Match words in the subject line"),
+        ("filename:pdf", "filename:pdf", "Match messages with an attachment filename"),
+        ("larger:5M", "larger:5M", "Match stored messages larger than a size"),
+        ("\"phrase\"", "\"\"", "Match an exact phrase in order"),
+        ("OR", "OR ", "Match either term"),
+        ("-exclude", "-", "Exclude matching messages")
+    ]
+
+    var body: some View {
+        let accounts = appState.unlockedVaults.flatMap(\.accounts)
+        let showsAccount = model.criteria.selectedAccountID == nil && accounts.count > 1
+        let hasFreshnessWarning = model.freshnessDetails.contains { !$0.complete || !$0.bodiesSearchable || $0.syncState != "idle" }
+
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                UnifiedPanelSearchBar(
+                    text: $model.criteria.query,
+                    placeholder: "Search across all mail…",
+                    focusToken: focusToken,
+                    onSubmit: {
+                        model.recordCurrentSearch(pinImmediately: false)
+                        model.runSearch(debounced: false)
+                    },
+                    onClear: {
+                        model.queryChanged()
+                        focusToken += 1
+                    }
+                ) {
+                    if !model.criteria.isEmpty {
+                        Button {
+                            model.recordCurrentSearch(pinImmediately: true)
+                        } label: {
+                            Image(systemName: "pin")
+                                .font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Pin current query and filters to Saved Searches")
+                    }
+
+                    Button {
+                        showSyntaxPopover.toggle()
+                    } label: {
+                        Image(systemName: "questionmark.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Search syntax operators")
+                    .popover(isPresented: $showSyntaxPopover, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Search Operators").font(.headline)
+                            ForEach(Self.syntaxHints, id: \.label) { hint in
+                                Button {
+                                    model.appendSyntaxToken(hint.insert)
+                                    showSyntaxPopover = false
+                                    focusToken += 1
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(hint.label)
+                                            .font(.caption.monospaced().weight(.medium))
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                                        Text(hint.help)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        Spacer()
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(12)
+                        .frame(width: 340)
+                    }
+                }
+                .onChange(of: model.criteria.query) { _, _ in model.queryChanged() }
+
+                // Row 1: Dropdowns (no pill)
+                FlowLayout(spacing: 10) {
+                    accountsDropdown(accounts: accounts)
+                    savedDropdown
+                    if !model.allTags.isEmpty {
+                        tagsDropdown
+                    }
+                    dateDropdown
+                    junkDropdown
+                }
+
+                // Row 2: Uniform capsule pills
+                FlowLayout(spacing: 6) {
+                    PanelFilterToggleChip(title: "Unread", icon: "circle.inset.filled", isOn: boolBinding(\.unreadOnly))
+                    PanelFilterToggleChip(title: "Attachment", icon: "paperclip", isOn: boolBinding(\.hasAttachmentOnly))
+                    PanelFilterToggleChip(title: "Starred", icon: "star.fill", isOn: boolBinding(\.starredOnly))
+                    PanelFilterToggleChip(title: "Sent", icon: "paperplane", isOn: sentBinding)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+
+            Divider()
+
+            HStack(spacing: 6) {
+                let countText = model.totalIsExact
+                    ? "\(model.totalMatching.formatted()) result\(model.totalMatching == 1 ? "" : "s")"
+                    : "\(model.totalMatching.formatted())+ results"
+                Text(countText)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                if !model.freshnessDetails.isEmpty {
+                    Button {
+                        showFreshnessPopover.toggle()
+                    } label: {
+                        Image(systemName: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(hasFreshnessWarning ? .orange : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Local search coverage & sync status")
+                    .popover(isPresented: $showFreshnessPopover, arrowEdge: .bottom) {
+                        FreshnessInfoPopover(details: model.freshnessDetails)
+                    }
+                }
+                Spacer()
+                if model.isSearching {
+                    ProgressView().controlSize(.mini)
+                }
+                if model.criteria.hasActiveFilters {
+                    Button("Reset") { model.resetFilters() }
+                        .font(.caption2)
+                        .buttonStyle(.link)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+
+            Divider()
+
+            if model.hits.isEmpty && !model.isSearching {
+                ContentUnavailableView {
+                    Label("No Matching Messages", systemImage: "magnifyingglass")
+                } description: {
+                    Text(model.criteria.isEmpty ? "No locally stored messages found yet." : "Try broadening your search terms or resetting filters.")
+                } actions: {
+                    if !model.criteria.isEmpty {
+                        Button("Clear Search & Filters") { model.clearAll() }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(selection: $model.selectedHitID) {
+                    ForEach(model.hits) { hit in
+                        let accountName = appState.account(id: hit.accountID).map(TaggedMailModel.label(for:)) ?? hit.summary.accountEmail
+                        SearchHitRow(
+                            hit: hit,
+                            accountLabel: showsAccount ? accountName : nil,
+                            tagColor: model.tagColor,
+                            onToggleStar: { model.toggleStar(hit: hit) }
+                        )
+                        .tag(hit.id as String?)
+                        .contextMenu {
+                            Button(hit.summary.isUnread ? "Mark as Read" : "Mark as Unread") {
+                                model.toggleRead(hit: hit)
+                            }
+                            Button(hit.summary.isStarred ? "Remove Star" : "Star") {
+                                model.toggleStar(hit: hit)
+                            }
+                            Button("Copy Link") { model.copyLink(hit: hit) }
+                            Button("Open in Folder") { model.revealInFolder(hit: hit) }
+                            Divider()
+                            Button("Archive") { model.remove(hit: hit, .archive) }
+                            Button("Move to Trash") { model.remove(hit: hit, .trash) }
+                        }
+                    }
+                    if model.hasMore {
+                        HStack {
+                            Spacer()
+                            ProgressView().controlSize(.small)
+                            Spacer()
+                        }
+                        .onAppear { model.loadMore() }
+                    }
+                }
+                .listStyle(.inset)
+                .onDeleteCommand {
+                    if let hit = model.selectedHit, model.activeReader.canTrash {
+                        model.remove(hit: hit, .trash)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .onAppear {
+            model.start(appState: appState)
+            focusToken += 1
+        }
+        .onChange(of: appState.searchFocusRequest) { _, _ in
+            focusToken += 1
+        }
+        .onChange(of: appState.cacheRevision) { _, _ in
+            model.cacheDidChange()
+        }
+        .onChange(of: model.selectedHitID) { _, newValue in
+            model.selectHit(newValue)
+        }
+        .alert(
+            "Rename Saved Search",
+            isPresented: Binding(
+                get: { model.renamingEntry != nil },
+                set: { if !$0 { model.renamingEntry = nil } }
+            )
+        ) {
+            TextField("Name (leave blank to use query)", text: $renameDraft)
+            Button("Save") {
+                if let entry = model.renamingEntry {
+                    model.rename(entry.id, newName: renameDraft)
+                }
+                model.renamingEntry = nil
+            }
+            Button("Cancel", role: .cancel) { model.renamingEntry = nil }
+        }
+        .onChange(of: model.renamingEntry) { _, entry in
+            renameDraft = entry?.customName ?? ""
+        }
+    }
+
+    private func accountsDropdown(accounts: [MailAccount]) -> some View {
+        let active = model.criteria.selectedAccountID != nil || !model.criteria.accountFolders.isEmpty
+        let title: String = {
+            if let id = model.criteria.selectedAccountID, let acc = appState.account(id: id) {
+                return TaggedMailModel.label(for: acc)
+            }
+            return "Accounts"
+        }()
+        return Button {
+            showAccountsPopover.toggle()
+        } label: {
+            HStack(spacing: 3) {
+                PanelDropdownLabel(title: title, icon: "tray.2", active: active)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $showAccountsPopover, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Accounts & Folders").font(.headline)
+                    Spacer()
+                    if active {
+                        Button("Reset") {
+                            model.criteria.selectedAccountID = nil
+                            model.criteria.accountFolders = [:]
+                            model.filtersChanged()
+                        }
+                        .font(.caption)
+                        .buttonStyle(.link)
+                    }
+                }
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button {
+                            model.criteria.selectedAccountID = nil
+                            model.filtersChanged()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "tray.2")
+                                    .frame(width: 24)
+                                    .foregroundStyle(model.criteria.selectedAccountID == nil ? Color.accentColor : .secondary)
+                                Text("All Accounts")
+                                    .fontWeight(model.criteria.selectedAccountID == nil ? .semibold : .regular)
+                                Spacer()
+                                Text("\(model.allAccountsTotalHits)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        ForEach(accounts) { account in
+                            GlobalSearchAccountRow(model: model, account: account)
+                                .environmentObject(appState)
+                        }
+                    }
+                }
+                .frame(maxHeight: 320)
+            }
+            .padding(12)
+            .frame(width: 260)
+        }
+    }
+
+    private var savedDropdown: some View {
+        Button {
+            showSavedPopover.toggle()
+        } label: {
+            HStack(spacing: 3) {
+                PanelDropdownLabel(title: "Saved", icon: "pin", active: false)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $showSavedPopover, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Saved & Recent").font(.headline)
+                    Spacer()
+                    if !model.recentSearches.isEmpty {
+                        Button("Clear Recents") { model.clearRecents() }
+                            .font(.caption)
+                            .buttonStyle(.link)
+                    }
+                }
+                Divider()
+                if model.pinnedSearches.isEmpty && model.recentSearches.isEmpty {
+                    Text("Press Return in the search bar to save a recent search, or click Pin to keep it here.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 8)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if !model.pinnedSearches.isEmpty {
+                                Text("Pinned").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                                ForEach(model.pinnedSearches) { entry in
+                                    GlobalSavedSearchRow(model: model, entry: entry)
+                                }
+                            }
+                            if !model.recentSearches.isEmpty {
+                                Text("Recent").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                                    .padding(.top, model.pinnedSearches.isEmpty ? 0 : 4)
+                                ForEach(model.recentSearches) { entry in
+                                    GlobalSavedSearchRow(model: model, entry: entry)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 280)
+                }
+            }
+            .padding(12)
+            .frame(width: 280)
+        }
+    }
+
+    private var tagsDropdown: some View {
+        let active = model.criteria.selectedTag != nil
+        return Menu {
+            Button {
+                model.criteria.selectedTag = nil
+                model.filtersChanged()
+            } label: {
+                HStack {
+                    Text("All Tags")
+                    if !active { Image(systemName: "checkmark") }
+                }
+            }
+            Divider()
+            ForEach(model.allTags) { tag in
+                let isSelected = model.criteria.selectedTag.map { TagName.key($0) == tag.id } ?? false
+                Button {
+                    model.criteria.selectedTag = isSelected ? nil : tag.name
+                    model.filtersChanged()
+                } label: {
+                    HStack {
+                        Text(tag.name)
+                        if isSelected { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        } label: {
+            PanelDropdownLabel(title: model.criteria.selectedTag ?? "Tag", icon: "tag", active: active)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private var dateDropdown: some View {
+        let active = model.criteria.dateMode != .any
+        return Menu {
+            ForEach(GlobalSearchDateMode.allCases) { mode in
+                Button {
+                    model.criteria.dateMode = mode
+                    if mode == .custom { showCustomDatePopover = true }
+                    model.filtersChanged()
+                } label: {
+                    HStack {
+                        Text(mode.rawValue)
+                        if model.criteria.dateMode == mode { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        } label: {
+            PanelDropdownLabel(title: dateTitle, icon: "calendar", active: active)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .popover(isPresented: $showCustomDatePopover, arrowEdge: .bottom) {
+            CustomDateRangePopover(model: model)
+        }
+    }
+
+    private var junkDropdown: some View {
+        let scope = model.criteria.junkScope
+        let active = scope != .exclude
+        return Menu {
+            ForEach(GlobalSearchJunkScope.allCases) { option in
+                Button {
+                    model.criteria.junkScope = option
+                    if option == .only { model.criteria.sentOnly = false }
+                    model.filtersChanged()
+                } label: {
+                    HStack {
+                        Label(option.rawValue, systemImage: option.systemImage)
+                        if scope == option { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        } label: {
+            PanelDropdownLabel(
+                title: scope.pillTitle,
+                icon: scope.systemImage,
+                active: active,
+                activeTint: scope == .only ? .orange : .accentColor
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private var dateTitle: String {
+        switch model.criteria.dateMode {
+        case .any: return "Any time"
+        case .week: return "Past 7 days"
+        case .month: return "Past 30 days"
+        case .year: return "Past year"
+        case .custom:
+            let fmt = Date.FormatStyle().month(.abbreviated).day()
+            if model.criteria.useCustomFrom && model.criteria.useCustomTo {
+                return "\(model.criteria.customFrom.formatted(fmt))–\(model.criteria.customTo.formatted(fmt))"
+            } else if model.criteria.useCustomFrom {
+                return "From \(model.criteria.customFrom.formatted(fmt))"
+            } else if model.criteria.useCustomTo {
+                return "Until \(model.criteria.customTo.formatted(fmt))"
+            }
+            return "Custom"
+        }
+    }
+
+    private func boolBinding(_ keyPath: WritableKeyPath<GlobalSearchCriteria, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { model.criteria[keyPath: keyPath] },
+            set: { newValue in
+                model.criteria[keyPath: keyPath] = newValue
+                model.filtersChanged()
+            }
+        )
+    }
+
+    private var sentBinding: Binding<Bool> {
+        Binding(
+            get: { model.criteria.sentOnly },
+            set: { newValue in
+                model.criteria.sentOnly = newValue
+                if newValue && model.criteria.junkScope == .only {
+                    model.criteria.junkScope = .exclude
+                }
+                model.filtersChanged()
+            }
+        )
+    }
+}
+
+struct GlobalSearchReadingColumn: View {
+    @ObservedObject var model: GlobalSearchModel
+
+    var body: some View {
+        MessageReadingPane(model: model.activeReader)
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            .toolbar { ReaderToolbar(model: model.activeReader) }
+            .modifier(ReaderAlerts(model: model.alertingReader))
+            .overlay(alignment: .bottom) {
+                if let toast = model.toastMessage {
+                    Text(toast)
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial, in: Capsule())
+                        .shadow(radius: 4)
+                        .padding(.bottom, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.16), value: model.toastMessage)
+    }
+}
+
 // MARK: - Detail Column (Full-Width Search Bar + Syntax Row + Quick Filter Bar + Results & Reader)
 
 struct GlobalSearchDetailView: View {
@@ -1041,11 +1566,6 @@ struct GlobalSearchDetailView: View {
                         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
                 }
-            }
-        }
-        .toolbar {
-            DetailSearchToolbar {
-                searchInputField
             }
         }
         .overlay(alignment: .bottom) {

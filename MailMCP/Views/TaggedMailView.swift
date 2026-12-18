@@ -53,6 +53,10 @@ final class TaggedMailModel: ObservableObject {
 
     let tag: String
     @Published private(set) var readers: [MailboxReaderModel] = []
+    @Published var filterQuery: String = ""
+    @Published var selectedAccountID: UUID? = nil
+    @Published var unreadOnly: Bool = false
+    @Published var starredOnly: Bool = false
     /// Stands in for the toolbar and reading pane while nothing is selected.
     let idle: MailboxReaderModel
     private weak var appState: AppState?
@@ -101,8 +105,32 @@ final class TaggedMailModel: ObservableObject {
         for reader in readers { reader.cacheDidChange() }
     }
 
+    var hasActiveFilters: Bool {
+        selectedAccountID != nil || unreadOnly || starredOnly || !filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func resetFilters() {
+        selectedAccountID = nil
+        unreadOnly = false
+        starredOnly = false
+        filterQuery = ""
+    }
+
     var entries: [Entry] {
-        readers.flatMap { reader in reader.rows.map { Entry(reader: reader, row: $0) } }
+        let q = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return readers
+            .filter { selectedAccountID == nil || $0.accountID == selectedAccountID }
+            .flatMap { reader in reader.rows.map { Entry(reader: reader, row: $0) } }
+            .filter { entry in
+                if unreadOnly && !entry.row.isUnread { return false }
+                if starredOnly && !entry.row.isStarred { return false }
+                if !q.isEmpty {
+                    let m = entry.row.latest
+                    let hay = "\(m.from) \(m.to.joined(separator: " ")) \(m.subject) \(m.snippet)".lowercased()
+                    if !hay.contains(q) { return false }
+                }
+                return true
+            }
             .sorted { ($0.row.latest.date ?? .distantPast) > ($1.row.latest.date ?? .distantPast) }
     }
 
@@ -142,6 +170,136 @@ final class TaggedMailModel: ObservableObject {
         } else {
             reader.selectRow(rest)
         }
+    }
+}
+
+/// Hosts the active `TaggedMailModel` shared between Panel 2 (list) and Panel 3 (reading pane).
+@MainActor
+final class ActiveTagCoordinator: ObservableObject {
+    @Published private(set) var model: TaggedMailModel?
+    private var activeTag: String?
+
+    func activate(tag: String, appState: AppState) {
+        if let activeTag, TagName.key(activeTag) == TagName.key(tag), model != nil {
+            return
+        }
+        model?.stop()
+        activeTag = tag
+        let fresh = TaggedMailModel(tag: tag)
+        model = fresh
+        fresh.start(appState: appState)
+    }
+
+    func deactivate() {
+        model?.stop()
+        model = nil
+        activeTag = nil
+    }
+
+    func cacheDidChange() {
+        model?.cacheDidChange()
+    }
+}
+
+/// Panel 2 for a global tag: centered filter bar, account dropdown, quick pills, count bar, and tagged list.
+struct TaggedMailListColumn: View {
+    @EnvironmentObject private var appState: AppState
+    @ObservedObject var model: TaggedMailModel
+
+    var body: some View {
+        let taggedAccountIDs = Set(model.readers.map(\.accountID))
+        let accounts = appState.unlockedVaults.flatMap(\.accounts).filter { taggedAccountIDs.contains($0.id) }
+        let entries = model.entries
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                UnifiedPanelSearchBar(
+                    text: $model.filterQuery,
+                    placeholder: "Filter #\(model.tag)…"
+                )
+
+                // Row 1: Account filter dropdown (no pill)
+                FlowLayout(spacing: 10) {
+                    Menu {
+                        Button {
+                            model.selectedAccountID = nil
+                        } label: {
+                            HStack {
+                                Text("All Accounts")
+                                if model.selectedAccountID == nil { Image(systemName: "checkmark") }
+                            }
+                        }
+                        if !accounts.isEmpty {
+                            Divider()
+                            ForEach(accounts) { account in
+                                Button {
+                                    model.selectedAccountID = account.id
+                                } label: {
+                                    HStack {
+                                        Text(TaggedMailModel.label(for: account))
+                                        if model.selectedAccountID == account.id { Image(systemName: "checkmark") }
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        let label = model.selectedAccountID
+                            .flatMap { id in accounts.first(where: { $0.id == id }) }
+                            .map(TaggedMailModel.label(for:)) ?? "All Accounts"
+                        PanelDropdownLabel(
+                            title: label,
+                            icon: "tray.2",
+                            active: model.selectedAccountID != nil
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+
+                // Row 2: Uniform capsule pills
+                FlowLayout(spacing: 6) {
+                    PanelFilterToggleChip(title: "Unread", icon: "circle.inset.filled", isOn: $model.unreadOnly)
+                    PanelFilterToggleChip(title: "Starred", icon: "star.fill", isOn: $model.starredOnly)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+
+            Divider()
+
+            HStack {
+                Text("\(entries.count) \(entries.count == 1 ? "conversation" : "conversations")")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if model.hasActiveFilters {
+                    Button("Reset") { model.resetFilters() }
+                        .font(.caption2)
+                        .buttonStyle(.link)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+
+            Divider()
+
+            TaggedMessageList(model: model)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+}
+
+/// Panel 3 for a global tag: reading pane + unified 6-action per-mail toolbar.
+struct TaggedMailDetailColumn: View {
+    @ObservedObject var model: TaggedMailModel
+
+    var body: some View {
+        MessageReadingPane(model: model.selected ?? model.idle)
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            .toolbar { ReaderToolbar(model: model.selected ?? model.idle) }
+            .modifier(ReaderAlerts(model: model.alerting))
     }
 }
 
@@ -253,6 +411,7 @@ private struct TaggedMessageList: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ContentUnavailableView("No Messages", systemImage: "tag", description: Text("No stored mail has the tag \(model.tag)."))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }

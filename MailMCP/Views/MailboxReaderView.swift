@@ -198,6 +198,20 @@ final class MailboxReaderModel: ObservableObject {
     }
     /// The list as Gmail shows it: one row per conversation, represented by its newest listed message.
     @Published private(set) var rows: [ConversationRow] = []
+    /// Live in-folder filter text entered in Panel 2's search bar.
+    @Published var filterQuery: String = ""
+
+    var filteredRows: [ConversationRow] {
+        let q = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return rows }
+        return rows.filter { row in
+            let m = row.latest
+            return m.subject.lowercased().contains(q)
+                || m.from.lowercased().contains(q)
+                || m.to.joined(separator: " ").lowercased().contains(q)
+                || m.snippet.lowercased().contains(q)
+        }
+    }
     /// The open conversation, oldest first, including messages filed in other folders (e.g. your replies in Sent).
     @Published private(set) var conversation: [MailSummary] = []
     private var conversationKey: String?
@@ -1285,6 +1299,282 @@ final class MailboxReaderModel: ObservableObject {
     }
 }
 
+enum MailboxSubView: Hashable {
+    case messages
+    case overview
+    case settings
+}
+
+/// Hosts the active `MailboxReaderModel` (and per-account `AccountOverviewModel`) shared between Panel 2 and Panel 3.
+@MainActor
+final class ActiveMailboxCoordinator: ObservableObject {
+    @Published private(set) var model: MailboxReaderModel?
+    @Published private(set) var overviewModel: AccountOverviewModel?
+    @Published var subView: MailboxSubView = .messages
+
+    private var activeAccountID: UUID?
+    private var activeFolder: String?
+
+    func activate(accountID: UUID, folder: String, appState: AppState) {
+        if activeAccountID == accountID, activeFolder == folder, let existing = model {
+            consumeOpenRequest(appState: appState, model: existing)
+            return
+        }
+        let accountChanged = activeAccountID != accountID
+        model?.stop()
+        activeAccountID = accountID
+        activeFolder = folder
+        subView = .messages
+        if accountChanged {
+            overviewModel = nil
+        }
+        let fresh = MailboxReaderModel(accountID: accountID, folder: folder, tag: nil)
+        model = fresh
+        fresh.start(appState: appState)
+        consumeOpenRequest(appState: appState, model: fresh)
+    }
+
+    func toggleOverview(for account: MailAccount, appState: AppState) {
+        if subView == .overview {
+            subView = .messages
+        } else {
+            if overviewModel?.account.id != account.id {
+                let fresh = AccountOverviewModel(account: account)
+                fresh.start(appState: appState)
+                overviewModel = fresh
+            }
+            subView = .overview
+        }
+    }
+
+    func deactivate() {
+        model?.stop()
+        model = nil
+        overviewModel = nil
+        activeAccountID = nil
+        activeFolder = nil
+    }
+
+    func cacheDidChange() {
+        model?.cacheDidChange()
+        overviewModel?.cacheDidChange()
+    }
+
+    func consumeOpenRequest(appState: AppState, model target: MailboxReaderModel? = nil) {
+        guard let request = appState.messageOpenRequest,
+              request.accountID == activeAccountID,
+              request.folder == activeFolder,
+              let reader = target ?? model else { return }
+        appState.messageOpenRequest = nil
+        subView = .messages
+        reader.openLinked(request)
+    }
+}
+
+/// Panel 2 for an individual mailbox folder: centered filter bar, compact sync status, Sync/Overview/Settings pills,
+/// and either the folder message list or the in-place 3-panel Overview directory/drill-down.
+struct MailboxFolderListColumn: View {
+    @EnvironmentObject private var appState: AppState
+    let account: MailAccount
+    let folder: String
+    @ObservedObject var coordinator: ActiveMailboxCoordinator
+    @ObservedObject var model: MailboxReaderModel
+    @State private var showSyncPopover = false
+
+    private var folderTitle: String { ReaderFolders.title(for: folder) }
+
+    var body: some View {
+        let status = MailboxStatus(account: account, appState: appState)
+        let isSyncing = model.isRefreshing || status.kind == .syncing
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                if coordinator.subView == .overview, let ov = coordinator.overviewModel {
+                    OverviewSearchBarAdapter(model: ov)
+                } else {
+                    UnifiedPanelSearchBar(
+                        text: $model.filterQuery,
+                        placeholder: "Filter \(folderTitle)…"
+                    )
+                }
+
+                // Row 1: Compact single-line sync status (no pill; click for full MailboxInfoCard popover)
+                Button {
+                    showSyncPopover.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        MailboxStatusIndicator(status: status)
+                        if let badge = status.badge {
+                            Text(badge.title)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(badge.prominent ? Color.accentColor : .secondary)
+                        }
+                        Text(status.lines.joined(separator: " · "))
+                            .font(.caption)
+                            .foregroundStyle(status.kind == .error ? Color.red : .secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Image(systemName: "info.circle")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Mailbox sync & cache status")
+                .popover(isPresented: $showSyncPopover, arrowEdge: .bottom) {
+                    MailboxInfoCard(account: account)
+                        .environmentObject(appState)
+                        .padding(6)
+                        .frame(width: 260)
+                }
+
+                // Row 2: Uniform capsule pills (Sync + Overview + Mailbox Settings)
+                FlowLayout(spacing: 6) {
+                    Button {
+                        model.refresh()
+                        Task { await appState.syncMailboxCacheNow(account: account) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isSyncing {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
+                                    .frame(width: 11, height: 11)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption2)
+                            }
+                            Text(isSyncing ? "Syncing…" : "Sync")
+                                .font(.caption.weight(isSyncing ? .semibold : .regular))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(isSyncing ? Color.accentColor : .primary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(isSyncing ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSyncing)
+                    .keyboardShortcut("r", modifiers: .command)
+                    .help("Sync this mailbox now")
+
+                    Button {
+                        coordinator.toggleOverview(for: account, appState: appState)
+                    } label: {
+                        PanelFilterChipLabel(
+                            title: "Overview",
+                            icon: "chart.bar.doc.horizontal",
+                            active: coordinator.subView == .overview
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("See all services and contacts this mailbox interacts with")
+
+                    Button {
+                        coordinator.subView = (coordinator.subView == .settings) ? .messages : .settings
+                    } label: {
+                        PanelFilterChipLabel(
+                            title: "Mailbox Settings",
+                            icon: "gearshape",
+                            active: coordinator.subView == .settings
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+
+            Divider()
+
+            if coordinator.subView == .overview, let ov = coordinator.overviewModel {
+                AccountOverviewListContent(model: ov)
+            } else {
+                HStack {
+                    let count = model.filteredRows.count
+                    Text("\(folderTitle) · \(count) \(count == 1 ? "conversation" : "conversations")")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    if !model.filterQuery.isEmpty {
+                        Button("Clear") { model.filterQuery = "" }
+                            .font(.caption2)
+                            .buttonStyle(.link)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+
+                Divider()
+
+                MessageListPane(
+                    model: model,
+                    isSelectionVisible: coordinator.subView == .messages,
+                    onSelect: {
+                        if coordinator.subView != .messages {
+                            coordinator.subView = .messages
+                        }
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+}
+
+/// Observes `AccountOverviewModel` directly so Panel 2's top search bar switches cleanly between
+/// directory filtering and contact-drilldown message filtering.
+private struct OverviewSearchBarAdapter: View {
+    @ObservedObject var model: AccountOverviewModel
+
+    var body: some View {
+        if let entry = model.selectedEntry {
+            UnifiedPanelSearchBar(
+                text: $model.drilldownQuery,
+                placeholder: "Filter \(entry.displayName)…"
+            )
+        } else {
+            UnifiedPanelSearchBar(
+                text: $model.searchText,
+                placeholder: "Filter services & contacts…"
+            )
+        }
+    }
+}
+
+/// Panel 3 for an individual mailbox folder: reading pane, 3-panel overview summary/reader, or mailbox settings.
+struct MailboxReadingDetailColumn: View {
+    let account: MailAccount
+    @ObservedObject var coordinator: ActiveMailboxCoordinator
+    @ObservedObject var model: MailboxReaderModel
+
+    var body: some View {
+        switch coordinator.subView {
+        case .messages:
+            MessageReadingPane(model: model)
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                .toolbar { ReaderToolbar(model: model) }
+                .modifier(ReaderAlerts(model: model))
+        case .overview:
+            if let ov = coordinator.overviewModel {
+                AccountOverviewDetailContent(account: account, model: ov)
+            } else {
+                Color.clear
+                    .toolbar { EmptyDetailToolbarAnchor() }
+            }
+        case .settings:
+            AccountDetailView(account: account)
+                .id("\(account.id)|settings")
+                .toolbar { EmptyDetailToolbarAnchor() }
+        }
+    }
+}
+
 struct MailboxReaderView: View {
     @EnvironmentObject private var appState: AppState
     let account: MailAccount
@@ -1371,23 +1661,12 @@ struct ReaderAlerts: ViewModifier {
     }
 }
 
-/// Get Mail and the triage actions for the selected message of one reader model.
+/// Per-mail triage actions for the selected message of one reader model (unified on Panel 3 across all views).
 struct ReaderToolbar: ToolbarContent {
     @ObservedObject var model: MailboxReaderModel
 
     var body: some ToolbarContent {
         ToolbarItemGroup {
-            if !model.isSearchHost {
-                Button {
-                    model.refresh()
-                } label: {
-                    Label("Get Mail", systemImage: "arrow.clockwise")
-                }
-                .help("Check for new mail")
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(model.isRefreshing)
-            }
-
             Button {
                 model.remove(id: model.selectedID, .archive)
             } label: {
@@ -1460,20 +1739,31 @@ struct ReaderToolbar: ToolbarContent {
     }
 }
 
-private struct MessageListPane: View {
+struct MessageListPane: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: MailboxReaderModel
+    var isSelectionVisible: Bool = true
+    var onSelect: (() -> Void)? = nil
 
     var body: some View {
         Group {
             if model.messages.isEmpty {
                 emptyState
+            } else if model.filteredRows.isEmpty {
+                ContentUnavailableView {
+                    Label("No Matching Messages", systemImage: "magnifyingglass")
+                } description: {
+                    Text("No messages in this folder match “\(model.filterQuery)”.")
+                } actions: {
+                    Button("Clear Filter") { model.filterQuery = "" }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     messageList
                         .onChange(of: model.scrollToTopRequest) { _, _ in
-                            guard let first = model.rows.first?.id else { return }
+                            guard let first = model.filteredRows.first?.id else { return }
                             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) {
                                 proxy.scrollTo(first, anchor: .top)
                             }
@@ -1533,8 +1823,9 @@ private struct MessageListPane: View {
     private var messageList: some View {
         // Menus are built with every row on every redraw, not when opened, so shared work happens once here.
         let destinations = model.moveDestinations()
+        let visibleRows = model.filteredRows
         return List(selection: selection) {
-                    ForEach(model.rows) { row in
+                    ForEach(visibleRows) { row in
                         MessageRow(
                             row: row,
                             showsRecipients: model.showsRecipients,
@@ -1597,15 +1888,20 @@ private struct MessageListPane: View {
     private var selection: Binding<String?> {
         Binding(
             get: {
-                guard let id = model.selectedID, let row = model.selectedRow else { return nil }
+                guard isSelectionVisible, let id = model.selectedID, let row = model.selectedRow else { return nil }
                 if !model.showsConversation, model.expandedKeys.contains(row.key) { return Self.childTag(id) }
                 return row.id
             },
             set: { value in
-                if let value, value.hasPrefix(Self.childPrefix) {
-                    model.selectSingle(String(value.dropFirst(Self.childPrefix.count)))
+                if let value {
+                    onSelect?()
+                    if value.hasPrefix(Self.childPrefix) {
+                        model.selectSingle(String(value.dropFirst(Self.childPrefix.count)))
+                    } else {
+                        model.selectRow(value)
+                    }
                 } else {
-                    model.selectRow(value)
+                    model.selectRow(nil)
                 }
             }
         )
@@ -1624,8 +1920,10 @@ private struct MessageListPane: View {
             } actions: {
                 Button("Try Again") { model.refresh() }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ContentUnavailableView("No Messages", systemImage: "tray")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }
@@ -2020,15 +2318,20 @@ struct MessageReadingPane: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if findController.isPresented && hasMessageContent {
-                InMessageFindBar(controller: findController, stacked: isStacked)
-                Divider()
+        Color.clear
+            .overlay {
+                VStack(spacing: 0) {
+                    if findController.isPresented && hasMessageContent {
+                        InMessageFindBar(controller: findController, stacked: isStacked)
+                        Divider()
+                    }
+                    content
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                }
+                .clipped()
             }
-            content
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .background(MessageReadingPaneMarker())
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+            .background(MessageReadingPaneMarker())
         .onChange(of: appState.inMessageFindRequest) { _, _ in
             if hasMessageContent {
                 findController.open()
