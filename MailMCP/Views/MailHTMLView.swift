@@ -15,12 +15,12 @@ enum MailBodyDocument {
     }
 
     /// With `hidingQuotes`, only what the message adds is shown when its quoted history can be recognized.
-    static func html(for message: MailMessage, allowRemoteContent: Bool, hidingQuotes: Bool = false) -> String {
+    static func html(for message: MailMessage, allowRemoteContent: Bool, hidingQuotes: Bool = false, hideScrollbars: Bool = false) -> String {
         if let html = message.bodyHTML, !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let shown = hidingQuotes ? reply(of: message) ?? html : html
-            return wrapHTML(shown, allowRemoteContent: allowRemoteContent)
+            return wrapHTML(shown, allowRemoteContent: allowRemoteContent, hideScrollbars: hideScrollbars)
         }
-        return wrapPlainText(hidingQuotes ? reply(of: message) ?? message.body : message.body)
+        return wrapPlainText(hidingQuotes ? reply(of: message) ?? message.body : message.body, hideScrollbars: hideScrollbars)
     }
 
     static func hasQuotedHistory(_ message: MailMessage) -> Bool {
@@ -48,7 +48,12 @@ enum MailBodyDocument {
         return "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:"
     }
 
-    private static func wrapHTML(_ html: String, allowRemoteContent: Bool) -> String {
+    private static let hiddenScrollbarCSS = """
+    html, body { scrollbar-width: none; }
+    ::-webkit-scrollbar { display: none; width: 0; height: 0; }
+    """
+
+    private static func wrapHTML(_ html: String, allowRemoteContent: Bool, hideScrollbars: Bool = false) -> String {
         """
         <!doctype html>
         <html><head>
@@ -61,6 +66,7 @@ enum MailBodyDocument {
         img { max-width: 100%; height: auto; }
         img[src^="cid:"] { display: none; }
         pre { white-space: pre-wrap; }
+        \(hideScrollbars ? hiddenScrollbarCSS : "")
         </style>
         </head><body>
         \(html)
@@ -68,7 +74,7 @@ enum MailBodyDocument {
         """
     }
 
-    private static func wrapPlainText(_ text: String) -> String {
+    private static func wrapPlainText(_ text: String, hideScrollbars: Bool = false) -> String {
         """
         <!doctype html>
         <html><head>
@@ -79,6 +85,7 @@ enum MailBodyDocument {
         body { margin: 16px 20px; font: 13px -apple-system, "Helvetica Neue", sans-serif; line-height: 1.45; }
         .text { white-space: pre-wrap; word-wrap: break-word; overflow-wrap: anywhere; }
         a { color: -apple-system-control-accent; }
+        \(hideScrollbars ? hiddenScrollbarCSS : "")
         </style>
         </head><body><div class="text">\(linkified(text))</div></body></html>
         """
@@ -112,21 +119,43 @@ enum MailBodyDocument {
     }
 }
 
-/// Invisible view placed inside `MessageReadingPane` so ⌘F can detect when focus is inside the email view.
+/// Invisible view placed inside `MessageReadingPane` so ⌘F can detect when focus is inside the email view
+/// and scope find requests to the hosting window.
 struct MessageReadingPaneMarker: NSViewRepresentable {
     static let identifier = NSUserInterfaceItemIdentifier("MailMCP.MessageReadingPane")
+    var onWindowNumber: ((Int) -> Void)? = nil
 
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
+    final class MarkerView: NSView {
+        var onWindowNumber: ((Int) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            superview?.identifier = MessageReadingPaneMarker.identifier
+            if let number = window?.windowNumber {
+                onWindowNumber?(number)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> MarkerView {
+        let view = MarkerView()
+        view.onWindowNumber = onWindowNumber
         DispatchQueue.main.async {
             view.superview?.identifier = Self.identifier
+            if let number = view.window?.windowNumber {
+                onWindowNumber?(number)
+            }
         }
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
+    func updateNSView(_ nsView: MarkerView, context: Context) {
+        nsView.onWindowNumber = onWindowNumber
         if nsView.superview?.identifier != Self.identifier {
             nsView.superview?.identifier = Self.identifier
+        }
+        if let number = nsView.window?.windowNumber {
+            onWindowNumber?(number)
         }
     }
 }

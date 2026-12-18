@@ -162,9 +162,18 @@ final class AppState: ObservableObject {
     @Published var searchFocusRequest = 0
     /// Incremented when ⌘F is pressed while focus is inside an email reading pane.
     @Published var inMessageFindRequest = 0
-    /// A message link that arrived while locked or before the window could open it.
+    /// Optional NSWindow.windowNumber scoping the latest `inMessageFindRequest` to the key window.
+    var inMessageFindWindowNumber: Int?
+    /// A message link that arrived while locked or before the standalone window controller was ready.
     @Published var pendingMessageLink: MessageLink?
+    /// Injected by the GUI app to open a `mailmcp://message` link in a standalone viewer window.
+    var standaloneMessageOpener: ((MessageLink) -> Void)?
     @Published var messageOpenRequest: MessageOpenRequest?
+
+    func requestInMessageFind(inWindowNumber: Int? = nil) {
+        inMessageFindWindowNumber = inWindowNumber
+        inMessageFindRequest += 1
+    }
     @Published private var liveFolders: [UUID: [MailFolderCount]] = [:]
     private var cachedFolderLists: [UUID: (revision: Int, folders: [MailFolderCount])] = [:]
     private var folderRefreshDates: [UUID: Date] = [:]
@@ -1442,45 +1451,30 @@ final class AppState: ObservableObject {
 
     // MARK: - Message links
 
-    /// Holds a `mailmcp://message` link until the unlocked window opens it. Returns false for other URLs.
+    /// Opens a `mailmcp://message` link in a standalone viewer window when unlocked, or queues it until unlock.
+    /// Returns false for other URLs (such as OAuth callbacks).
     func handleMessageURL(_ url: URL) -> Bool {
         guard MessageLink.isMessageURL(url) else { return false }
         guard let link = MessageLink(url: url) else {
             errorMessage = "This MailMCP link is incomplete. It needs an account and a message id."
             return true
         }
-        pendingMessageLink = link
+        if isUnlocked, let openStandalone = standaloneMessageOpener {
+            openStandalone(link)
+        } else {
+            pendingMessageLink = link
+        }
         return true
     }
 
-    /// Reads the linked message through the cache (fetching and writing through on a miss) and asks the window to show it.
-    func openPendingMessageLink() async {
-        guard isUnlocked, let link = pendingMessageLink else { return }
+    /// Opens any queued `mailmcp://message` link in a standalone viewer window once unlocked.
+    func openPendingMessageLink() {
+        guard isUnlocked, let link = pendingMessageLink, let openStandalone = standaloneMessageOpener else { return }
         pendingMessageLink = nil
-        guard let account = account(id: link.accountID) else {
-            errorMessage = "This link is for a mailbox that isn’t in an unlocked vault on this Mac."
-            return
-        }
-        var message: MailMessage?
-        var failure: String?
-        do {
-            let mail = try provider(for: account)
-            message = try await MailDeadline.withTimeout(seconds: 30) {
-                try await mail.getMessage(id: link.messageID)
-            }
-        } catch {
-            failure = "This message couldn’t be found in \(account.email). \(error.localizedDescription)"
-        }
-        messageOpenRequest = MessageOpenRequest(
-            accountID: account.id,
-            folder: linkFolder(message: message, messageID: link.messageID, account: account),
-            messageID: link.messageID,
-            message: message,
-            error: failure
-        )
+        openStandalone(link)
     }
 
-    private func linkFolder(message: MailMessage?, messageID: String, account: MailAccount) -> String {
+    func linkFolder(message: MailMessage?, messageID: String, account: MailAccount) -> String {
         let folders = mailFolders(for: account).filter(\.selectable)
         let inbox = folders.first { MailboxMatcher.kind(ofName: $0.name) == .inbox }?.name ?? "INBOX"
         guard let candidate = message?.mailbox ?? MessageLocator.parse(messageID).imapFolder, !candidate.isEmpty else {

@@ -50,6 +50,7 @@
 		3E471760A68C635D6DCDED42 /* OrderTrackingEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEF64F8783E548319E2EBED3 /* OrderTrackingEngine.swift */; };
 		429080B4FF0DB6459B0DE6C9 /* OrdersView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59FEF057B0ADE52CA8F7E198 /* OrdersView.swift */; };
 		46DAE21DB7580937F18F12EE /* VaultCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F7B30E33903F109791E4C40 /* VaultCrypto.swift */; };
+		4701E1BED2758FF8317BE102 /* StandaloneMessageWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8001332028281F66C66A0644 /* StandaloneMessageWindow.swift */; };
 		4755F815AFBEEE7580D460BF /* OAuthClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4F496757F45C4DEC6799052 /* OAuthClient.swift */; };
 		475ABA72F9D49F308497CA76 /* MailMirror.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7AF4369C0377A7216112AB9 /* MailMirror.swift */; };
 		485C5A77D45AAC57F9B76270 /* FlowLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = 561948842F91DFE2327CE678 /* FlowLayout.swift */; };
@@ -227,6 +228,7 @@
 		7A6B7D6EFD88A2BBA396AF82 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		7A7017B4A2E2F2F4D754478B /* CursorInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CursorInstaller.swift; sourceTree = "<group>"; };
 		7F6DCE26EE1546532D015BBF /* MessageLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageLinkTests.swift; sourceTree = "<group>"; };
+		8001332028281F66C66A0644 /* StandaloneMessageWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StandaloneMessageWindow.swift; sourceTree = "<group>"; };
 		800B3521CF94481D96152FCC /* MailboxReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailboxReaderView.swift; sourceTree = "<group>"; };
 		833BCAF1620D140ED1F96CA6 /* OrderTrackingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrderTrackingTests.swift; sourceTree = "<group>"; };
 		85421CFF4AEA3C549127418C /* SnoozeStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SnoozeStore.swift; sourceTree = "<group>"; };
@@ -387,6 +389,7 @@
 				D9B0E25B8BB6B1EBF751EAAE /* PanelSearchBar.swift */,
 				42E6B4613682F17398F336A3 /* PendingSendsView.swift */,
 				6F9A065F732E15D7E1EC7A05 /* SettingsView.swift */,
+				8001332028281F66C66A0644 /* StandaloneMessageWindow.swift */,
 				247E717DB1C0C619F611BAAF /* SyncSettingsView.swift */,
 				F1C783E6A60E3D16C1468163 /* TaggedMailView.swift */,
 				BEFA3D67A8336BE32C8AE538 /* TagViews.swift */,
@@ -822,6 +825,7 @@
 				1FAE3C697836D9737DBB5272 /* SMTPClient.swift in Sources */,
 				1528B5B13A112F56E8126E85 /* SettingsView.swift in Sources */,
 				EE03BD642FB56C9E64E962DF /* SnoozeStore.swift in Sources */,
+				4701E1BED2758FF8317BE102 /* StandaloneMessageWindow.swift in Sources */,
 				F5205E5DFE70AD659DAD6FE6 /* SyncSettingsView.swift in Sources */,
 				034983CB25CBD25214A9E5BC /* TLSSocket.swift in Sources */,
 				E2BDA686C277963152FCAFAB /* TagViews.swift in Sources */,

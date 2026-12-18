@@ -268,8 +268,7 @@ struct ContentView: View {
     }
 
     private func openPendingMessageLink() {
-        guard appState.pendingMessageLink != nil else { return }
-        Task { await appState.openPendingMessageLink() }
+        appState.openPendingMessageLink()
     }
 
     /// Selects the linked message's mailbox and folder; that folder's reader then picks up the request.

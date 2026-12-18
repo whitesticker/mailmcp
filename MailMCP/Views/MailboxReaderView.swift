@@ -866,6 +866,100 @@ final class MailboxReaderModel: ObservableObject {
         }
     }
 
+    /// Loads a single linked message into a standalone viewer window without loading folder history.
+    /// Defaults to single-message view while resolving any conversation members so the user can toggle the full thread on demand.
+    func loadStandaloneMessage(
+        messageID: String,
+        appState: AppState,
+        onLoaded: ((MailMessage) -> Void)? = nil
+    ) {
+        if !started {
+            started = true
+            self.appState = appState
+        }
+        markReadTask?.cancel()
+        messageTask?.cancel()
+        linked = nil
+        selectedID = nil
+        openMessage = nil
+        messageError = nil
+        showsConversation = false
+        focusedMessageID = nil
+        conversationKey = nil
+        conversation = []
+        for task in bodyTasks.values { task.cancel() }
+        bodyTasks = [:]
+        conversationBodies = [:]
+        isLoadingMessage = true
+        isLoadingSlowly = false
+
+        guard let account = appState.account(id: accountID) else {
+            isLoadingMessage = false
+            messageError = "This link is for a mailbox that isn’t in an unlocked vault on this Mac."
+            return
+        }
+
+        messageTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let mail = try appState.provider(for: account)
+                let message = try await MailDeadline.withTimeout(seconds: 30) {
+                    try await mail.getMessage(id: messageID)
+                }
+                try Task.checkCancellation()
+                let summary = MailSummary(
+                    id: message.id,
+                    accountID: message.accountID,
+                    accountEmail: message.accountEmail,
+                    threadID: message.threadID,
+                    from: message.from,
+                    to: message.to,
+                    subject: message.subject,
+                    date: message.date,
+                    snippet: MailText.preview(body: message.body, html: message.bodyHTML, subject: message.subject),
+                    isUnread: message.isUnread,
+                    labels: message.labels,
+                    mailbox: message.mailbox,
+                    mailboxKind: message.mailboxKind
+                )
+                self.linked = summary
+                self.messages = [summary]
+                self.selectedID = message.id
+                self.openMessage = message
+                self.messageError = nil
+                self.isLoadingMessage = false
+                self.isLoadingSlowly = false
+                self.openConversation(containing: message.id)
+                self.conversationBodies[message.id] = message
+                self.showsConversation = false
+                self.focusedMessageID = message.id
+                if summary.isUnread {
+                    self.scheduleMarkRead(message.id)
+                }
+                onLoaded?(message)
+            } catch {
+                if Task.isCancelled { return }
+                self.openMessage = nil
+                self.isLoadingMessage = false
+                self.isLoadingSlowly = false
+                self.messageError = "This message couldn’t be found in \(account.email). \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Toggles between single linked message view and full stacked conversation view when multiple messages exist in the thread.
+    func setShowsConversation(_ show: Bool) {
+        guard conversation.count > 1 else {
+            showsConversation = false
+            return
+        }
+        if show, let openMessage {
+            conversationBodies[openMessage.id] = openMessage
+            focusedMessageID = openMessage.id
+        }
+        showsConversation = show
+    }
+
     func copyLink(id: String?) {
         guard let id else { return }
         NSPasteboard.general.clearContents()
@@ -2307,7 +2401,9 @@ private struct InMessageFindBar: View {
 struct MessageReadingPane: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var model: MailboxReaderModel
+    var hideScrollIndicators: Bool = false
     @StateObject private var findController = MessageFindController()
+    @State private var hostWindowNumber: Int?
 
     private var hasMessageContent: Bool {
         (model.showsConversation && model.conversation.count > 1) || model.openMessage != nil
@@ -2331,9 +2427,10 @@ struct MessageReadingPane: View {
                 .clipped()
             }
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-            .background(MessageReadingPaneMarker())
+            .background(MessageReadingPaneMarker(onWindowNumber: { hostWindowNumber = $0 }))
         .onChange(of: appState.inMessageFindRequest) { _, _ in
-            if hasMessageContent {
+            let targetWindow = appState.inMessageFindWindowNumber
+            if hasMessageContent, targetWindow == nil || targetWindow == hostWindowNumber {
                 findController.open()
             }
         }
@@ -2350,9 +2447,18 @@ struct MessageReadingPane: View {
     @ViewBuilder
     private var content: some View {
         if isStacked {
-            StackedConversationView(model: model, findController: findController)
+            StackedConversationView(
+                model: model,
+                findController: findController,
+                hideScrollIndicators: hideScrollIndicators
+            )
         } else if let message = model.openMessage {
-            MessageDetail(message: message, model: model, findController: findController)
+            MessageDetail(
+                message: message,
+                model: model,
+                findController: findController,
+                hideScrollIndicators: hideScrollIndicators
+            )
                 .opacity(model.isLoadingSlowly ? 0.35 : 1)
                 .overlay {
                     if model.isLoadingSlowly {
@@ -2375,6 +2481,7 @@ struct MessageReadingPane: View {
 private struct StackedConversationView: View {
     @ObservedObject var model: MailboxReaderModel
     @ObservedObject var findController: MessageFindController
+    var hideScrollIndicators: Bool = false
     @State private var showsAll = false
 
     private static let initialCount = 10
@@ -2388,7 +2495,13 @@ private struct StackedConversationView: View {
                     ForEach(shown) { summary in
                         Group {
                             if let message = model.conversationBodies[summary.id] {
-                                MessageDetail(message: message, model: model, findController: findController, stacked: true)
+                                MessageDetail(
+                                    message: message,
+                                    model: model,
+                                    findController: findController,
+                                    stacked: true,
+                                    hideScrollIndicators: hideScrollIndicators
+                                )
                             } else {
                                 loadingSheet(summary)
                             }
@@ -2413,6 +2526,7 @@ private struct StackedConversationView: View {
                 }
                 .padding(12)
             }
+            .scrollIndicators(hideScrollIndicators ? .hidden : .automatic)
             .background(Color(nsColor: .underPageBackgroundColor))
             .onChange(of: model.conversation.first?.id) { _, _ in showsAll = false }
             .onChange(of: model.focusedMessageID) { _, _ in focus(proxy) }
@@ -2464,6 +2578,7 @@ private struct MessageDetail: View {
     @ObservedObject var findController: MessageFindController
     /// One sheet in the conversation view: the subject moves under the sender and the body grows to fit instead of scrolling.
     var stacked = false
+    var hideScrollIndicators = false
     @State private var linkCopied = false
     @State private var bodyHeight: CGFloat = 80
     @State private var showsQuoted = false
@@ -2484,7 +2599,12 @@ private struct MessageDetail: View {
             if stacked {
                 let quoted = MailBodyDocument.hasQuotedHistory(message)
                 MailHTMLView(
-                    html: MailBodyDocument.html(for: message, allowRemoteContent: allowRemote, hidingQuotes: !showsQuoted),
+                    html: MailBodyDocument.html(
+                        for: message,
+                        allowRemoteContent: allowRemote,
+                        hidingQuotes: !showsQuoted,
+                        hideScrollbars: hideScrollIndicators
+                    ),
                     allowRemoteContent: allowRemote,
                     onContentHeight: { bodyHeight = max($0, 40) },
                     findQuery: activeFindQuery,
@@ -2501,7 +2621,11 @@ private struct MessageDetail: View {
                 }
             } else {
                 MailHTMLView(
-                    html: MailBodyDocument.html(for: message, allowRemoteContent: allowRemote),
+                    html: MailBodyDocument.html(
+                        for: message,
+                        allowRemoteContent: allowRemote,
+                        hideScrollbars: hideScrollIndicators
+                    ),
                     allowRemoteContent: allowRemote,
                     findQuery: activeFindQuery,
                     findMatchCase: findController.matchCase,

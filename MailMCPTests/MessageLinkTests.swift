@@ -52,4 +52,125 @@ final class MessageLinkTests: XCTestCase {
         XCTAssertTrue(MessageLink.isMessageURL(URL(string: "mailmcp://message?id=abc")!))
         XCTAssertFalse(MessageLink.isMessageURL(URL(string: "mailmcp://oauth/callback")!))
     }
+
+    func testStandaloneWindowLayoutIdentifiersTitlesAndCascade() {
+        let link = MessageLink(accountID: accountID, messageID: "INBOX:42")
+        let identifier = StandaloneMessageWindowLayout.windowIdentifier(for: link)
+        XCTAssertTrue(StandaloneMessageWindowLayout.isStandaloneWindowIdentifier(identifier))
+        XCTAssertFalse(StandaloneMessageWindowLayout.isStandaloneWindowIdentifier(NSUserInterfaceItemIdentifier("recent-calls")))
+        XCTAssertFalse(StandaloneMessageWindowLayout.isStandaloneWindowIdentifier(nil))
+
+        XCTAssertEqual(StandaloneMessageWindowLayout.defaultContentSize, NSSize(width: 780, height: 700))
+        XCTAssertEqual(StandaloneMessageWindowLayout.windowTitle(for: "  Project Update  "), "Project Update")
+        XCTAssertEqual(StandaloneMessageWindowLayout.windowTitle(for: "   "), "(no subject)")
+        XCTAssertEqual(StandaloneMessageWindowLayout.windowTitle(for: nil), "(no subject)")
+
+        XCTAssertEqual(
+            StandaloneMessageWindowLayout.windowSubtitle(accountEmail: "alice@example.com", folder: "INBOX"),
+            "alice@example.com · Inbox"
+        )
+        XCTAssertEqual(
+            StandaloneMessageWindowLayout.windowSubtitle(accountEmail: "alice@example.com", folder: nil),
+            "alice@example.com"
+        )
+        XCTAssertEqual(
+            StandaloneMessageWindowLayout.windowSubtitle(accountEmail: nil, folder: "INBOX"),
+            ""
+        )
+
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let first = StandaloneMessageWindowLayout.cascadedOrigin(
+            windowSize: NSSize(width: 780, height: 700),
+            visibleFrame: screen,
+            cascadeIndex: 0
+        )
+        let second = StandaloneMessageWindowLayout.cascadedOrigin(
+            windowSize: NSSize(width: 780, height: 700),
+            visibleFrame: screen,
+            cascadeIndex: 1
+        )
+        XCTAssertEqual(second.x - first.x, StandaloneMessageWindowLayout.cascadeStep)
+        XCTAssertEqual(first.y - second.y, StandaloneMessageWindowLayout.cascadeStep)
+    }
+
+    func testMailBodyDocumentHideScrollbarsFlag() {
+        let htmlMessage = MailMessage(
+            id: "INBOX:1",
+            accountID: accountID,
+            accountEmail: "alice@example.com",
+            from: "bob@example.com",
+            to: ["alice@example.com"],
+            cc: [],
+            bcc: [],
+            subject: "Hello",
+            date: nil,
+            body: "Hello",
+            bodyHTML: "<p>Hello</p>",
+            isUnread: false,
+            labels: [],
+            attachments: []
+        )
+        let plainMessage = MailMessage(
+            id: "INBOX:2",
+            accountID: accountID,
+            accountEmail: "alice@example.com",
+            from: "bob@example.com",
+            to: ["alice@example.com"],
+            cc: [],
+            bcc: [],
+            subject: "Hello",
+            date: nil,
+            body: "Plain text body",
+            bodyHTML: nil,
+            isUnread: false,
+            labels: [],
+            attachments: []
+        )
+
+        let htmlHidden = MailBodyDocument.html(for: htmlMessage, allowRemoteContent: false, hideScrollbars: true)
+        let htmlDefault = MailBodyDocument.html(for: htmlMessage, allowRemoteContent: false, hideScrollbars: false)
+        XCTAssertTrue(htmlHidden.contains("::-webkit-scrollbar"))
+        XCTAssertTrue(htmlHidden.contains("scrollbar-width: none"))
+        XCTAssertFalse(htmlDefault.contains("::-webkit-scrollbar"))
+
+        let plainHidden = MailBodyDocument.html(for: plainMessage, allowRemoteContent: false, hideScrollbars: true)
+        let plainDefault = MailBodyDocument.html(for: plainMessage, allowRemoteContent: false, hideScrollbars: false)
+        XCTAssertTrue(plainHidden.contains("::-webkit-scrollbar"))
+        XCTAssertFalse(plainDefault.contains("::-webkit-scrollbar"))
+    }
+
+    @MainActor
+    func testMessageURLRoutesToStandaloneOpenerOrQueuesWhileLocked() {
+        let state = AppState()
+        var opened: [MessageLink] = []
+        state.standaloneMessageOpener = { opened.append($0) }
+
+        let link = MessageLink(accountID: accountID, messageID: "INBOX:77")
+
+        // Locked: queues link without opening or touching main-window messageOpenRequest.
+        state.isUnlocked = false
+        XCTAssertTrue(state.handleMessageURL(link.url))
+        XCTAssertEqual(state.pendingMessageLink, link)
+        XCTAssertTrue(opened.isEmpty)
+        XCTAssertNil(state.messageOpenRequest)
+
+        // Unlock + consume: dispatches to standalone opener and clears pendingMessageLink.
+        state.isUnlocked = true
+        state.openPendingMessageLink()
+        XCTAssertNil(state.pendingMessageLink)
+        XCTAssertEqual(opened, [link])
+        XCTAssertNil(state.messageOpenRequest)
+
+        // Already unlocked: opens directly in standalone window without queueing.
+        let second = MessageLink(accountID: accountID, messageID: "INBOX:78")
+        XCTAssertTrue(state.handleMessageURL(second.url))
+        XCTAssertNil(state.pendingMessageLink)
+        XCTAssertEqual(opened, [link, second])
+        XCTAssertNil(state.messageOpenRequest)
+
+        // Requesting in-message find stores the scoping window number.
+        state.requestInMessageFind(inWindowNumber: 42)
+        XCTAssertEqual(state.inMessageFindWindowNumber, 42)
+        XCTAssertEqual(state.inMessageFindRequest, 1)
+    }
 }

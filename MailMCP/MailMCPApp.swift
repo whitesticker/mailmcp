@@ -23,16 +23,8 @@ struct MailMCPApp: App {
             RootView()
                 .environmentObject(appState)
                 .environmentObject(mcpActivity)
-                .onOpenURL { url in
-                    if appState.handleMessageURL(url) {
-                        DockVisibilityController.prepareForMainWindow()
-                        NSApp.activate(ignoringOtherApps: true)
-                        MailMCPAppDelegate.mainWindow()?.makeKeyAndOrderFront(nil)
-                    } else {
-                        _ = OAuthBrowserFlow.handle(url: url)
-                    }
-                }
         }
+        .handlesExternalEvents(matching: [])
         .commands {
             SettingsCommands(appState: appState)
         }
@@ -76,8 +68,9 @@ private struct SettingsCommands: Commands {
         }
         CommandGroup(after: .textEditing) {
             Button("Find…") {
-                if Self.isFocusInEmailView() {
-                    appState.inMessageFindRequest += 1
+                if let keyWindow = NSApp.keyWindow,
+                   StandaloneMessageWindowController.isStandaloneMessageWindow(keyWindow) || Self.isFocusInEmailView() {
+                    appState.requestInMessageFind(inWindowNumber: keyWindow.windowNumber)
                 } else {
                     DockVisibilityController.prepareForMainWindow()
                     openWindow(id: "main")
@@ -128,6 +121,7 @@ private struct SettingsCommands: Commands {
 
 final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
     private var windowObservers: [NSObjectProtocol] = []
+    @MainActor static var openMainWindowAction: (() -> Void)?
 
     private static var isRunningTests: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
@@ -138,6 +132,9 @@ final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
         AttachmentFiles.removeLeftovers()
         MainActor.assumeIsolated {
             KeychainWrap.purgeKnownItems(vaultIDs: AppState.shared.registry.vaults.map(\.id))
+            AppState.shared.standaloneMessageOpener = { link in
+                StandaloneMessageWindowController.shared.open(link: link, appState: AppState.shared)
+            }
         }
         if !Self.isRunningTests {
             MCPSocketHost.shared.start()
@@ -147,6 +144,27 @@ final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
             Self.closeExtraMainWindows()
             WindowMorphController.applyInitialSize(isUnlocked: AppState.shared.isUnlocked)
             DockVisibilityController.sync(hideWhenClosed: AppState.shared.hideDockIconWhenClosed)
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        MainActor.assumeIsolated {
+            let state = AppState.shared
+            for url in urls {
+                if state.handleMessageURL(url) {
+                    if !state.isUnlocked || state.errorMessage != nil {
+                        DockVisibilityController.prepareForMainWindow()
+                        NSApp.activate(ignoringOtherApps: true)
+                        if let window = Self.mainWindow() {
+                            window.makeKeyAndOrderFront(nil)
+                        } else {
+                            Self.openMainWindowAction?()
+                        }
+                    }
+                } else {
+                    _ = OAuthBrowserFlow.handle(url: url)
+                }
+            }
         }
     }
 
@@ -171,13 +189,17 @@ final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
 
     static func mainWindow() -> NSWindow? {
         NSApp.windows.first { window in
-            window.canBecomeMain && window.identifier?.rawValue != "recent-calls"
+            window.canBecomeMain
+                && window.identifier?.rawValue != "recent-calls"
+                && !StandaloneMessageWindowLayout.isStandaloneWindowIdentifier(window.identifier)
         }
     }
 
     static func closeExtraMainWindows() {
         let mains = NSApp.windows.filter { window in
-            window.canBecomeMain && window.identifier?.rawValue != "recent-calls"
+            window.canBecomeMain
+                && window.identifier?.rawValue != "recent-calls"
+                && !StandaloneMessageWindowLayout.isStandaloneWindowIdentifier(window.identifier)
         }
         for extra in mains.dropFirst() {
             extra.close()
@@ -314,6 +336,7 @@ private struct LoginWindowGlass: ViewModifier {
 
 struct RootView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.openWindow) private var openWindow
     @State private var showWorkspace = false
     @State private var unlockTransitionTask: Task<Void, Never>?
 
@@ -331,6 +354,7 @@ struct RootView: View {
         }
         .modifier(LoginWindowGlass(active: !showWorkspace, success: appState.isUnlocked))
         .onAppear {
+            MailMCPAppDelegate.openMainWindowAction = { openWindow(id: "main") }
             showWorkspace = appState.isUnlocked
             DispatchQueue.main.async {
                 WindowMorphController.applyInitialSize(isUnlocked: appState.isUnlocked)
@@ -349,9 +373,11 @@ struct RootView: View {
                     withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
                         showWorkspace = true
                     }
+                    appState.openPendingMessageLink()
                 }
             } else {
                 RecentCallsWindowController.shared.close()
+                StandaloneMessageWindowController.shared.closeAll()
                 // The workspace (at least 1100 wide) has to be gone before the window is capped at the lock size, and the
                 // resize can't run inside this view update: either way AppKit loops on constraints and aborts.
                 showWorkspace = false
