@@ -119,8 +119,52 @@ private struct SettingsCommands: Commands {
     }
 }
 
+/// Decides whether MailMCP should terminate immediately vs. park in the Menu Bar on `⌘Q`.
+/// Never blocks macOS system events (restart, shut down, log out, OS updates) or external quit AppleEvents.
+enum AppTerminationPolicy {
+    static let quitApplicationEventID: AEEventID = 0x71756974 // 'quit' (kAEQuitApplication)
+    static let quitReasonKeyword: AEKeyword = 0x71757472      // 'qutr' (kAEQuitReason)
+
+    static let logOutReason: OSType = 0x6C6F676F              // 'logo' (kAELogOut)
+    static let reallyLogOutReason: OSType = 0x726C676F        // 'rlgo' (kAEReallyLogOut)
+    static let showRestartDialogReason: OSType = 0x72727374   // 'rrst' (kAEShowRestartDialog)
+    static let restartReason: OSType = 0x72657374             // 'rest' (kAERestart)
+    static let showShutdownDialogReason: OSType = 0x7273646E  // 'rsdn' (kAEShowShutdownDialog)
+    static let shutDownReason: OSType = 0x73687574            // 'shut' (kAEShutDown)
+
+    static let systemQuitReasons: Set<OSType> = [
+        logOutReason,
+        reallyLogOutReason,
+        showRestartDialogReason,
+        restartReason,
+        showShutdownDialogReason,
+        shutDownReason,
+    ]
+
+    static func shouldTerminateImmediately(
+        isTerminatingFromMenuBar: Bool,
+        keepRunningOnCommandQ: Bool,
+        isSystemPoweringOff: Bool,
+        appleEventID: AEEventID?,
+        quitReason: OSType?
+    ) -> Bool {
+        if isTerminatingFromMenuBar || !keepRunningOnCommandQ || isSystemPoweringOff {
+            return true
+        }
+        if let quitReason, systemQuitReasons.contains(quitReason) {
+            return true
+        }
+        if appleEventID == quitApplicationEventID {
+            return true
+        }
+        return false
+    }
+}
+
 final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
     private var windowObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var isSystemPoweringOff = false
     @MainActor static var openMainWindowAction: (() -> Void)?
 
     private static var isRunningTests: Bool {
@@ -139,6 +183,7 @@ final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
         if !Self.isRunningTests {
             MCPSocketHost.shared.start()
             installWindowObservers()
+            installWorkspaceObservers()
         }
         DispatchQueue.main.async {
             Self.closeExtraMainWindows()
@@ -187,6 +232,17 @@ final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
         windowObservers = [willClose, didBecomeKey]
     }
 
+    private func installWorkspaceObservers() {
+        let willPowerOff = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.isSystemPoweringOff = true
+        }
+        workspaceObservers = [willPowerOff]
+    }
+
     static func mainWindow() -> NSWindow? {
         NSApp.windows.first { window in
             window.canBecomeMain
@@ -222,7 +278,15 @@ final class MailMCPAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
             let state = AppState.shared
-            if state.isTerminatingFromMenuBar || !state.keepRunningOnCommandQ {
+            let appleEvent = NSAppleEventManager.shared().currentAppleEvent
+            let quitReason = appleEvent?.attributeDescriptor(forKeyword: AppTerminationPolicy.quitReasonKeyword)?.typeCodeValue
+            if AppTerminationPolicy.shouldTerminateImmediately(
+                isTerminatingFromMenuBar: state.isTerminatingFromMenuBar,
+                keepRunningOnCommandQ: state.keepRunningOnCommandQ,
+                isSystemPoweringOff: isSystemPoweringOff,
+                appleEventID: appleEvent?.eventID,
+                quitReason: quitReason
+            ) {
                 return .terminateNow
             }
             for window in NSApp.windows where window.canBecomeMain {

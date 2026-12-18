@@ -128,6 +128,62 @@ final class VaultTests: XCTestCase {
         XCTAssertTrue(registry.keepRunningOnCommandQ)
     }
 
+    func testTerminationPolicyParksOnInAppCommandQButNeverBlocksSystemEvents() {
+        // In-app ⌘Q (no AppleEvent, not powering off, keepRunningOnCommandQ enabled) parks in Menu Bar.
+        XCTAssertFalse(AppTerminationPolicy.shouldTerminateImmediately(
+            isTerminatingFromMenuBar: false,
+            keepRunningOnCommandQ: true,
+            isSystemPoweringOff: false,
+            appleEventID: nil,
+            quitReason: nil
+        ))
+
+        // Explicit Menu Bar Quit or preference disabled terminates immediately.
+        XCTAssertTrue(AppTerminationPolicy.shouldTerminateImmediately(
+            isTerminatingFromMenuBar: true,
+            keepRunningOnCommandQ: true,
+            isSystemPoweringOff: false,
+            appleEventID: nil,
+            quitReason: nil
+        ))
+        XCTAssertTrue(AppTerminationPolicy.shouldTerminateImmediately(
+            isTerminatingFromMenuBar: false,
+            keepRunningOnCommandQ: false,
+            isSystemPoweringOff: false,
+            appleEventID: nil,
+            quitReason: nil
+        ))
+
+        // System power-off notification never blocks.
+        XCTAssertTrue(AppTerminationPolicy.shouldTerminateImmediately(
+            isTerminatingFromMenuBar: false,
+            keepRunningOnCommandQ: true,
+            isSystemPoweringOff: true,
+            appleEventID: nil,
+            quitReason: nil
+        ))
+
+        // macOS restart, shutdown, logout quit reasons never block.
+        for reason in AppTerminationPolicy.systemQuitReasons {
+            XCTAssertTrue(AppTerminationPolicy.shouldTerminateImmediately(
+                isTerminatingFromMenuBar: false,
+                keepRunningOnCommandQ: true,
+                isSystemPoweringOff: false,
+                appleEventID: AppTerminationPolicy.quitApplicationEventID,
+                quitReason: reason
+            ))
+        }
+
+        // External kAEQuitApplication AppleEvent (e.g. loginwindow, OS updates, Dock Quit) never blocks.
+        XCTAssertTrue(AppTerminationPolicy.shouldTerminateImmediately(
+            isTerminatingFromMenuBar: false,
+            keepRunningOnCommandQ: true,
+            isSystemPoweringOff: false,
+            appleEventID: AppTerminationPolicy.quitApplicationEventID,
+            quitReason: nil
+        ))
+    }
+
     func testKeychainWrapIsScopedByVaultID() {
         let first = UUID()
         let second = UUID()
