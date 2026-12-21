@@ -15,7 +15,7 @@ struct MailMCPEntry {
 
 struct MailMCPApp: App {
     @NSApplicationDelegateAdaptor(MailMCPAppDelegate.self) private var appDelegate
-    @ObservedObject private var appState = AppState.shared
+    private let appState = AppState.shared
     private let mcpActivity = MCPActivityStore.shared
 
     var body: some Scene {
@@ -26,7 +26,7 @@ struct MailMCPApp: App {
         }
         .handlesExternalEvents(matching: [])
         .commands {
-            SettingsCommands(appState: appState)
+            SettingsCommands(appState: appState, unlockState: appState.unlockState)
         }
 
         MenuBarExtra {
@@ -50,8 +50,10 @@ private struct MenuBarStatusLabel: View {
 }
 
 /// Replaces the default Settings… item so ⌘, opens the in-window Settings column.
+/// Observes only `UnlockStateModel` so high-frequency `AppState` changes never rebuild the menu bar.
 private struct SettingsCommands: Commands {
-    @ObservedObject var appState: AppState
+    let appState: AppState
+    @ObservedObject var unlockState: UnlockStateModel
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
@@ -64,7 +66,7 @@ private struct SettingsCommands: Commands {
                 appState.pendingSettingsOpen = true
             }
             .keyboardShortcut(",", modifiers: .command)
-            .disabled(!appState.isUnlocked)
+            .disabled(!unlockState.isUnlocked)
         }
         CommandGroup(after: .textEditing) {
             Button("Find…") {
@@ -81,7 +83,7 @@ private struct SettingsCommands: Commands {
                 }
             }
             .keyboardShortcut("f", modifiers: .command)
-            .disabled(!appState.isUnlocked)
+            .disabled(!unlockState.isUnlocked)
 
             Button("Search All Mail…") {
                 DockVisibilityController.prepareForMainWindow()
@@ -92,7 +94,7 @@ private struct SettingsCommands: Commands {
                 appState.searchFocusRequest += 1
             }
             .keyboardShortcut("f", modifiers: [.shift, .command])
-            .disabled(!appState.isUnlocked)
+            .disabled(!unlockState.isUnlocked)
         }
         CommandGroup(replacing: .help) {}
     }

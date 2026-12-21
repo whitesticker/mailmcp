@@ -95,7 +95,7 @@ struct SettingsView: View {
                 case .sync:
                     SyncSettingsView()
                 case .intelligence:
-                    orderIntelligenceForm
+                    OrderIntelligenceSettingsView(intelligence: appState.orderIntelligence)
                 case .cache:
                     cacheForm
                 case .oauth:
@@ -149,131 +149,6 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-    }
-
-    private var orderIntelligenceForm: some View {
-        let stats = appState.orderIntelligenceBackfillStats
-        let isPaused = appState.isOrderIntelligencePaused
-        return Form {
-            Section {
-                Toggle("Use Apple Intelligence for order details", isOn: orderAIEnabledBinding)
-                    .disabled(!appState.isOrderIntelligenceAvailable)
-                LabeledContent("Availability") {
-                    Text(appState.orderIntelligenceAvailability)
-                        .font(.caption)
-                        .foregroundStyle(appState.isOrderIntelligenceAvailable ? Color.secondary : Color.orange)
-                }
-            } header: {
-                Text("On-Device Intelligence")
-            } footer: {
-                Text("Deterministic rules extract tracking URLs and numbers immediately. Apple Intelligence runs locally on this Mac to refine item summaries, amounts, and edge-case statuses. Results sync encrypted across devices.")
-            }
-
-            if appState.isOrderIntelligenceAvailable && appState.orderIntelligenceSettings.enabled {
-                Section {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            if appState.orderIntelligenceStatsLoading && stats.totalCandidates == 0 {
-                                ProgressView().controlSize(.small)
-                                Text("Counting order emails across all history…")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                            } else if stats.totalCandidates == 0 {
-                                Text("No order emails found yet")
-                                    .font(.callout.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                            } else if stats.remainingCount == 0 {
-                                Label("All caught up", systemImage: "checkmark.circle.fill")
-                                    .font(.callout.weight(.semibold))
-                                    .foregroundStyle(.green)
-                                Spacer()
-                                Text("\(stats.analyzedCount.formatted()) / \(stats.totalCandidates.formatted()) analyzed")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Text("\(stats.remainingCount.formatted()) yet to run")
-                                    .font(.callout.weight(.semibold))
-                                Spacer()
-                                Text("\(stats.analyzedCount.formatted()) / \(stats.totalCandidates.formatted()) analyzed")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        if stats.totalCandidates > 0 {
-                            ProgressView(value: Double(stats.analyzedCount), total: Double(stats.totalCandidates))
-                                .progressViewStyle(.linear)
-                                .tint(isPaused ? .orange : (stats.remainingCount == 0 ? .green : .accentColor))
-                        }
-
-                        HStack(spacing: 8) {
-                            if appState.orderIntelligenceRunning {
-                                ProgressView().controlSize(.mini)
-                            }
-                            Text(appState.orderIntelligenceStatus.isEmpty ? "Idle" : appState.orderIntelligenceStatus)
-                                .font(.caption)
-                                .foregroundStyle(isPaused ? .orange : .secondary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Spacer()
-                            if let cpu = appState.orderIntelligenceCPUPercent {
-                                Text("CPU \(Int(cpu.rounded()))%")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(cpu > appState.orderIntelligenceSettings.abortCPUThresholdPercent ? Color.orange : Color.secondary)
-                            }
-                        }
-
-                        FlowLayout(spacing: 8) {
-                            if isPaused {
-                                Button("Resume Backfill") {
-                                    appState.resumeOrderIntelligence()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                            } else {
-                                Button("Pause for 6 Hours") {
-                                    appState.pauseOrderIntelligence(hours: 6)
-                                }
-                                .controlSize(.small)
-                            }
-
-                            Button("Run Now") {
-                                if isPaused {
-                                    appState.resumeOrderIntelligence()
-                                }
-                                appState.runOrderIntelligencePass(heavy: true, ignoreScheduleWindow: true)
-                            }
-                            .controlSize(.small)
-                            .disabled(!appState.isUnlocked || appState.orderIntelligenceRunning || stats.remainingCount == 0)
-
-                            Button {
-                                appState.refreshOrderIntelligenceBackfillStats()
-                            } label: {
-                                Label("Recount", systemImage: "arrow.clockwise")
-                            }
-                            .controlSize(.small)
-                            .disabled(!appState.isUnlocked || appState.orderIntelligenceStatsLoading)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                } header: {
-                    Text("Backfill Progress")
-                }
-
-                Section {
-                    Toggle("Analyze recent orders on open", isOn: analyzeOnOpenBinding)
-                    Toggle("Automatic background backfill (all history)", isOn: backgroundBackfillBinding)
-                } header: {
-                    Text("Automation")
-                } footer: {
-                    Text("Backfill runs across all stored order history with no time limit while plugged in and either the screen is locked/asleep or system CPU stays below 25% for 1 minute. It stops immediately if CPU rises above 50%.")
-                }
-            }
-        }
-        .formStyle(.grouped)
-        .onAppear {
-            appState.refreshOrderIntelligenceBackfillStats()
-        }
     }
 
     private var cacheForm: some View {
@@ -774,39 +649,6 @@ struct SettingsView: View {
         )
     }
 
-    private var orderAIEnabledBinding: Binding<Bool> {
-        Binding(
-            get: { appState.orderIntelligenceSettings.enabled },
-            set: { newValue in
-                var s = appState.orderIntelligenceSettings
-                s.enabled = newValue
-                appState.updateOrderIntelligenceSettings(s)
-            }
-        )
-    }
-
-    private var analyzeOnOpenBinding: Binding<Bool> {
-        Binding(
-            get: { appState.orderIntelligenceSettings.analyzeRecentOnOpen },
-            set: { newValue in
-                var s = appState.orderIntelligenceSettings
-                s.analyzeRecentOnOpen = newValue
-                appState.updateOrderIntelligenceSettings(s)
-            }
-        )
-    }
-
-    private var backgroundBackfillBinding: Binding<Bool> {
-        Binding(
-            get: { appState.orderIntelligenceSettings.backgroundBackfillEnabled },
-            set: { newValue in
-                var s = appState.orderIntelligenceSettings
-                s.backgroundBackfillEnabled = newValue
-                appState.updateOrderIntelligenceSettings(s)
-            }
-        )
-    }
-
     private func enableDefaultICloudSync() {
         do {
             try appState.enableDefaultICloudSync()
@@ -1265,5 +1107,170 @@ private struct MCPAgentConnectionSection: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+/// Observes `OrderIntelligenceStatusModel` in isolation so 2-second CPU and backfill telemetry
+/// only updates this settings pane when it is on screen.
+private struct OrderIntelligenceSettingsView: View {
+    @EnvironmentObject private var appState: AppState
+    @ObservedObject var intelligence: OrderIntelligenceStatusModel
+
+    var body: some View {
+        let stats = intelligence.backfillStats
+        let isPaused = appState.isOrderIntelligencePaused
+        return Form {
+            Section {
+                Toggle("Use Apple Intelligence for order details", isOn: orderAIEnabledBinding)
+                    .disabled(!appState.isOrderIntelligenceAvailable)
+                LabeledContent("Availability") {
+                    Text(appState.orderIntelligenceAvailability)
+                        .font(.caption)
+                        .foregroundStyle(appState.isOrderIntelligenceAvailable ? Color.secondary : Color.orange)
+                }
+            } header: {
+                Text("On-Device Intelligence")
+            } footer: {
+                Text("Deterministic rules extract tracking URLs and numbers immediately. Apple Intelligence runs locally on this Mac to refine item summaries, amounts, and edge-case statuses. Results sync encrypted across devices.")
+            }
+
+            if appState.isOrderIntelligenceAvailable && appState.orderIntelligenceSettings.enabled {
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            if intelligence.statsLoading && stats.totalCandidates == 0 {
+                                ProgressView().controlSize(.small)
+                                Text("Counting order emails across all history…")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            } else if stats.totalCandidates == 0 {
+                                Text("No order emails found yet")
+                                    .font(.callout.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            } else if stats.remainingCount == 0 {
+                                Label("All caught up", systemImage: "checkmark.circle.fill")
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(.green)
+                                Spacer()
+                                Text("\(stats.analyzedCount.formatted()) / \(stats.totalCandidates.formatted()) analyzed")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("\(stats.remainingCount.formatted()) yet to run")
+                                    .font(.callout.weight(.semibold))
+                                Spacer()
+                                Text("\(stats.analyzedCount.formatted()) / \(stats.totalCandidates.formatted()) analyzed")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if stats.totalCandidates > 0 {
+                            ProgressView(value: Double(stats.analyzedCount), total: Double(stats.totalCandidates))
+                                .progressViewStyle(.linear)
+                                .tint(isPaused ? .orange : (stats.remainingCount == 0 ? .green : .accentColor))
+                        }
+
+                        HStack(spacing: 8) {
+                            if intelligence.running {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text(intelligence.status.isEmpty ? "Idle" : intelligence.status)
+                                .font(.caption)
+                                .foregroundStyle(isPaused ? .orange : .secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer()
+                            if let cpu = intelligence.cpuPercent {
+                                Text("CPU \(Int(cpu.rounded()))%")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(cpu > appState.orderIntelligenceSettings.abortCPUThresholdPercent ? Color.orange : Color.secondary)
+                            }
+                        }
+
+                        FlowLayout(spacing: 8) {
+                            if isPaused {
+                                Button("Resume Backfill") {
+                                    appState.resumeOrderIntelligence()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            } else {
+                                Button("Pause for 6 Hours") {
+                                    appState.pauseOrderIntelligence(hours: 6)
+                                }
+                                .controlSize(.small)
+                            }
+
+                            Button("Run Now") {
+                                if isPaused {
+                                    appState.resumeOrderIntelligence()
+                                }
+                                appState.runOrderIntelligencePass(heavy: true, ignoreScheduleWindow: true)
+                            }
+                            .controlSize(.small)
+                            .disabled(!appState.isUnlocked || intelligence.running || stats.remainingCount == 0)
+
+                            Button {
+                                appState.refreshOrderIntelligenceBackfillStats()
+                            } label: {
+                                Label("Recount", systemImage: "arrow.clockwise")
+                            }
+                            .controlSize(.small)
+                            .disabled(!appState.isUnlocked || intelligence.statsLoading)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                } header: {
+                    Text("Backfill Progress")
+                }
+
+                Section {
+                    Toggle("Analyze recent orders on open", isOn: analyzeOnOpenBinding)
+                    Toggle("Automatic background backfill (all history)", isOn: backgroundBackfillBinding)
+                } header: {
+                    Text("Automation")
+                } footer: {
+                    Text("Backfill runs across all stored order history with no time limit while plugged in and either the screen is locked/asleep or system CPU stays below 25% for 1 minute. It stops immediately if CPU rises above 50%.")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            appState.refreshOrderIntelligenceBackfillStats()
+        }
+    }
+
+    private var orderAIEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { appState.orderIntelligenceSettings.enabled },
+            set: { newValue in
+                var s = appState.orderIntelligenceSettings
+                s.enabled = newValue
+                appState.updateOrderIntelligenceSettings(s)
+            }
+        )
+    }
+
+    private var analyzeOnOpenBinding: Binding<Bool> {
+        Binding(
+            get: { appState.orderIntelligenceSettings.analyzeRecentOnOpen },
+            set: { newValue in
+                var s = appState.orderIntelligenceSettings
+                s.analyzeRecentOnOpen = newValue
+                appState.updateOrderIntelligenceSettings(s)
+            }
+        )
+    }
+
+    private var backgroundBackfillBinding: Binding<Bool> {
+        Binding(
+            get: { appState.orderIntelligenceSettings.backgroundBackfillEnabled },
+            set: { newValue in
+                var s = appState.orderIntelligenceSettings
+                s.backgroundBackfillEnabled = newValue
+                appState.updateOrderIntelligenceSettings(s)
+            }
+        )
     }
 }

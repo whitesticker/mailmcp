@@ -73,10 +73,21 @@ final class OrdersModel: ObservableObject {
         self.overrideStore = overrideStore
         self.feedbackStore = feedbackStore
         self.listCacheStore = listCacheStore
-        self.feedbackState = feedbackStore.load()
-        if let cached = listCacheStore.load(timeRange: timeRange, includeSpam: includeSpam) {
-            self.orders = cached.orders
-            self.hasLoadedOnce = true
+        let initialRange = timeRange
+        let initialSpam = includeSpam
+        Task { [weak self] in
+            let loaded: (OrderFeedbackState, [OrderRecord]?) = await Task.detached(priority: .utility) {
+                (feedbackStore.load(), listCacheStore.load(timeRange: initialRange, includeSpam: initialSpam)?.orders)
+            }.value
+            guard let self else { return }
+            self.feedbackState = loaded.0
+            if !self.hasLoadedOnce, let cachedOrders = loaded.1 {
+                self.orders = cachedOrders
+                self.hasLoadedOnce = true
+                if initialSpam && (initialRange == .days30 || initialRange == .days90) {
+                    self.appState?.updatePromotionOrdersCache(cachedOrders)
+                }
+            }
         }
     }
 
@@ -166,6 +177,33 @@ final class OrdersModel: ObservableObject {
         ordersMatchingBaseFilters().filter { matchesStatus($0, filter: filter) }.count
     }
 
+    func statusCounts() -> [OrdersStatusFilter: Int] {
+        let base = ordersMatchingBaseFilters()
+        var counts: [OrdersStatusFilter: Int] = [:]
+        for filter in OrdersStatusFilter.allCases {
+            counts[filter] = 0
+        }
+        for order in base {
+            counts[.all, default: 0] += 1
+            if order.status.isActive && !order.isManuallyMarkedDone {
+                counts[.active, default: 0] += 1
+            }
+            if order.status == .ordered {
+                counts[.awaitingShipment, default: 0] += 1
+            }
+            if [.shipped, .outForDelivery, .delayed, .readyForPickup].contains(order.status) {
+                counts[.inTransit, default: 0] += 1
+            }
+            if order.status == .delivered || order.isManuallyMarkedDone {
+                counts[.delivered, default: 0] += 1
+            }
+            if order.status == .returned || order.status == .canceled {
+                counts[.returnsCanceled, default: 0] += 1
+            }
+        }
+        return counts
+    }
+
     var filteredOrders: [OrderRecord] {
         ordersMatchingBaseFilters().filter { matchesStatus($0, filter: statusFilter) }
     }
@@ -197,7 +235,12 @@ final class OrdersModel: ObservableObject {
     private func readerHost(for accountID: UUID) -> MailboxReaderModel {
         if let existing = readerHosts[accountID] { return existing }
         let host = MailboxReaderModel(accountID: accountID, folder: "", tag: nil, isSearchHost: true)
-        readerObservers[accountID] = host.objectWillChange.sink { [weak self] _ in
+        readerObservers[accountID] = Publishers.Merge(
+            host.$actionError.map { _ in () },
+            host.$newTagRequest.map { _ in () }
+        )
+        .dropFirst(2)
+        .sink { [weak self] _ in
             self?.objectWillChange.send()
         }
         readerHosts[accountID] = host
@@ -296,6 +339,9 @@ final class OrdersModel: ObservableObject {
                 guard !Task.isCancelled, let self else { return }
                 self.orders = result.orders
                 self.accountFreshness = result.accountFreshness
+                if spam && (range == .days30 || range == .days90) {
+                    self.appState?.updatePromotionOrdersCache(result.orders)
+                }
                 self.feedbackState = latestFeedback
                 self.lastLoadedRevision = rev
                 self.lastLoadedAIRevision = aiRev
@@ -1001,6 +1047,9 @@ struct OrdersListColumn: View {
 
     var body: some View {
         let accounts = appState.unlockedVaults.flatMap(\.accounts)
+        let visibleOrders = model.filteredOrders
+        let activeOrderID = (model.selectedOrderID.flatMap { id in visibleOrders.contains(where: { $0.id == id }) ? id : nil })
+            ?? visibleOrders.first?.id
         let hasUnsynced = !model.unsyncedAccounts.isEmpty
         let ignoredCount = model.ignoredTotalCount
 
@@ -1046,7 +1095,7 @@ struct OrdersListColumn: View {
             }
 
             HStack(spacing: 6) {
-                Text("\(model.filteredOrders.count) order\(model.filteredOrders.count == 1 ? "" : "s") · \(model.activeCount) active")
+                Text("\(visibleOrders.count) order\(visibleOrders.count == 1 ? "" : "s") · \(model.activeCount) active")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -1065,17 +1114,7 @@ struct OrdersListColumn: View {
                     }
                 }
                 Spacer()
-                if appState.orderIntelligenceRunning {
-                    HStack(spacing: 4) {
-                        ProgressView().controlSize(.mini)
-                        Text(appState.orderIntelligenceStatus.isEmpty ? "Analyzing…" : appState.orderIntelligenceStatus)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                } else if model.isScanning {
-                    ProgressView().controlSize(.mini)
-                }
+                OrdersIntelligenceStatusBadge(intelligence: appState.orderIntelligence, isScanning: model.isScanning)
                 if model.hasActiveFilters {
                     Button("Reset") { model.resetFilters() }
                         .font(.caption2)
@@ -1107,7 +1146,7 @@ struct OrdersListColumn: View {
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if model.filteredOrders.isEmpty {
+            } else if visibleOrders.isEmpty {
                 ContentUnavailableView {
                     Label("No Matching Orders", systemImage: "shippingbox")
                 } description: {
@@ -1120,10 +1159,10 @@ struct OrdersListColumn: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(selection: $model.selectedOrderID) {
-                    ForEach(model.filteredOrders) { order in
+                    ForEach(visibleOrders) { order in
                         OrderListRowCard(
                             order: order,
-                            isSelected: model.selectedOrder?.id == order.id,
+                            isSelected: activeOrderID == order.id,
                             onTrack: { ship in
                                 if let url = ship.trackingURL {
                                     model.openTrackingURL(url)
@@ -1163,9 +1202,10 @@ struct OrdersListColumn: View {
 
     private var statusDropdown: some View {
         let active = model.statusFilter != .all
+        let counts = model.statusCounts()
         return Menu {
             ForEach(OrdersStatusFilter.allCases) { filter in
-                let count = model.count(for: filter)
+                let count = counts[filter] ?? 0
                 Button {
                     model.statusFilter = filter
                 } label: {
@@ -2498,35 +2538,49 @@ private struct IgnoredOrdersSheet: View {
 
 // MARK: - Reusable "Mark as Order" Controls (for MailboxReaderView)
 
-struct MarkAsOrderMenuItems: View {
-    let accountID: UUID
-    let messageID: String
-    var onMarked: (() -> Void)? = nil
-    @EnvironmentObject private var appState: AppState
+/// Observes `OrderIntelligenceStatusModel` in isolation so AI progress updates only redraw this tiny badge.
+private struct OrdersIntelligenceStatusBadge: View {
+    @ObservedObject var intelligence: OrderIntelligenceStatusModel
+    let isScanning: Bool
 
     var body: some View {
-        let recent = appState.recentCachedOrdersForPromotion(limit: 12)
-        if recent.isEmpty {
+        if intelligence.running {
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.mini)
+                Text(intelligence.status.isEmpty ? "Analyzing…" : intelligence.status)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        } else if isScanning {
+            ProgressView().controlSize(.mini)
+        }
+    }
+}
+
+struct MarkAsOrderMenuItems: View {
+    let recentOrders: [OrderRecord]
+    let onSelectOrder: (OrderRecord?) -> Void
+
+    var body: some View {
+        if recentOrders.isEmpty {
             Button {
-                appState.markEmailAsOrder(accountID: accountID, messageID: messageID)
-                onMarked?()
+                onSelectOrder(nil)
             } label: {
                 Label("Mark as Order", systemImage: "shippingbox")
             }
         } else {
             Menu {
                 Button {
-                    appState.markEmailAsOrder(accountID: accountID, messageID: messageID)
-                    onMarked?()
+                    onSelectOrder(nil)
                 } label: {
                     Label("Create New Order", systemImage: "plus.circle")
                 }
                 Divider()
-                ForEach(recent) { order in
+                ForEach(recentOrders) { order in
                     let preview = String(order.itemsSummary.prefix(38))
                     Button {
-                        appState.markEmailAsOrder(accountID: accountID, messageID: messageID, targetOrder: order)
-                        onMarked?()
+                        onSelectOrder(order)
                     } label: {
                         Text("Add to \(order.merchant): \(preview)")
                     }

@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 import SQLite3
 @testable import MailMCP
@@ -247,5 +248,96 @@ final class MailTextTests: XCTestCase {
         XCTAssertEqual(MailQuote.reply(inPlainText: "Thanks\n> one\n> two"), "Thanks")
         XCTAssertNil(MailQuote.reply(inPlainText: "> question one\nanswer one\n> question two\nanswer two"))
         XCTAssertNil(MailQuote.reply(inPlainText: "FYI\n---------- Forwarded message ---------\nFrom: Ann\nDate: Mon\nSubject: Plans"))
+    }
+
+    // MARK: - UI Responsiveness Invariants
+
+    @MainActor
+    func testOrderIntelligenceStatusModelDeduplicatesAndIsolatesFromAppState() {
+        let model = OrderIntelligenceStatusModel()
+        var modelEvents = 0
+        let cancellable = model.objectWillChange.sink { _ in modelEvents += 1 }
+        defer { cancellable.cancel() }
+
+        model.setStatusIfChanged("Waiting for idle")
+        model.setStatusIfChanged("Waiting for idle")
+        model.setCPUPercentIfChanged(14.2)
+        model.setCPUPercentIfChanged(14.4) // same rounded percent (14)
+        model.setCPUPercentIfChanged(15.1) // rounded changes to 15
+        model.setRunningIfChanged(false)   // already false
+        model.setRunningIfChanged(true)
+        model.setRunningIfChanged(true)
+
+        XCTAssertEqual(modelEvents, 4, "Only actual state transitions should emit objectWillChange")
+        XCTAssertEqual(model.status, "Waiting for idle")
+        XCTAssertEqual(model.cpuPercent, 15)
+        XCTAssertTrue(model.running)
+
+        // Updating AppState's isolated orderIntelligence model must not trigger AppState.objectWillChange.
+        let state = AppState()
+        var appStateEvents = 0
+        let appCancellable = state.objectWillChange.sink { _ in appStateEvents += 1 }
+        defer { appCancellable.cancel() }
+
+        state.orderIntelligence.setCPUPercentIfChanged(22.0)
+        state.orderIntelligence.setStatusIfChanged("Idle")
+        state.orderIntelligence.setRunningIfChanged(true)
+
+        XCTAssertEqual(appStateEvents, 0, "High-frequency Order Intelligence updates must not redraw AppState observers")
+    }
+
+    func testConversationRowAndSearchHitPrecomputeDisplayFields() {
+        let accountID = UUID()
+        let summary = MailSummary(
+            id: "msg-1",
+            accountID: accountID,
+            accountEmail: "alice@example.com",
+            from: "\"Bob Example\" <bob@example.com>",
+            to: ["Alice <alice@example.com>", "carol@example.com"],
+            subject: "Quarterly Update",
+            date: Date(),
+            snippet: "Quarterly Update - Here are the Q4 numbers &amp; notes.",
+            isUnread: true,
+            labels: [],
+            mailbox: "INBOX",
+            mailboxKind: "inbox"
+        )
+
+        let row = ConversationRow(
+            key: "t1",
+            latest: summary,
+            memberIDs: [summary.id],
+            isUnread: true,
+            count: 1
+        )
+        XCTAssertEqual(row.displayFrom, "Bob Example")
+        XCTAssertEqual(row.displayRecipients, "To: Alice, carol@example.com")
+        XCTAssertEqual(row.displaySnippet, "Here are the Q4 numbers & notes.")
+
+        let hit = GlobalSearchHitItem(
+            summary: summary,
+            hasAttachments: false,
+            position: LocalPagePosition(date: 0, rowID: 1)
+        )
+        XCTAssertEqual(hit.displaySender, "Bob Example")
+        XCTAssertEqual(hit.displaySnippet, "Here are the Q4 numbers & notes.")
+    }
+
+    func testMailBodyDocumentCacheKeysAndRemoteContentDetection() {
+        let account = MailAccount(provider: .gmail, email: "alice@example.com")
+        let html = "<html><body><p>Hello</p><img src=\"https://example.com/pixel.png\"></body></html>"
+        let msg = message("doc-1", account: account, body: "Hello", html: html)
+
+        XCTAssertTrue(MailBodyDocument.hasRemoteContent(html, messageID: msg.id))
+        XCTAssertTrue(MailBodyDocument.hasRemoteContent(html, messageID: msg.id))
+
+        let blockedKey = MailBodyDocument.cacheKey(for: msg, allowRemoteContent: false, hidingQuotes: false, hideScrollbars: false)
+        let allowedKey = MailBodyDocument.cacheKey(for: msg, allowRemoteContent: true, hidingQuotes: false, hideScrollbars: false)
+        XCTAssertNotEqual(blockedKey, allowedKey)
+
+        let rendered1 = MailBodyDocument.html(for: msg, allowRemoteContent: false)
+        let rendered2 = MailBodyDocument.html(for: msg, allowRemoteContent: false)
+        XCTAssertEqual(rendered1, rendered2)
+        XCTAssertTrue(rendered1.contains("img-src data:"))
     }
 }

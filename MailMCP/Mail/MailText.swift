@@ -131,7 +131,10 @@ enum MailText {
     }
 
     private static func collapseSpaces(_ text: String) -> String {
-        text.replacingOccurrences(of: "[ \\t\\f\\v]+", with: " ", options: .regularExpression)
+        guard text.contains(where: { $0 == " " || $0 == "\t" || $0 == "\u{0C}" || $0 == "\u{0B}" }) else {
+            return text
+        }
+        return replace(horizontalSpaces, in: text, with: " ")
     }
 
     /// Zero-width and combining characters senders use to pad preheaders; non-breaking spaces become spaces.
@@ -212,6 +215,7 @@ enum MailText {
         try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }
 
+    private static let horizontalSpaces = try! NSRegularExpression(pattern: "[ \\t\\f\\v]+")
     private static let comment = regex("<!--[\\s\\S]*?-->|<!\\[endif\\]>|<!\\[if[^>]*>")
     private static let hiddenBlock = regex("<(head|style|script|title|xml|noscript)\\b[\\s\\S]*?</\\1\\s*>")
     private static let lineBreakTag = regex("<br\\s*/?>|</?(p|div|tr|li|ul|ol|h[1-6]|table|blockquote|section|article|header|footer|center)\\b[^>]*>")

@@ -60,17 +60,45 @@ private struct SidebarConfigurator: NSViewRepresentable {
     }
 }
 
+/// Holds long-lived tab models without publishing their changes to `ContentView.body`,
+/// preventing typing/selection in Search or Orders from invalidating the entire 3-column split view.
+@MainActor
+private final class ContentPersistentModels: ObservableObject {
+    let globalSearch = GlobalSearchModel()
+    let orders = OrdersModel()
+}
+
+private struct SearchSidebarLabel: View {
+    @ObservedObject var model: GlobalSearchModel
+
+    var body: some View {
+        Label("Search", systemImage: "magnifyingglass")
+            .badge(model.criteria.isEmpty ? 0 : model.totalMatching)
+    }
+}
+
+private struct OrdersSidebarLabel: View {
+    @ObservedObject var model: OrdersModel
+
+    var body: some View {
+        Label("Orders", systemImage: "shippingbox")
+            .badge(model.activeCount)
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject private var appState: AppState
     @State private var selected: ContentSelection?
     @State private var expandedAccounts: Set<UUID> = []
     @State private var settingsItem: SettingsItem = .pane(.safety)
+    @State private var mailboxSettingsSection: MailboxSettingsSection = .account
     @State private var pendingID: UUID?
     @State private var renamingTag: TagSummary?
     @State private var deletingTag: TagSummary?
-    @StateObject private var globalSearchModel = GlobalSearchModel()
-    @StateObject private var ordersModel = OrdersModel()
+    @State private var sidebarTags: [TagSummary] = []
+    @StateObject private var persistentModels = ContentPersistentModels()
     @StateObject private var mailboxCoordinator = ActiveMailboxCoordinator()
+    @StateObject private var overviewCoordinator = ActiveOverviewCoordinator()
     @StateObject private var tagCoordinator = ActiveTagCoordinator()
 
     var body: some View {
@@ -102,11 +130,9 @@ struct ContentView: View {
                 .padding(.bottom, 6)
                 List(selection: $selected) {
                     Section {
-                        Label("Search", systemImage: "magnifyingglass")
-                            .badge(globalSearchModel.criteria.isEmpty ? 0 : globalSearchModel.totalMatching)
+                        SearchSidebarLabel(model: persistentModels.globalSearch)
                             .tag(ContentSelection.search)
-                        Label("Orders", systemImage: "shippingbox")
-                            .badge(ordersModel.activeCount)
+                        OrdersSidebarLabel(model: persistentModels.orders)
                             .tag(ContentSelection.orders)
                     }
                     if !appState.pendingSends.isEmpty {
@@ -115,7 +141,7 @@ struct ContentView: View {
                                 .tag(ContentSelection.pending)
                         }
                     }
-                    SidebarTagSection(renaming: $renamingTag, deleting: $deletingTag)
+                    SidebarTagSection(tags: sidebarTags, renaming: $renamingTag, deleting: $deletingTag)
                     ForEach(appState.unlockedVaults) { vault in
                         Section(vault.name) {
                             ForEach(vault.accounts) { account in
@@ -135,6 +161,16 @@ struct ContentView: View {
                 .scrollDisabled(true)
                 .frame(height: 44)
                 .listStyle(.sidebar)
+            }
+            .task(id: appState.cacheRevision) {
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    MailboxCacheStore.$currentReadLane.withValue(.background) {
+                        MailboxCacheStore.shared.tagList().filter { $0.messages + $0.conversations > 0 }
+                    }
+                }.value
+                if !Task.isCancelled && loaded != sidebarTags {
+                    sidebarTags = loaded
+                }
             }
             .modifier(TagManagement(
                 renaming: $renamingTag,
@@ -157,19 +193,26 @@ struct ContentView: View {
             Group {
                 switch selected {
                 case .search:
-                    GlobalSearchListColumn(model: globalSearchModel)
+                    GlobalSearchListColumn(model: persistentModels.globalSearch)
                 case .orders:
-                    OrdersListColumn(model: ordersModel)
+                    OrdersListColumn(model: persistentModels.orders)
                 case .settings:
                     SettingsItemList(item: $settingsItem)
                 case .pending:
                     PendingSendsList(selection: $pendingID)
+                case .accountOverview(let id):
+                    if appState.account(id: id) != nil, let model = overviewCoordinator.model {
+                        AccountOverviewListColumn(model: model)
+                    } else {
+                        Color.clear
+                    }
+                case .accountSettings:
+                    MailboxSettingsListColumn(section: $mailboxSettingsSection)
                 case .accountFolder(let id, let folder):
                     if let account = appState.account(id: id), let model = mailboxCoordinator.model {
                         MailboxFolderListColumn(
                             account: account,
                             folder: folder,
-                            coordinator: mailboxCoordinator,
                             model: model
                         )
                     } else {
@@ -191,22 +234,34 @@ struct ContentView: View {
             Group {
                 switch selected {
                 case .search:
-                    GlobalSearchReadingColumn(model: globalSearchModel)
+                    GlobalSearchReadingColumn(model: persistentModels.globalSearch)
                 case .orders:
-                    OrdersDetailView(model: ordersModel)
+                    OrdersDetailView(model: persistentModels.orders)
                 case .settings:
                     SettingsItemDetail(item: settingsItem)
                         .toolbar { EmptyDetailToolbarAnchor() }
                 case .pending:
                     PendingSendDetail(selection: pendingID)
                         .toolbar { EmptyDetailToolbarAnchor() }
+                case .accountOverview(let id):
+                    if let account = appState.account(id: id), let model = overviewCoordinator.model {
+                        AccountOverviewDetailColumn(account: account, model: model)
+                    } else {
+                        placeholder
+                            .toolbar { EmptyDetailToolbarAnchor() }
+                    }
+                case .accountSettings(let id):
+                    if let account = appState.account(id: id) {
+                        AccountDetailView(account: account, section: mailboxSettingsSection)
+                            .id("\(account.id)|settings|\(mailboxSettingsSection.rawValue)")
+                            .toolbar { EmptyDetailToolbarAnchor() }
+                    } else {
+                        placeholder
+                            .toolbar { EmptyDetailToolbarAnchor() }
+                    }
                 case .accountFolder(let id, _):
-                    if let account = appState.account(id: id), let model = mailboxCoordinator.model {
-                        MailboxReadingDetailColumn(
-                            account: account,
-                            coordinator: mailboxCoordinator,
-                            model: model
-                        )
+                    if appState.account(id: id) != nil, let model = mailboxCoordinator.model {
+                        MailboxReadingDetailColumn(model: model)
                     } else {
                         placeholder
                             .toolbar { EmptyDetailToolbarAnchor() }
@@ -226,9 +281,16 @@ struct ContentView: View {
             .navigationSplitViewColumnWidth(min: 420, ideal: 640)
         }
         .toolbar(removing: .title)
-        .onChange(of: selected) { _, newValue in
+        .onChange(of: selected) { oldValue, newValue in
             if newValue != .settings {
                 settingsItem = .pane(.safety)
+            }
+            if case .accountSettings(let newID) = newValue {
+                if case .accountSettings(let oldID) = oldValue, oldID == newID {
+                    // Keep section when staying in the same mailbox's settings.
+                } else {
+                    mailboxSettingsSection = .account
+                }
             }
             syncActiveCoordinators()
         }
@@ -243,6 +305,7 @@ struct ContentView: View {
         }
         .onChange(of: appState.cacheRevision) { _, _ in
             mailboxCoordinator.cacheDidChange()
+            overviewCoordinator.cacheDidChange()
             tagCoordinator.cacheDidChange()
         }
         .onChange(of: appState.pendingSettingsOpen) { _, _ in consumeSettingsRequest() }
@@ -257,12 +320,23 @@ struct ContentView: View {
         switch selected {
         case .accountFolder(let id, let folder):
             tagCoordinator.deactivate()
+            overviewCoordinator.deactivate()
             mailboxCoordinator.activate(accountID: id, folder: folder, appState: appState)
+        case .accountOverview(let id):
+            mailboxCoordinator.deactivate()
+            tagCoordinator.deactivate()
+            if let account = appState.account(id: id) {
+                overviewCoordinator.activate(account: account, appState: appState)
+            } else {
+                overviewCoordinator.deactivate()
+            }
         case .tag(let name):
             mailboxCoordinator.deactivate()
+            overviewCoordinator.deactivate()
             tagCoordinator.activate(tag: name, appState: appState)
         default:
             mailboxCoordinator.deactivate()
+            overviewCoordinator.deactivate()
             tagCoordinator.deactivate()
         }
     }
@@ -295,7 +369,7 @@ struct ContentView: View {
             return "Settings"
         case .pending:
             return "Needs Confirmation"
-        case .accountFolder(let id, _):
+        case .accountFolder(let id, _), .accountOverview(let id), .accountSettings(let id):
             guard let account = appState.account(id: id) else { return "" }
             return account.displayName.isEmpty ? account.email : account.displayName
         case .tag(let name):
@@ -416,38 +490,42 @@ struct ContentView: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 2) {
+                    sidebarSubItemRow(
+                        title: "Overview",
+                        systemImage: "chart.bar.doc.horizontal",
+                        isSelected: selected == .accountOverview(account.id),
+                        unread: 0,
+                        help: "Services, contacts, and activity summary for \(account.email)"
+                    ) {
+                        selected = .accountOverview(account.id)
+                    }
+
+                    sidebarSubItemRow(
+                        title: "Settings",
+                        systemImage: "gearshape",
+                        isSelected: selected == .accountSettings(account.id),
+                        unread: 0,
+                        help: "Mailbox settings, sync policy, and export for \(account.email)"
+                    ) {
+                        selected = .accountSettings(account.id)
+                    }
+
+                    Divider()
+                        .padding(.vertical, 3)
+                        .padding(.horizontal, 6)
+
                     ForEach(displayFolders) { folder in
                         let isSelected = selected == .accountFolder(account.id, folder.name)
                         let unread = showsFolderBadge(folder) ? (folder.unseen ?? 0) : 0
-                        Button {
+                        sidebarSubItemRow(
+                            title: folder.title,
+                            systemImage: folder.systemImage,
+                            isSelected: isSelected,
+                            unread: unread,
+                            help: unread > 0 ? "\(folder.title): \(unread.formatted()) unread" : folder.title
+                        ) {
                             selected = .accountFolder(account.id, folder.name)
-                        } label: {
-                            HStack(spacing: 7) {
-                                Image(systemName: folder.systemImage)
-                                    .font(.callout)
-                                    .foregroundStyle(isSelected ? .white : Color.accentColor)
-                                    .frame(width: 18)
-                                Text(folder.title)
-                                    .font(.callout)
-                                    .foregroundStyle(isSelected ? .white : .primary)
-                                    .lineLimit(1)
-                                Spacer()
-                                if unread > 0 {
-                                    Text("\(unread)")
-                                        .font(.caption2.monospacedDigit().weight(.medium))
-                                        .foregroundStyle(isSelected ? .white.opacity(0.9) : .secondary)
-                                }
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(
-                                isSelected ? Color.accentColor : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            )
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .help(unread > 0 ? "\(folder.title): \(unread.formatted()) unread" : folder.title)
                     }
                 }
                 .padding(.top, 3)
@@ -456,6 +534,43 @@ struct ContentView: View {
             }
         }
         .listRowSeparator(.hidden)
+    }
+
+    private func sidebarSubItemRow(
+        title: String,
+        systemImage: String,
+        isSelected: Bool,
+        unread: Int,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: systemImage)
+                    .font(.callout)
+                    .foregroundStyle(isSelected ? .white : Color.accentColor)
+                    .frame(width: 18)
+                Text(title)
+                    .font(.callout)
+                    .foregroundStyle(isSelected ? .white : .primary)
+                    .lineLimit(1)
+                Spacer()
+                if unread > 0 {
+                    Text("\(unread)")
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(isSelected ? .white.opacity(0.9) : .secondary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                isSelected ? Color.accentColor : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
     }
 
     private func showsFolderBadge(_ folder: ReaderFolder) -> Bool {
@@ -676,9 +791,55 @@ struct MailboxInfoCard: View {
     }
 }
 
+enum MailboxSettingsSection: String, CaseIterable, Identifiable {
+    case account
+    case syncAndCache
+    case export
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .account: return "Account"
+        case .syncAndCache: return "Sync & Cache"
+        case .export: return "Export"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .account: return "person.crop.circle"
+        case .syncAndCache: return "arrow.triangle.2.circlepath"
+        case .export: return "square.and.arrow.up"
+        }
+    }
+}
+
+/// Panel 2 when a mailbox's `Settings` item is selected in the sidebar, matching global `SettingsItemList`.
+struct MailboxSettingsListColumn: View {
+    @Binding var section: MailboxSettingsSection
+
+    var body: some View {
+        VStack(spacing: 0) {
+            List(selection: Binding(get: { section }, set: { if let value = $0 { section = value } })) {
+                Section("Mailbox Settings") {
+                    ForEach(MailboxSettingsSection.allCases) { item in
+                        Label(item.title, systemImage: item.icon)
+                            .tag(item)
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+        }
+        .background(Color(nsColor: .controlBackgroundColor))
+    }
+}
+
 struct AccountDetailView: View {
     @EnvironmentObject private var appState: AppState
     let account: MailAccount
+    var section: MailboxSettingsSection? = nil
     @State private var busy = false
     @State private var result: String?
     @State private var showEditAccount = false
@@ -689,8 +850,9 @@ struct AccountDetailView: View {
     @State private var showExportSheet = false
     @State private var exportOptions = MailboxExportOptions()
 
-    init(account: MailAccount) {
+    init(account: MailAccount, section: MailboxSettingsSection? = nil) {
         self.account = account
+        self.section = section
         _nickname = State(initialValue:
             account.displayName == account.email ? "" : account.displayName
         )
@@ -706,102 +868,107 @@ struct AccountDetailView: View {
         let effectivePolicy = appState.settings(for: account).cachePolicy.effective(for: account)
 
         Form {
-            Section("Nickname") {
-                TextField("Nickname (optional)", text: $nickname)
-                HStack {
-                    Button("Save nickname") {
-                        saveNickname()
+            if section == nil || section == .account {
+                Section("Nickname") {
+                    TextField("Nickname (optional)", text: $nickname)
+                    HStack {
+                        Button("Save nickname") {
+                            saveNickname()
+                        }
+                        if let nicknameStatus {
+                            Text(nicknameStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    if let nicknameStatus {
-                        Text(nicknameStatus)
-                            .font(.caption)
+                }
+                Section("Account") {
+                    LabeledContent("Email", value: account.email)
+                    LabeledContent("Provider", value: account.provider.title)
+                    LabeledContent("Added", value: account.createdAt.formatted(date: .abbreviated, time: .shortened))
+                    if let error = account.lastError, !error.isEmpty {
+                        LabeledContent("Last error") {
+                            Text(error).foregroundStyle(.red)
+                        }
+                    }
+                    if let result {
+                        Text(result)
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                     }
-                }
-            }
-            Section("Account") {
-                LabeledContent("Email", value: account.email)
-                LabeledContent("Provider", value: account.provider.title)
-                LabeledContent("Added", value: account.createdAt.formatted(date: .abbreviated, time: .shortened))
-                if let error = account.lastError, !error.isEmpty {
-                    LabeledContent("Last error") {
-                        Text(error).foregroundStyle(.red)
-                    }
-                }
-                if let result {
-                    Text(result)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                FlowLayout {
-                    Button(busy ? "Testing…" : "Test connection") {
-                        Task { await test() }
-                    }
-                    .disabled(busy)
-                    Button("Modify account credentials…") {
-                        showEditAccount = true
-                    }
-                    if account.imap != nil {
-                        Button("Copy App Password") {
-                            Task { await copyAppPassword() }
+                    FlowLayout {
+                        Button(busy ? "Testing…" : "Test connection") {
+                            Task { await test() }
                         }
-                        .help("Copies this mailbox’s app password after Touch ID or your Mac password")
-                    }
-                    Menu("Copy to Vault") {
-                        ForEach(otherVaults) { vault in
-                            Button(vault.name) {
-                                do {
-                                    try appState.copyAccount(account.id, toVault: vault.id)
-                                    result = "Copied to \(vault.name). The copy syncs on its own; this mailbox stays here."
-                                } catch {
-                                    result = error.localizedDescription
+                        .disabled(busy)
+                        Button("Modify account credentials…") {
+                            showEditAccount = true
+                        }
+                        if account.imap != nil {
+                            Button("Copy App Password") {
+                                Task { await copyAppPassword() }
+                            }
+                            .help("Copies this mailbox’s app password after Touch ID or your Mac password")
+                        }
+                        Menu("Copy to Vault") {
+                            ForEach(otherVaults) { vault in
+                                Button(vault.name) {
+                                    do {
+                                        try appState.copyAccount(account.id, toVault: vault.id)
+                                        result = "Copied to \(vault.name). The copy syncs on its own; this mailbox stays here."
+                                    } catch {
+                                        result = error.localizedDescription
+                                    }
                                 }
                             }
                         }
+                        .fixedSize()
+                        .disabled(otherVaults.isEmpty)
+                        .help(otherVaults.isEmpty ? "Unlock or create another vault to copy this mailbox into" : "Copy this mailbox and its sign-in to another unlocked vault")
+                        Button("Remove account…", role: .destructive) {
+                            confirmRemove = true
+                        }
                     }
-                    .fixedSize()
-                    .disabled(otherVaults.isEmpty)
-                    .help(otherVaults.isEmpty ? "Unlock or create another vault to copy this mailbox into" : "Copy this mailbox and its sign-in to another unlocked vault")
-                    Button("Remove account…", role: .destructive) {
-                        confirmRemove = true
-                    }
-                }
-                Text("Remove account deletes this mailbox’s sign-in from the vault and its cached mail from this Mac. Nothing changes on the server.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            MailboxExportSection(
-                snapshot: exportSnapshot,
-                status: exportStatus,
-                onOpenExportSheet: { showExportSheet = true },
-                onCancelExport: { appState.cancelMailboxExport(accountID: account.id) }
-            )
-
-            Section("Background Sync") {
-                SyncMailboxRow(account: account, showsIdentity: false)
-                if let cacheNotice {
-                    Text(cacheNotice)
+                    Text("Remove account deletes this mailbox’s sign-in from the vault and its cached mail from this Mac. Nothing changes on the server.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                FlowLayout {
-                    Button("Clear mailbox cache", role: .destructive) {
-                        appState.clearMailboxCache(account: account)
-                        cacheNotice = "Cleared cached messages and bodies for \(account.email)."
-                    }
-                    .disabled(isSyncing || isExporting || (stats.envelopeCount == 0 && stats.contentCount == 0 && stats.folderCount == 0))
-                    Button("Sync Settings for All Mailboxes…") {
-                        appState.openSettings(.sync)
-                    }
-                    .help("Settings › Sync lists every mailbox’s sync policy and schedule in one place")
-                }
-                Text("Clear mailbox cache deletes only this mailbox’s local copies. Mail stays on the server, and the next sync downloads it again.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
-            Section("Local Cache") {
+            if section == nil || section == .export {
+                MailboxExportSection(
+                    snapshot: exportSnapshot,
+                    status: exportStatus,
+                    onOpenExportSheet: { showExportSheet = true },
+                    onCancelExport: { appState.cancelMailboxExport(accountID: account.id) }
+                )
+            }
+
+            if section == nil || section == .syncAndCache {
+                Section("Background Sync") {
+                    SyncMailboxRow(account: account, showsIdentity: false)
+                    if let cacheNotice {
+                        Text(cacheNotice)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    FlowLayout {
+                        Button("Clear mailbox cache", role: .destructive) {
+                            appState.clearMailboxCache(account: account)
+                            cacheNotice = "Cleared cached messages and bodies for \(account.email)."
+                        }
+                        .disabled(isSyncing || isExporting || (stats.envelopeCount == 0 && stats.contentCount == 0 && stats.folderCount == 0))
+                        Button("Sync Settings for All Mailboxes…") {
+                            appState.openSettings(.sync)
+                        }
+                        .help("Settings › Sync lists every mailbox’s sync policy and schedule in one place")
+                    }
+                    Text("Clear mailbox cache deletes only this mailbox’s local copies. Mail stays on the server, and the next sync downloads it again.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Local Cache") {
                 LabeledContent("Status") {
                     HStack(spacing: 6) {
                         if isSyncing {
@@ -887,6 +1054,7 @@ struct AccountDetailView: View {
                         Text("Never")
                             .foregroundStyle(.secondary)
                     }
+                }
                 }
             }
         }
@@ -1023,6 +1191,8 @@ enum ContentSelection: Hashable {
     case orders
     case settings
     case pending
+    case accountOverview(UUID)
+    case accountSettings(UUID)
     case accountFolder(UUID, String)
     /// One local tag's mail across accounts.
     case tag(String)
@@ -1030,13 +1200,11 @@ enum ContentSelection: Hashable {
 
 /// Local tags in the sidebar, above the mailboxes: tags belong to this Mac, not to one account.
 struct SidebarTagSection: View {
-    @EnvironmentObject private var appState: AppState
+    let tags: [TagSummary]
     @Binding var renaming: TagSummary?
     @Binding var deleting: TagSummary?
 
     var body: some View {
-        let _ = appState.cacheRevision
-        let tags = MailboxCacheStore.shared.tagList().filter { $0.messages + $0.conversations > 0 }
         if !tags.isEmpty {
             Section("Tags") {
                 ForEach(tags) { tag in
@@ -1077,12 +1245,11 @@ struct MailboxFolderList: View {
     @Binding var pane: MailboxPane?
     @State private var renaming: TagSummary?
     @State private var deleting: TagSummary?
+    @State private var tags: [TagSummary] = []
 
     var body: some View {
         let current = MailboxPane.resolved(pane, folders: appState.mailFolders(for: account))
         let folders = ReaderFolders.visible(appState.mailFolders(for: account))
-        let _ = appState.cacheRevision
-        let tags = MailboxCacheStore.shared.tagList(accountID: account.id).filter { $0.messages + $0.conversations > 0 }
         VStack(spacing: 0) {
             MailboxInfoCard(account: account)
                 .padding(.top, 6)
@@ -1145,6 +1312,17 @@ struct MailboxFolderList: View {
         ))
         .onAppear { appState.refreshFolders(for: account) }
         .onChange(of: account.id) { _, _ in appState.refreshFolders(for: account) }
+        .task(id: "\(account.id)|\(appState.cacheRevision)") {
+            let accountID = account.id
+            let loaded = await Task.detached(priority: .utility) {
+                MailboxCacheStore.$currentReadLane.withValue(.background) {
+                    MailboxCacheStore.shared.tagList(accountID: accountID).filter { $0.messages + $0.conversations > 0 }
+                }
+            }.value
+            if !Task.isCancelled && loaded != tags {
+                tags = loaded
+            }
+        }
     }
 
     private func folderHelp(_ folder: ReaderFolder) -> String {

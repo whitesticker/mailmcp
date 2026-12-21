@@ -19,15 +19,117 @@ enum AccountOverviewSort: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum OverviewListSelection: Hashable {
+    case summary
+    case entry(String)
+}
+
+/// Precomputed row data for an entity's message list so scrolling never runs regexes or address parsing.
+struct OverviewMessageItem: Identifiable, Equatable, Sendable {
+    let summary: MailSummary
+    let displayParty: String
+    let displaySnippet: String
+    let folderTitle: String?
+
+    var id: String { summary.id }
+
+    init(summary: MailSummary) {
+        self.summary = summary
+        let isSent = summary.mailboxKind == "sent"
+        if isSent, let firstTo = summary.to.first {
+            self.displayParty = "To: \(Self.parsedName(from: firstTo))"
+        } else {
+            self.displayParty = Self.parsedName(from: summary.from)
+        }
+        self.displaySnippet = Self.cleanPreview(snippet: summary.snippet, subject: summary.subject)
+        if let box = summary.mailbox, !box.isEmpty {
+            self.folderTitle = Self.folderTitle(for: box)
+        } else {
+            self.folderTitle = nil
+        }
+    }
+
+    private static func parsedName(from raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let open = trimmed.lastIndex(of: "<"), let close = trimmed.lastIndex(of: ">"), open < close {
+            let email = trimmed[trimmed.index(after: open)..<close].trimmingCharacters(in: .whitespaces)
+            let name = trimmed[..<open].trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            return name.isEmpty ? email : name
+        }
+        return trimmed.isEmpty ? "(unknown)" : trimmed
+    }
+
+    private static func cleanPreview(snippet: String, subject: String) -> String {
+        let text = MailText.cleanSnippet(snippet)
+        let title = subject.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !title.isEmpty,
+              let range = text.range(of: title, options: [.caseInsensitive, .diacriticInsensitive, .anchored]) else {
+            return text
+        }
+        let rest = text[range.upperBound...].drop { " -–—:|·.!".contains($0) }
+        return rest.count < 3 ? "" : String(rest)
+    }
+
+    private static func folderTitle(for name: String) -> String {
+        switch name.uppercased() {
+        case "INBOX": return "Inbox"
+        case "SENT": return "Sent"
+        case "DRAFT", "DRAFTS": return "Drafts"
+        case "SPAM": return "Spam"
+        case "TRASH": return "Trash"
+        case "STARRED": return "Starred"
+        case "IMPORTANT": return "Important"
+        default:
+            return name.split(separator: "/").last.map(String.init) ?? name
+        }
+    }
+}
+
+/// Hosts the active `AccountOverviewModel` when an account's `Overview` item is selected in Panel 1.
+@MainActor
+final class ActiveOverviewCoordinator: ObservableObject {
+    @Published private(set) var model: AccountOverviewModel?
+    private var activeAccountID: UUID?
+
+    func activate(account: MailAccount, appState: AppState) {
+        if activeAccountID == account.id, let existing = model {
+            existing.start(appState: appState)
+            return
+        }
+        activeAccountID = account.id
+        let fresh = AccountOverviewModel(account: account, autoLoadReader: false)
+        model = fresh
+        fresh.start(appState: appState)
+    }
+
+    func deactivate() {
+        model = nil
+        activeAccountID = nil
+    }
+
+    func cacheDidChange() {
+        model?.cacheDidChange()
+    }
+}
+
 @MainActor
 final class AccountOverviewModel: ObservableObject {
     let account: MailAccount
 
-    @Published private(set) var snapshot: AccountDirectorySnapshot?
+    @Published private(set) var snapshot: AccountDirectorySnapshot? {
+        didSet { recomputeFilteredEntries() }
+    }
+    @Published private(set) var filteredEntries: [AccountDirectoryEntry] = []
     @Published private(set) var isLoading = false
-    @Published var filter: AccountOverviewFilter = .all
-    @Published var sort: AccountOverviewSort = .mostMail
-    @Published var searchText: String = ""
+    @Published var filter: AccountOverviewFilter = .all {
+        didSet { if filter != oldValue { recomputeFilteredEntries() } }
+    }
+    @Published var sort: AccountOverviewSort = .mostMail {
+        didSet { if sort != oldValue { recomputeFilteredEntries() } }
+    }
+    @Published var searchText: String = "" {
+        didSet { if searchText != oldValue { recomputeFilteredEntries() } }
+    }
     @Published var drilldownQuery: String = ""
     @Published var includeSpamAndTrash: Bool = false
 
@@ -40,6 +142,7 @@ final class AccountOverviewModel: ObservableObject {
     @Published private(set) var selectedEntry: AccountDirectoryEntry?
     @Published var selectedSubAddress: String?
     @Published private(set) var drilldownMessages: [MailSummary] = []
+    @Published private(set) var drilldownItems: [OverviewMessageItem] = []
     @Published private(set) var isLoadingMessages = false
     @Published var selectedMessageID: String?
     @Published private(set) var backStack: [NavigationLocation] = []
@@ -48,25 +151,71 @@ final class AccountOverviewModel: ObservableObject {
     var canGoBack: Bool { !backStack.isEmpty }
     var canGoForward: Bool { !forwardStack.isEmpty }
 
+    var listSelection: OverviewListSelection {
+        selectedEntry.map { .entry($0.id) } ?? .summary
+    }
+
+    func selectListItem(_ selection: OverviewListSelection) {
+        switch selection {
+        case .summary:
+            if selectedEntry != nil { exitDrilldown() }
+        case .entry(let id):
+            if selectedEntry?.id == id { return }
+            if let entry = snapshot?.entries.first(where: { $0.id == id }) {
+                openEntry(entry)
+            }
+        }
+    }
+
+    func openInNewWindow(_ summary: MailSummary) {
+        guard let appState else { return }
+        let link = MessageLink(accountID: account.id, messageID: summary.id)
+        if let openStandalone = appState.standaloneMessageOpener {
+            openStandalone(link)
+        } else {
+            StandaloneMessageWindowController.shared.open(link: link, appState: appState)
+        }
+    }
+
+    func openInNewWindow(messageID: String) {
+        guard let summary = drilldownMessages.first(where: { $0.id == messageID }) else { return }
+        openInNewWindow(summary)
+    }
+
+    func openInMailbox(_ summary: MailSummary) {
+        guard let appState else { return }
+        let folder = summary.mailbox ?? "INBOX"
+        let loaded = readerModel.openMessage?.id == summary.id ? readerModel.openMessage : nil
+        appState.messageOpenRequest = MessageOpenRequest(
+            accountID: account.id,
+            folder: folder,
+            messageID: summary.id,
+            message: loaded,
+            error: nil
+        )
+    }
+
     let readerModel: MailboxReaderModel
 
+    private let autoLoadReader: Bool
     private weak var appState: AppState?
     private let overrideStore: AccountDirectoryOverrideStore
     private var scanTask: Task<Void, Never>?
     private var cacheDebounceTask: Task<Void, Never>?
     private var messagesTask: Task<Void, Never>?
-    private var readerObserver: AnyCancellable?
     private var lastLoadedRevision = -1
 
-    init(account: MailAccount, overrideStore: AccountDirectoryOverrideStore = .shared) {
+    init(
+        account: MailAccount,
+        overrideStore: AccountDirectoryOverrideStore = .shared,
+        autoLoadReader: Bool = true
+    ) {
         self.account = account
         self.overrideStore = overrideStore
+        self.autoLoadReader = autoLoadReader
         self.readerModel = MailboxReaderModel(accountID: account.id, folder: "", tag: nil, isSearchHost: true)
         self.readerModel.onMutation = { [weak self] mutation in
             self?.handleReaderMutation(mutation)
-        }
-        self.readerObserver = readerModel.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
         }
     }
 
@@ -130,8 +279,11 @@ final class AccountOverviewModel: ObservableObject {
         }
     }
 
-    var filteredEntries: [AccountDirectoryEntry] {
-        guard let entries = snapshot?.entries else { return [] }
+    private func recomputeFilteredEntries() {
+        guard let entries = snapshot?.entries else {
+            if !filteredEntries.isEmpty { filteredEntries = [] }
+            return
+        }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = entries.filter { entry in
             switch filter {
@@ -147,7 +299,7 @@ final class AccountOverviewModel: ObservableObject {
                 $0.email.lowercased().contains(query) || $0.displayName.lowercased().contains(query)
             }
         }
-        return filtered.sorted { lhs, rhs in
+        let sorted = filtered.sorted { lhs, rhs in
             switch sort {
             case .mostMail:
                 if lhs.totalCount != rhs.totalCount { return lhs.totalCount > rhs.totalCount }
@@ -167,6 +319,9 @@ final class AccountOverviewModel: ObservableObject {
                 if cmp != .orderedSame { return cmp == .orderedAscending }
                 return lhs.domain.localizedStandardCompare(rhs.domain) == .orderedAscending
             }
+        }
+        if sorted != filteredEntries {
+            filteredEntries = sorted
         }
     }
 
@@ -236,6 +391,7 @@ final class AccountOverviewModel: ObservableObject {
             selectedEntry = nil
             selectedSubAddress = nil
             drilldownMessages = []
+            drilldownItems = []
             selectedMessageID = nil
             readerModel.select(nil)
         case .entry(let id, let subAddress):
@@ -252,15 +408,20 @@ final class AccountOverviewModel: ObservableObject {
         }
     }
 
-    var filteredDrilldownMessages: [MailSummary] {
+    var filteredDrilldownItems: [OverviewMessageItem] {
         let q = drilldownQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return drilldownMessages }
-        return drilldownMessages.filter { m in
-            m.subject.lowercased().contains(q)
+        guard !q.isEmpty else { return drilldownItems }
+        return drilldownItems.filter { item in
+            let m = item.summary
+            return m.subject.lowercased().contains(q)
                 || m.from.lowercased().contains(q)
                 || m.to.joined(separator: " ").lowercased().contains(q)
                 || m.snippet.lowercased().contains(q)
         }
+    }
+
+    var filteredDrilldownMessages: [MailSummary] {
+        filteredDrilldownItems.map(\.summary)
     }
 
     func selectSubAddress(_ email: String?) {
@@ -288,27 +449,33 @@ final class AccountOverviewModel: ObservableObject {
         isLoadingMessages = true
 
         messagesTask = Task { [weak self] in
-            let messages = await Task.detached(priority: .userInitiated) {
-                MailboxCacheStore.shared.directoryMessages(
+            let (messages, items): ([MailSummary], [OverviewMessageItem]) = await Task.detached(priority: .userInitiated) {
+                let fetched = MailboxCacheStore.shared.directoryMessages(
                     accountID: accountID,
                     accountEmail: accountEmail,
                     addresses: targets,
                     includeSpamAndTrash: includeSpam,
                     limit: 500
                 )
+                return (fetched, fetched.map(OverviewMessageItem.init))
             }.value
             guard !Task.isCancelled, let self else { return }
             self.drilldownMessages = messages
+            self.drilldownItems = items
             self.isLoadingMessages = false
 
             if preserveSelection, let current = self.selectedMessageID,
                messages.contains(where: { $0.id == current }) {
                 return
             }
-            if let first = messages.first {
-                self.selectMessage(first.id)
+            if self.autoLoadReader {
+                if let first = messages.first {
+                    self.selectMessage(first.id)
+                } else {
+                    self.selectMessage(nil)
+                }
             } else {
-                self.selectMessage(nil)
+                self.selectedMessageID = nil
             }
         }
     }
@@ -318,6 +485,7 @@ final class AccountOverviewModel: ObservableObject {
         case .readChanged(_, let id, let isUnread):
             if let idx = drilldownMessages.firstIndex(where: { $0.id == id }) {
                 drilldownMessages[idx].isUnread = isUnread
+                drilldownItems[idx] = OverviewMessageItem(summary: drilldownMessages[idx])
             }
         case .starChanged(_, let id, let isStarred):
             if let idx = drilldownMessages.firstIndex(where: { $0.id == id }) {
@@ -327,9 +495,11 @@ final class AccountOverviewModel: ObservableObject {
                 }
                 if isStarred { labels.append("STARRED") }
                 drilldownMessages[idx].labels = labels
+                drilldownItems[idx] = OverviewMessageItem(summary: drilldownMessages[idx])
             }
         case .removed(_, let id):
             drilldownMessages.removeAll { $0.id == id }
+            drilldownItems.removeAll { $0.id == id }
             if selectedMessageID == id {
                 selectMessage(drilldownMessages.first?.id)
             }
@@ -1144,118 +1314,47 @@ private struct OverviewNavigationMonitor: NSViewRepresentable {
 }
 
 
-// MARK: - 3-Panel Account Overview (Option A: Directory & Drill-Down in Panel 2, Summary / Pure Reader in Panel 3)
+// MARK: - Unified 3-Panel Account Overview (Panel 2 Directory List + Panel 3 Summary / Entity Detail + Split Reader)
 
-/// Panel 2 content when the Mailbox `Overview` pill is active.
-/// Shows the Services & Contacts directory, and drills down in-place into a selected contact's messages
-/// so Panel 3 remains a single wide reading pane (strictly 3 panels, never a nested 4th column).
-struct AccountOverviewListContent: View {
+/// Panel 2 when an account's `Overview` item is selected in Panel 1.
+/// Matches `OrdersListColumn` and `GlobalSearchListColumn` with a single header, native selectable list,
+/// and a pinned `Summary` row at the top.
+struct AccountOverviewListColumn: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var model: AccountOverviewModel
 
-    var body: some View {
-        VStack(spacing: 0) {
-            if let entry = model.selectedEntry {
-                drilldownPanel2(entry)
-            } else {
-                directoryPanel2
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear { model.start(appState: appState) }
-        .onChange(of: appState.cacheRevision) { _, _ in model.cacheDidChange() }
-        .onChange(of: model.includeSpamAndTrash) { _, _ in model.refresh() }
+    private var hasActiveFilters: Bool {
+        !model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || model.filter != .all
+            || model.sort != .mostMail
+            || model.includeSpamAndTrash
     }
 
-    // MARK: Directory Landing in Panel 2
-
-    private var directoryPanel2: some View {
+    var body: some View {
+        let entries = model.filteredEntries
+        let summary = model.snapshot?.summary
         VStack(spacing: 0) {
-            // Compact filter row matching Search/Orders visual grammar
-            FlowLayout(spacing: 10) {
-                Menu {
-                    ForEach(AccountOverviewFilter.allCases) { item in
-                        Button {
-                            model.filter = item
-                        } label: {
-                            HStack {
-                                Text(filterOptionTitle(item))
-                                if model.filter == item { Image(systemName: "checkmark") }
-                            }
-                        }
-                    }
-                } label: {
-                    PanelDropdownLabel(
-                        title: filterOptionTitle(model.filter),
-                        icon: "line.3.horizontal.decrease",
-                        active: model.filter != .all
-                    )
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
+            VStack(alignment: .leading, spacing: 8) {
+                UnifiedPanelSearchBar(
+                    text: $model.searchText,
+                    placeholder: "Filter services & contacts…"
+                )
 
-                Menu {
-                    ForEach(AccountOverviewSort.allCases) { opt in
-                        Button {
-                            model.sort = opt
-                        } label: {
-                            HStack {
-                                Text(opt.rawValue)
-                                if model.sort == opt { Image(systemName: "checkmark") }
-                            }
-                        }
-                    }
-                } label: {
-                    PanelDropdownLabel(
-                        title: model.sort.rawValue,
-                        icon: "arrow.up.arrow.down",
-                        active: model.sort != .mostMail
-                    )
+                FlowLayout(spacing: 10) {
+                    categoryDropdown
+                    sortDropdown
+                    spamDropdown
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-
-                Menu {
-                    Button {
-                        model.includeSpamAndTrash = false
-                    } label: {
-                        HStack {
-                            Text("Hide Spam & Trash")
-                            if !model.includeSpamAndTrash { Image(systemName: "checkmark") }
-                        }
-                    }
-                    Button {
-                        model.includeSpamAndTrash = true
-                    } label: {
-                        HStack {
-                            Text("Include Spam & Trash")
-                            if model.includeSpamAndTrash { Image(systemName: "checkmark") }
-                        }
-                    }
-                } label: {
-                    PanelDropdownLabel(
-                        title: model.includeSpamAndTrash ? "Spam: Included" : "Spam: Hidden",
-                        icon: "exclamationmark.octagon",
-                        active: model.includeSpamAndTrash,
-                        activeTint: .orange
-                    )
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .padding(.vertical, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.4))
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
 
             Divider()
 
             HStack(spacing: 6) {
-                if model.canGoBack || model.canGoForward {
-                    historyButtons
-                }
-                let count = model.filteredEntries.count
-                Text("\(count.formatted()) \(count == 1 ? "entry" : "entries")")
+                Text(countBarText(entriesCount: entries.count, summary: summary))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -1263,7 +1362,7 @@ struct AccountOverviewListContent: View {
                 if model.isLoading {
                     ProgressView().controlSize(.mini)
                 }
-                if !model.searchText.isEmpty || model.filter != .all || model.sort != .mostMail || model.includeSpamAndTrash {
+                if hasActiveFilters {
                     Button("Reset") {
                         model.searchText = ""
                         model.filter = .all
@@ -1280,168 +1379,140 @@ struct AccountOverviewListContent: View {
             Divider()
 
             if model.isLoading && model.snapshot == nil {
-                ProgressView("Analyzing cached mailbox…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let snapshot = model.snapshot, snapshot.summary.totalMessages == 0 {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("Analyzing cached mailbox…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let summary, summary.totalMessages == 0 {
                 ContentUnavailableView(
                     "No Cached Mail Yet",
                     systemImage: "chart.bar.doc.horizontal",
                     description: Text("Sync this mailbox to see the services and contacts it interacts with.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if model.filteredEntries.isEmpty {
-                ContentUnavailableView(
-                    "No Matching Entries",
-                    systemImage: "magnifyingglass",
-                    description: Text("Try clearing your filter or switching categories.")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List {
-                    ForEach(model.filteredEntries) { entry in
-                        OverviewCompactEntryRow(entry: entry) {
-                            model.openEntry(entry)
-                        }
-                        .contextMenu {
-                            overrideMenuItems(entry)
-                        }
-                    }
-                }
-                .listStyle(.inset)
-            }
-        }
-    }
+                List(selection: selectionBinding) {
+                    OverviewSummaryListRow(
+                        summary: summary,
+                        isSelected: model.listSelection == .summary
+                    )
+                    .tag(OverviewListSelection.summary)
 
-    // MARK: Contact Drill-Down in Panel 2
-
-    private func drilldownPanel2(_ entry: AccountDirectoryEntry) -> some View {
-        let messages = model.filteredDrilldownMessages
-        return VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    historyButtons
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 5) {
-                            Text(entry.displayName)
-                                .font(.callout.weight(.semibold))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Text(entry.kind.title)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(entry.kind == .service ? Color.blue : Color.teal)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background((entry.kind == .service ? Color.blue : Color.teal).opacity(0.12), in: Capsule())
-                        }
-                        Text(compactDrilldownSubtitle(entry))
-                            .font(.caption2)
+                    if entries.isEmpty {
+                        Text("No matching services or contacts.")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    Spacer(minLength: 4)
-                    Menu {
-                        overrideMenuItems(entry)
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .help("Adjust grouping or category")
-                }
-
-                if entry.addresses.count > 1 {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 5) {
-                            subAddressPill(title: "All (\(entry.totalCount))", selected: model.selectedSubAddress == nil) {
-                                model.selectSubAddress(nil)
-                            }
-                            ForEach(entry.addresses) { addr in
-                                subAddressPill(
-                                    title: "\(addr.email) (\(addr.totalCount))",
-                                    selected: model.selectedSubAddress == addr.email
-                                ) {
-                                    model.selectSubAddress(addr.email)
+                            .padding(.vertical, 12)
+                    } else {
+                        Section {
+                            ForEach(entries) { entry in
+                                OverviewCompactEntryRow(
+                                    entry: entry,
+                                    isSelected: model.listSelection == .entry(entry.id)
+                                )
+                                .tag(OverviewListSelection.entry(entry.id))
+                                .contextMenu {
+                                    OverviewOverrideMenuItems(model: model, entry: entry)
                                 }
                             }
                         }
                     }
-                    .frame(minWidth: 0, maxWidth: .infinity)
-                    .clipped()
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
-
-            Divider()
-
-            HStack {
-                Text("\(messages.count.formatted()) \(messages.count == 1 ? "message" : "messages")")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if !model.drilldownQuery.isEmpty {
-                    Button("Clear") { model.drilldownQuery = "" }
-                        .font(.caption2)
-                        .buttonStyle(.link)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-
-            Divider()
-
-            if model.isLoadingMessages && model.drilldownMessages.isEmpty {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if messages.isEmpty {
-                ContentUnavailableView("No Messages", systemImage: "envelope")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(selection: Binding(
-                    get: { model.selectedMessageID },
-                    set: { model.selectMessage($0) }
-                )) {
-                    ForEach(messages) { summary in
-                        OverviewDrilldownMessageRow(summary: summary)
-                            .tag(summary.id as String?)
-                    }
                 }
                 .listStyle(.inset)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .onAppear { model.start(appState: appState) }
+        .onChange(of: appState.cacheRevision) { _, _ in model.cacheDidChange() }
+        .onChange(of: model.includeSpamAndTrash) { _, _ in model.refresh() }
     }
 
-    private var historyButtons: some View {
-        HStack(spacing: 2) {
-            Button {
-                model.goBack()
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 11, weight: .semibold))
-                    .frame(width: 22, height: 22)
-                    .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+    private var selectionBinding: Binding<OverviewListSelection?> {
+        Binding(
+            get: { model.listSelection },
+            set: { newValue in
+                model.selectListItem(newValue ?? .summary)
             }
-            .buttonStyle(OverviewNavIconButtonStyle())
-            .disabled(!model.canGoBack)
-            .help("Back (⌘[)")
+        )
+    }
 
-            Button {
-                model.goForward()
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .frame(width: 22, height: 22)
-                    .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+    private var categoryDropdown: some View {
+        Menu {
+            ForEach(AccountOverviewFilter.allCases) { item in
+                Button {
+                    model.filter = item
+                } label: {
+                    HStack {
+                        Text(filterOptionTitle(item))
+                        if model.filter == item { Image(systemName: "checkmark") }
+                    }
+                }
             }
-            .buttonStyle(OverviewNavIconButtonStyle())
-            .disabled(!model.canGoForward)
-            .help("Forward (⌘])")
+        } label: {
+            PanelDropdownLabel(
+                title: model.filter == .all ? "All" : model.filter.rawValue,
+                icon: "line.3.horizontal.decrease",
+                active: model.filter != .all
+            )
         }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private var sortDropdown: some View {
+        Menu {
+            ForEach(AccountOverviewSort.allCases) { opt in
+                Button {
+                    model.sort = opt
+                } label: {
+                    HStack {
+                        Text(opt.rawValue)
+                        if model.sort == opt { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        } label: {
+            PanelDropdownLabel(
+                title: model.sort.rawValue,
+                icon: "arrow.up.arrow.down",
+                active: model.sort != .mostMail
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private var spamDropdown: some View {
+        Menu {
+            Button {
+                model.includeSpamAndTrash = false
+            } label: {
+                HStack {
+                    Text("Hide Spam & Trash")
+                    if !model.includeSpamAndTrash { Image(systemName: "checkmark") }
+                }
+            }
+            Button {
+                model.includeSpamAndTrash = true
+            } label: {
+                HStack {
+                    Text("Include Spam & Trash")
+                    if model.includeSpamAndTrash { Image(systemName: "checkmark") }
+                }
+            }
+        } label: {
+            PanelDropdownLabel(
+                title: model.includeSpamAndTrash ? "Spam: Included" : "Spam: Hidden",
+                icon: "exclamationmark.octagon",
+                active: model.includeSpamAndTrash,
+                activeTint: .orange
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
     }
 
     private func filterOptionTitle(_ filter: AccountOverviewFilter) -> String {
@@ -1453,32 +1524,19 @@ struct AccountOverviewListContent: View {
         }
     }
 
-    private func compactDrilldownSubtitle(_ entry: AccountDirectoryEntry) -> String {
-        var parts: [String] = []
-        switch entry.grouping {
-        case .domain(let domain): parts.append(domain)
-        case .address(let email): parts.append(email)
+    private func countBarText(entriesCount: Int, summary: AccountDirectorySummary?) -> String {
+        if let summary, model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, model.filter == .all {
+            return "\(summary.serviceCount.formatted()) services · \(summary.personCount.formatted()) contacts"
         }
-        if let first = entry.firstSeen {
-            parts.append("Since \(first.formatted(.dateTime.month(.abbreviated).year()))")
-        }
-        return parts.joined(separator: " · ")
+        return "\(entriesCount.formatted()) \(entriesCount == 1 ? "entry" : "entries")"
     }
+}
 
-    private func subAddressPill(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption2.weight(selected ? .semibold : .regular))
-                .foregroundStyle(selected ? Color.white : Color.primary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(selected ? Color.accentColor : Color.primary.opacity(0.08), in: Capsule())
-        }
-        .buttonStyle(.plain)
-    }
+private struct OverviewOverrideMenuItems: View {
+    @ObservedObject var model: AccountOverviewModel
+    let entry: AccountDirectoryEntry
 
-    @ViewBuilder
-    private func overrideMenuItems(_ entry: AccountDirectoryEntry) -> some View {
+    var body: some View {
         switch entry.grouping {
         case .domain(let domain):
             Button("Split \(domain) into individual contacts") {
@@ -1502,54 +1560,99 @@ struct AccountOverviewListContent: View {
     }
 }
 
-private struct OverviewCompactEntryRow: View {
-    let entry: AccountDirectoryEntry
-    let onSelect: () -> Void
+private struct OverviewSummaryListRow: View {
+    let summary: AccountDirectorySummary?
+    let isSelected: Bool
 
     var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 10) {
-                Circle()
-                    .fill((entry.kind == .service ? Color.blue : Color.teal).opacity(0.16))
-                    .frame(width: 28, height: 28)
-                    .overlay {
-                        Text(MailDisplayFormat.initials(entry.displayName))
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(entry.kind == .service ? Color.blue : Color.teal)
-                    }
+        HStack(spacing: 10) {
+            Circle()
+                .fill(isSelected ? Color.white.opacity(0.22) : Color.accentColor.opacity(0.14))
+                .frame(width: 28, height: 28)
+                .overlay {
+                    Image(systemName: "chart.bar.doc.horizontal")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isSelected ? Color.white : Color.accentColor)
+                }
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(entry.displayName)
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer(minLength: 4)
-                        Text(entry.totalCount.formatted())
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text("Account Summary")
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let total = summary?.totalMessages, total > 0 {
+                        Text(total.formatted())
                             .font(.caption.monospacedDigit().weight(.medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(isSelected ? .white.opacity(0.9) : .secondary)
                     }
-                    HStack(spacing: 5) {
-                        Text(subtitleText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                }
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
+    }
+
+    private var subtitle: String {
+        guard let summary else { return "Services, contacts & activity" }
+        return "\(summary.serviceCount.formatted()) services · \(summary.personCount.formatted()) contacts"
+    }
+}
+
+private struct OverviewCompactEntryRow: View {
+    let entry: AccountDirectoryEntry
+    let isSelected: Bool
+
+    var body: some View {
+        let tint: Color = entry.kind == .service ? .blue : .teal
+        HStack(spacing: 10) {
+            Circle()
+                .fill(isSelected ? Color.white.opacity(0.22) : tint.opacity(0.16))
+                .frame(width: 28, height: 28)
+                .overlay {
+                    Text(MailDisplayFormat.initials(entry.displayName))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isSelected ? .white : tint)
+                }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(entry.displayName)
+                        .font(.callout.weight(entry.unreadCount > 0 ? .semibold : .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if entry.unreadCount > 0 {
+                        Circle()
+                            .fill(isSelected ? Color.white : Color.accentColor)
+                            .frame(width: 6, height: 6)
+                    }
+                    Spacer(minLength: 4)
+                    Text(entry.totalCount.formatted())
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(isSelected ? .white.opacity(0.9) : .secondary)
+                }
+                HStack(spacing: 5) {
+                    Text(subtitleText)
+                        .font(.caption)
+                        .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    if let last = entry.lastSeen {
+                        Text(MailDisplayFormat.listDate(last))
+                            .font(.caption2)
+                            .foregroundStyle(isSelected ? Color.white.opacity(0.75) : Color(nsColor: .tertiaryLabelColor))
                             .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer(minLength: 4)
-                        if let last = entry.lastSeen {
-                            Text(MailDisplayFormat.listDate(last))
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
                     }
                 }
             }
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
     }
 
     private var subtitleText: String {
@@ -1562,98 +1665,299 @@ private struct OverviewCompactEntryRow: View {
     }
 }
 
-private struct OverviewDrilldownMessageRow: View {
-    let summary: MailSummary
+private struct OverviewEntityMessageRow: View {
+    let item: OverviewMessageItem
+    let isSelected: Bool
 
     var body: some View {
-        let sender = MailDisplayFormat.address(summary.from)
-        let isSent = summary.mailboxKind == "sent"
-        let displayParty: String = {
-            if isSent, let firstTo = summary.to.first {
-                return "To: \(MailDisplayFormat.address(firstTo).name)"
-            }
-            return sender.name
-        }()
-        let preview = MailDisplayFormat.preview(snippet: summary.snippet, subject: summary.subject)
-
+        let summary = item.summary
         HStack(alignment: .top, spacing: 8) {
             Circle()
-                .fill(summary.isUnread ? Color.accentColor : Color.clear)
+                .fill(summary.isUnread ? (isSelected ? Color.white : Color.accentColor) : Color.clear)
                 .frame(width: 7, height: 7)
                 .padding(.top, 5)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(displayParty)
+                    Text(summary.subject.isEmpty ? "(no subject)" : summary.subject)
                         .font(.callout.weight(summary.isUnread ? .semibold : .medium))
                         .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(MailDisplayFormat.listDate(summary.date))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                HStack(spacing: 6) {
-                    Text(summary.subject.isEmpty ? "(no subject)" : summary.subject)
-                        .font(.callout.weight(summary.isUnread ? .medium : .regular))
-                        .lineLimit(1)
-                    if let box = summary.mailbox, !box.isEmpty {
-                        Text(ReaderFolders.title(for: box))
+                        .truncationMode(.tail)
+                    Spacer(minLength: 6)
+                    if let folderTitle = item.folderTitle {
+                        Text(folderTitle)
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(isSelected ? .white.opacity(0.9) : .secondary)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.12), in: Capsule())
+                            .background(
+                                isSelected ? Color.white.opacity(0.2) : Color.secondary.opacity(0.12),
+                                in: Capsule()
+                            )
                     }
-                }
-                if !preview.isEmpty {
-                    Text(preview)
+                    Text(MailDisplayFormat.listDate(summary.date))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
+                }
+                HStack(spacing: 6) {
+                    Text(item.displayParty)
+                        .font(.caption)
+                        .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
+                        .lineLimit(1)
+                    if !item.displaySnippet.isEmpty {
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(isSelected ? Color.white.opacity(0.6) : Color(nsColor: .tertiaryLabelColor))
+                        Text(item.displaySnippet)
+                            .font(.caption)
+                            .foregroundStyle(isSelected ? .white.opacity(0.8) : .secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
             }
         }
         .padding(.vertical, 3)
+        .contentShape(Rectangle())
     }
 }
 
-/// Panel 3 content when the Mailbox `Overview` pill is active:
-/// Account summary dashboard on landing, or pure `MessageReadingPane` with unified 6-action toolbar when drilled into a contact.
-struct AccountOverviewDetailContent: View {
+/// Panel 3 when an account's `Overview` item is selected in Panel 1:
+/// Shows the Account Summary dashboard when `Summary` is selected, or the selected Service/Contact's
+/// metadata header and full-height message list (double-click any email to pop open a standalone window).
+struct AccountOverviewDetailColumn: View {
     let account: MailAccount
     @ObservedObject var model: AccountOverviewModel
 
     var body: some View {
         Group {
-            if model.selectedEntry != nil {
-                MessageReadingPane(model: model.readerModel)
-                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-                    .toolbar { ReaderToolbar(model: model.readerModel) }
-                    .modifier(ReaderAlerts(model: model.readerModel))
+            if let entry = model.selectedEntry {
+                entityDetailColumn(entry)
             } else {
                 overviewSummaryDashboard
-                    .toolbar { EmptyDetailToolbarAnchor() }
             }
         }
-        .background(
-            OverviewNavigationMonitor(
-                onBack: { model.goBack() },
-                onForward: { model.goForward() }
-            )
-        )
-        .background {
-            Group {
-                Button("") { model.goBack() }
-                    .keyboardShortcut("[", modifiers: .command)
-                    .disabled(!model.canGoBack)
-                Button("") { model.goForward() }
-                    .keyboardShortcut("]", modifiers: .command)
-                    .disabled(!model.canGoForward)
+        .toolbar { EmptyDetailToolbarAnchor() }
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: Entity Detail + Full-Height Message List (Double-Click Opens Standalone Window)
+
+    private func entityDetailColumn(_ entry: AccountDirectoryEntry) -> some View {
+        let items = model.filteredDrilldownItems
+        let tint: Color = entry.kind == .service ? .blue : .teal
+
+        return VStack(spacing: 0) {
+            // Fixed Entity Header (matches OrdersDetailView typography and actions grammar)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Text(account.email)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                    Text(entry.kind == .service ? entry.domain : entry.primaryAddress)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Menu {
+                        OverviewOverrideMenuItems(model: model, entry: entry)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "ellipsis.circle")
+                            Text("Actions")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Split/group domain or change Service/Person category")
+                }
+
+                HStack(alignment: .center, spacing: 12) {
+                    Circle()
+                        .fill(tint.opacity(0.16))
+                        .frame(width: 36, height: 36)
+                        .overlay {
+                            Text(MailDisplayFormat.initials(entry.displayName))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(tint)
+                        }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(entry.displayName)
+                                .font(.title3.bold())
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Text(entry.kind.title)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(tint)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(tint.opacity(0.14), in: Capsule())
+                            if entry.isManuallyOverridden {
+                                Text("Custom")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                            }
+                            Spacer(minLength: 4)
+                        }
+
+                        FlowLayout(spacing: 8) {
+                            metadataChip("\(entry.receivedCount.formatted()) received", icon: "tray.and.arrow.down")
+                            if entry.sentCount > 0 {
+                                metadataChip("\(entry.sentCount.formatted()) sent", icon: "paperplane")
+                            }
+                            if entry.unreadCount > 0 {
+                                metadataChip("\(entry.unreadCount.formatted()) unread", icon: "circle.inset.filled", tint: .accentColor)
+                            }
+                            if let first = entry.firstSeen {
+                                Text("Since \(first.formatted(.dateTime.month(.abbreviated).year()))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let last = entry.lastSeen {
+                                Text("· Last \(MailDisplayFormat.listDate(last))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                if entry.addresses.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            subAddressChip(title: "All (\(entry.totalCount))", selected: model.selectedSubAddress == nil) {
+                                model.selectSubAddress(nil)
+                            }
+                            ForEach(entry.addresses) { addr in
+                                subAddressChip(
+                                    title: "\(addr.email) (\(addr.totalCount))",
+                                    selected: model.selectedSubAddress == addr.email
+                                ) {
+                                    model.selectSubAddress(addr.email)
+                                }
+                            }
+                        }
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                    .clipped()
+                }
+
+                HStack(spacing: 8) {
+                    Text("\(items.count.formatted()) \(items.count == 1 ? "message" : "messages")")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text("· Double-click to open")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        TextField("Filter messages…", text: $model.drilldownQuery)
+                            .textFieldStyle(.plain)
+                            .font(.caption)
+                            .frame(width: 170)
+                        if !model.drilldownQuery.isEmpty {
+                            Button {
+                                model.drilldownQuery = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Color.primary.opacity(0.1), lineWidth: 1))
+                }
             }
-            .frame(width: 0, height: 0)
-            .opacity(0)
-            .accessibilityHidden(true)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .textBackgroundColor))
+
+            Divider()
+
+            if model.isLoadingMessages && model.drilldownItems.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if items.isEmpty {
+                ContentUnavailableView(
+                    model.drilldownQuery.isEmpty ? "No Messages" : "No Matching Messages",
+                    systemImage: model.drilldownQuery.isEmpty ? "envelope" : "magnifyingglass"
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(selection: $model.selectedMessageID) {
+                    ForEach(items) { item in
+                        OverviewEntityMessageRow(
+                            item: item,
+                            isSelected: model.selectedMessageID == item.id
+                        )
+                        .tag(item.id)
+                    }
+                }
+                .listStyle(.inset)
+                .contextMenu(forSelectionType: String.self) { ids in
+                    if let id = ids.first, let summary = model.drilldownMessages.first(where: { $0.id == id }) {
+                        Button("Open in New Window") {
+                            model.openInNewWindow(summary)
+                        }
+                        Button("Open in Mailbox") {
+                            model.openInMailbox(summary)
+                        }
+                    }
+                } primaryAction: { ids in
+                    if let id = ids.first {
+                        model.openInNewWindow(messageID: id)
+                    }
+                }
+            }
         }
     }
+
+    private func metadataChip(_ text: String, icon: String, tint: Color = .secondary) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.caption2)
+            Text(text)
+                .font(.caption.monospacedDigit())
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+    }
+
+    private func subAddressChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(selected ? .semibold : .regular))
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(selected ? Color.accentColor : Color.primary.opacity(0.08), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: Account Summary Dashboard
 
     @ViewBuilder
     private var overviewSummaryDashboard: some View {
@@ -1662,7 +1966,7 @@ struct AccountOverviewDetailContent: View {
                 VStack(alignment: .leading, spacing: 20) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(account.displayName.isEmpty ? account.email : account.displayName)
-                            .font(.title2.weight(.semibold))
+                            .font(.title2.bold())
                         Text(purposeSentence(summary))
                             .font(.callout)
                             .foregroundStyle(.secondary)
@@ -1679,40 +1983,19 @@ struct AccountOverviewDetailContent: View {
                     }
 
                     if !summary.topServices.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("Top Services")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            FlowLayout(spacing: 8) {
-                                ForEach(summary.topServices) { service in
-                                    Button {
-                                        model.openEntry(service)
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Text(service.displayName)
-                                                .font(.callout.weight(.medium))
-                                            Text(service.totalCount.formatted())
-                                                .font(.caption.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 6)
-                                        .background(Color.primary.opacity(0.06), in: Capsule())
-                                        .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("\(service.domain) — \(service.totalCount) messages")
-                                }
-                            }
-                        }
+                        topEntriesSection(title: "Top Services", entries: summary.topServices, tint: .blue)
                     }
 
-                    Text("Select a service or contact on the left to inspect its messages.")
+                    if !summary.topPeople.isEmpty {
+                        topEntriesSection(title: "Top Contacts", entries: summary.topPeople, tint: .teal)
+                    }
+
+                    Text("Select any service or contact on the left to inspect its addresses and messages.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
                 .padding(24)
-                .frame(maxWidth: 720, alignment: .leading)
+                .frame(maxWidth: 740, alignment: .leading)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Color(nsColor: .textBackgroundColor))
@@ -1726,6 +2009,44 @@ struct AccountOverviewDetailContent: View {
                 description: Text("Sync this mailbox to explore its services and contacts.")
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func topEntriesSection(title: String, entries: [AccountDirectoryEntry], tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            FlowLayout(spacing: 8) {
+                ForEach(entries) { entry in
+                    Button {
+                        model.openEntry(entry)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(tint.opacity(0.18))
+                                .frame(width: 18, height: 18)
+                                .overlay {
+                                    Text(MailDisplayFormat.initials(entry.displayName))
+                                        .font(.system(size: 8, weight: .bold))
+                                        .foregroundStyle(tint)
+                                }
+                            Text(entry.displayName)
+                                .font(.callout.weight(.medium))
+                            Text(entry.totalCount.formatted())
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.leading, 6)
+                        .padding(.trailing, 11)
+                        .padding(.vertical, 5)
+                        .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
+                        .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help("\(entry.domain) — \(entry.totalCount.formatted()) messages")
+                }
+            }
         }
     }
 

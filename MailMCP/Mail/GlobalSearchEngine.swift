@@ -376,9 +376,44 @@ struct GlobalSearchHitItem: Identifiable, Equatable, Sendable {
     var summary: MailSummary
     var hasAttachments: Bool
     var position: LocalPagePosition
+    /// Precomputed on the background search thread so `SearchHitRow.body` never runs regexes on hover/scroll.
+    let displaySender: String
+    let displaySnippet: String
 
     var id: String { "\(summary.accountID.uuidString)|\(summary.id)" }
     var accountID: UUID { summary.accountID }
+
+    init(summary: MailSummary, hasAttachments: Bool, position: LocalPagePosition) {
+        self.summary = summary
+        self.hasAttachments = hasAttachments
+        self.position = position
+        self.displaySender = Self.senderDisplayName(from: summary.from)
+        self.displaySnippet = Self.previewSnippet(snippet: summary.snippet, subject: summary.subject)
+    }
+
+    private static func senderDisplayName(from raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name: String
+        if let open = trimmed.lastIndex(of: "<"), let close = trimmed.lastIndex(of: ">"), open < close {
+            let email = trimmed[trimmed.index(after: open)..<close].trimmingCharacters(in: .whitespaces)
+            let parsed = trimmed[..<open].trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            name = parsed.isEmpty ? email : parsed
+        } else {
+            name = trimmed
+        }
+        return name.isEmpty ? "(unknown sender)" : name
+    }
+
+    private static func previewSnippet(snippet: String, subject: String) -> String {
+        let text = MailText.cleanSnippet(snippet)
+        let title = subject.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !title.isEmpty,
+              let range = text.range(of: title, options: [.caseInsensitive, .diacriticInsensitive, .anchored]) else {
+            return text
+        }
+        let rest = text[range.upperBound...].drop { " -–—:|·.!".contains($0) }
+        return rest.count < 3 ? "" : String(rest)
+    }
 }
 
 struct GlobalSearchAccountFreshness: Identifiable, Equatable, Sendable {

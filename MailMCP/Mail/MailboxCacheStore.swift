@@ -357,10 +357,11 @@ final class MailboxCacheStore: @unchecked Sendable {
         }
     }
 
-    /// Runs a read on the lane's read-only connection pool (interactive UI vs background MCP),
+    /// Runs a read on the lane's read-only connection pool (interactive UI vs background workers/MCP),
     /// falling back to the writer connection only if readers couldn't be opened.
+    /// Non-main threads always use the background pool so heavy background scans can never stall main-thread UI reads.
     private func read<T>(_ fallback: T, _ body: (OpaquePointer) -> T) -> T {
-        if Self.currentReadLane == .background {
+        if Self.currentReadLane == .background || !Thread.isMainThread {
             bgRoundRobinLock.lock()
             let start = bgRoundRobin
             bgRoundRobin = (bgRoundRobin + 1) % backgroundReadSlots.count

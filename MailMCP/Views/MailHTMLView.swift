@@ -7,20 +7,61 @@ enum MailBodyDocument {
         pattern: #"(<img[^>]+src\s*=\s*["']?\s*(https?:)?//)|(url\(\s*["']?\s*(https?:)?//)|(background\s*=\s*["']?\s*(https?:)?//)|(<link[^>]+href\s*=\s*["']?\s*(https?:)?//)"#,
         options: [.caseInsensitive]
     )
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    private static let remoteContentCache: NSCache<NSString, NSNumber> = {
+        let cache = NSCache<NSString, NSNumber>()
+        cache.countLimit = 256
+        return cache
+    }()
+    private static let renderedHTMLCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 64
+        return cache
+    }()
 
-    static func hasRemoteContent(_ html: String) -> Bool {
+    static func hasRemoteContent(_ html: String, messageID: String? = nil) -> Bool {
+        let cacheKey: NSString? = messageID.map { "\($0)|\(html.utf8.count)" as NSString }
+        if let cacheKey, let cached = remoteContentCache.object(forKey: cacheKey) {
+            return cached.boolValue
+        }
         guard let remoteContentPattern else { return true }
         let range = NSRange(html.startIndex..., in: html)
-        return remoteContentPattern.firstMatch(in: html, range: range) != nil
+        let result = remoteContentPattern.firstMatch(in: html, range: range) != nil
+        if let cacheKey {
+            remoteContentCache.setObject(NSNumber(value: result), forKey: cacheKey)
+        }
+        return result
+    }
+
+    static func cacheKey(
+        for message: MailMessage,
+        allowRemoteContent: Bool,
+        hidingQuotes: Bool = false,
+        hideScrollbars: Bool = false
+    ) -> String {
+        "\(message.id)|\(allowRemoteContent ? 1 : 0)|\(hidingQuotes ? 1 : 0)|\(hideScrollbars ? 1 : 0)|\(message.bodyHTML?.utf8.count ?? -1)|\(message.body.utf8.count)"
     }
 
     /// With `hidingQuotes`, only what the message adds is shown when its quoted history can be recognized.
     static func html(for message: MailMessage, allowRemoteContent: Bool, hidingQuotes: Bool = false, hideScrollbars: Bool = false) -> String {
+        let key = cacheKey(
+            for: message,
+            allowRemoteContent: allowRemoteContent,
+            hidingQuotes: hidingQuotes,
+            hideScrollbars: hideScrollbars
+        ) as NSString
+        if let cached = renderedHTMLCache.object(forKey: key) {
+            return cached as String
+        }
+        let built: String
         if let html = message.bodyHTML, !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let shown = hidingQuotes ? reply(of: message) ?? html : html
-            return wrapHTML(shown, allowRemoteContent: allowRemoteContent, hideScrollbars: hideScrollbars)
+            built = wrapHTML(shown, allowRemoteContent: allowRemoteContent, hideScrollbars: hideScrollbars)
+        } else {
+            built = wrapPlainText(hidingQuotes ? reply(of: message) ?? message.body : message.body, hideScrollbars: hideScrollbars)
         }
-        return wrapPlainText(hidingQuotes ? reply(of: message) ?? message.body : message.body, hideScrollbars: hideScrollbars)
+        renderedHTMLCache.setObject(built as NSString, forKey: key)
+        return built
     }
 
     static func hasQuotedHistory(_ message: MailMessage) -> Bool {
@@ -93,7 +134,7 @@ enum MailBodyDocument {
 
     private static func linkified(_ text: String) -> String {
         let source = text.isEmpty ? "(This message has no text.)" : text
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+        guard let detector = linkDetector else {
             return escape(source)
         }
         let ns = source as NSString
@@ -164,6 +205,9 @@ struct MessageReadingPaneMarker: NSViewRepresentable {
 struct MailHTMLView: NSViewRepresentable {
     let html: String
     let allowRemoteContent: Bool
+    /// Optional O(1) cache key identifying `(message, remoteContent, quoted, scrollbars)` so SwiftUI
+    /// updates don't re-hash hundreds of kilobytes of HTML on every redraw.
+    var contentKey: String? = nil
     /// When set, the page reports its rendered height instead of scrolling, so several bodies can stack in one
     /// scroll view (the conversation view); vertical scrolling goes to the enclosing scroll view, sideways stays here
     /// for content too wide to zoom out further.
@@ -205,7 +249,7 @@ struct MailHTMLView: NSViewRepresentable {
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.onContentHeight = onContentHeight
         context.coordinator.onFindResult = onFindResult
-        context.coordinator.render(html: html, allowRemoteContent: allowRemoteContent, in: webView)
+        context.coordinator.render(html: html, allowRemoteContent: allowRemoteContent, contentKey: contentKey, in: webView)
         context.coordinator.updateFind(
             query: findQuery,
             matchCase: findMatchCase,
@@ -240,6 +284,7 @@ struct MailHTMLView: NSViewRepresentable {
         var onContentHeight: ((CGFloat) -> Void)?
         var onFindResult: ((Int, Int) -> Void)?
         private var renderedKey: Int?
+        private var renderedContentKey: String?
         private var renderToken = 0
         private var fitTask: Task<Void, Never>?
         private var lastFindQuery = ""
@@ -419,13 +464,20 @@ struct MailHTMLView: NSViewRepresentable {
         }
 
         @MainActor
-        func render(html: String, allowRemoteContent: Bool, in webView: WKWebView) {
-            var hasher = Hasher()
-            hasher.combine(html)
-            hasher.combine(allowRemoteContent)
-            let key = hasher.finalize()
-            guard key != renderedKey else { return }
-            renderedKey = key
+        func render(html: String, allowRemoteContent: Bool, contentKey: String? = nil, in webView: WKWebView) {
+            if let contentKey {
+                guard contentKey != renderedContentKey else { return }
+                renderedContentKey = contentKey
+                renderedKey = nil
+            } else {
+                var hasher = Hasher()
+                hasher.combine(html)
+                hasher.combine(allowRemoteContent)
+                let key = hasher.finalize()
+                guard key != renderedKey else { return }
+                renderedKey = key
+                renderedContentKey = nil
+            }
             pageLoaded = false
             renderToken += 1
             let token = renderToken

@@ -140,8 +140,7 @@ enum MailDisplayFormat {
     }
 
     private static func collapsed(_ text: String) -> String {
-        text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 }
 
@@ -156,6 +155,33 @@ struct ConversationRow: Identifiable, Equatable {
     let count: Int
     /// Local tags on any listed message of the conversation.
     var tags: [String] = []
+    /// Precomputed display strings so `MessageRow.body` never runs regexes or address parsing on hover/scroll.
+    let displayFrom: String
+    let displayRecipients: String
+    let displaySnippet: String
+
+    init(
+        key: String,
+        latest: MailSummary,
+        memberIDs: [String],
+        isUnread: Bool,
+        isStarred: Bool = false,
+        count: Int,
+        tags: [String] = []
+    ) {
+        self.key = key
+        self.latest = latest
+        self.memberIDs = memberIDs
+        self.isUnread = isUnread
+        self.isStarred = isStarred
+        self.count = count
+        self.tags = tags
+        let fromName = MailDisplayFormat.address(latest.from).name
+        self.displayFrom = fromName.isEmpty ? "(unknown sender)" : fromName
+        let recipientNames = latest.to.map { MailDisplayFormat.address($0).name }
+        self.displayRecipients = recipientNames.isEmpty ? "(no recipients)" : "To: " + recipientNames.joined(separator: ", ")
+        self.displaySnippet = MailDisplayFormat.preview(snippet: latest.snippet, subject: latest.subject)
+    }
 }
 
 enum ReaderMutation {
@@ -189,6 +215,7 @@ final class MailboxReaderModel: ObservableObject {
                 return
             }
             rebuildRows()
+            scheduleMetadataRefresh(force: false)
             // Toolbar actions only act on listed rows, so a conversation that leaves the list (e.g. filtered out by search) closes too.
             if let selectedID, !messages.contains(where: { $0.id == selectedID }),
                !(conversationKey.map { key in rows.contains { $0.key == key } } ?? false) {
@@ -199,23 +226,41 @@ final class MailboxReaderModel: ObservableObject {
     /// The list as Gmail shows it: one row per conversation, represented by its newest listed message.
     @Published private(set) var rows: [ConversationRow] = []
     /// Live in-folder filter text entered in Panel 2's search bar.
-    @Published var filterQuery: String = ""
+    @Published var filterQuery: String = "" {
+        didSet {
+            if filterQuery != oldValue {
+                recomputeFilteredRows()
+            }
+        }
+    }
+    /// Cached result of filtering `rows` by `filterQuery` so view bodies never re-filter multiple times per frame.
+    @Published private(set) var filteredRows: [ConversationRow] = []
 
-    var filteredRows: [ConversationRow] {
+    private func recomputeFilteredRows() {
         let q = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return rows }
-        return rows.filter { row in
-            let m = row.latest
-            return m.subject.lowercased().contains(q)
-                || m.from.lowercased().contains(q)
-                || m.to.joined(separator: " ").lowercased().contains(q)
-                || m.snippet.lowercased().contains(q)
+        let next: [ConversationRow]
+        if q.isEmpty {
+            next = rows
+        } else {
+            next = rows.filter { row in
+                let m = row.latest
+                return m.subject.lowercased().contains(q)
+                    || m.from.lowercased().contains(q)
+                    || m.to.joined(separator: " ").lowercased().contains(q)
+                    || m.snippet.lowercased().contains(q)
+            }
+        }
+        if next != filteredRows {
+            filteredRows = next
         }
     }
     /// The open conversation, oldest first, including messages filed in other folders (e.g. your replies in Sent).
     @Published private(set) var conversation: [MailSummary] = []
     private var conversationKey: String?
     private var canonicalThreads: [String: String] = [:]
+    private var threadCounts: [String: Int] = [:]
+    private var lastMetadataMessageIDs: [String] = []
+    private var lastMetadataThreadIDs: Set<String> = []
     /// Mail-style: a conversation row shows every message stacked; a message picked under an expanded row shows alone.
     @Published private(set) var showsConversation = false
     /// Conversation rows expanded in the list to show their messages.
@@ -269,6 +314,10 @@ final class MailboxReaderModel: ObservableObject {
     private var moreTask: Task<Void, Never>?
     private var messageTask: Task<Void, Never>?
     private var markReadTask: Task<Void, Never>?
+    private var metadataTask: Task<Void, Never>?
+    private var cacheReloadTask: Task<Void, Never>?
+    private var conversationTask: Task<Void, Never>?
+    private var childrenTasks: [String: Task<Void, Never>] = [:]
     private var pendingRemovals: Set<String> = []
     private var linked: MailSummary?
     private var started = false
@@ -344,9 +393,17 @@ final class MailboxReaderModel: ObservableObject {
     }
 
     func stop() {
-        for task in [refreshTask, moreTask, messageTask, markReadTask, freshTask] {
+        for task in [refreshTask, moreTask, messageTask, markReadTask, freshTask, metadataTask, cacheReloadTask, conversationTask] {
             task?.cancel()
         }
+        for task in bodyTasks.values { task.cancel() }
+        bodyTasks = [:]
+        for task in childrenTasks.values { task.cancel() }
+        childrenTasks = [:]
+    }
+
+    func markAsOrder(messageID: String, targetOrder: OrderRecord? = nil) {
+        appState?.markEmailAsOrder(accountID: accountID, messageID: messageID, targetOrder: targetOrder)
     }
 
     private func provider() throws -> any MailProviding {
@@ -358,33 +415,51 @@ final class MailboxReaderModel: ObservableObject {
 
     // MARK: - List
 
-    private func cachedPage(limit: Int) -> [MailSummary] {
-        if let tag {
-            let query = MailQuery.lenient("tag:\"\(tag)\"")
-            return MailboxCacheStore.shared.searchPage(
-                accountID: accountID, mailboxes: nil, query: query, after: nil, before: nil, startingAfter: nil, limit: limit
+    private nonisolated static func fetchCachedPage(
+        accountID: UUID,
+        folder: String,
+        tag: String?,
+        pendingRemovals: Set<String>,
+        limit: Int
+    ) -> [MailSummary] {
+        MailboxCacheStore.$currentReadLane.withValue(.background) {
+            if let tag {
+                let query = MailQuery.lenient("tag:\"\(tag)\"")
+                return MailboxCacheStore.shared.searchPage(
+                    accountID: accountID, mailboxes: nil, query: query, after: nil, before: nil, startingAfter: nil, limit: limit
+                )
+                .hits.map(\.summary)
+                .filter { !pendingRemovals.contains($0.id) }
+            }
+            return MailboxCacheStore.shared.search(
+                accountID: accountID,
+                mailboxes: [folder],
+                query: "",
+                after: nil,
+                before: nil,
+                limit: limit
             )
-            .hits.map(\.summary)
             .filter { !pendingRemovals.contains($0.id) }
         }
-        return MailboxCacheStore.shared.search(
-            accountID: accountID,
-            mailboxes: [folder],
-            query: "",
-            after: nil,
-            before: nil,
-            limit: limit
-        )
-        .filter { !pendingRemovals.contains($0.id) }
     }
 
     /// A tag list comes only from the local copy: tags aren't on any server.
     private func reloadTagged(limit: Int) {
-        let page = cachedPage(limit: limit)
-        if page != messages { messages = page }
-        reachedEnd = page.count < limit
-        isRefreshing = false
-        hasLoadedOnce = true
+        cacheReloadTask?.cancel()
+        let accountID = accountID
+        let folder = folder
+        let tag = tag
+        let removals = pendingRemovals
+        cacheReloadTask = Task { [weak self] in
+            let page = await Task.detached(priority: .userInitiated) {
+                Self.fetchCachedPage(accountID: accountID, folder: folder, tag: tag, pendingRemovals: removals, limit: limit)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            if page != self.messages { self.messages = page }
+            self.reachedEnd = page.count < limit
+            self.isRefreshing = false
+            self.hasLoadedOnce = true
+        }
     }
 
     private func paintFromCache() {
@@ -393,9 +468,17 @@ final class MailboxReaderModel: ObservableObject {
             return
         }
         guard cacheActive else { return }
-        let cached = cachedPage(limit: max(messages.count, Self.pageSize))
-        if !cached.isEmpty {
-            messages = cached
+        let accountID = accountID
+        let folder = folder
+        let removals = pendingRemovals
+        let limit = max(messages.count, Self.pageSize)
+        cacheReloadTask?.cancel()
+        cacheReloadTask = Task { [weak self] in
+            let cached = await Task.detached(priority: .userInitiated) {
+                Self.fetchCachedPage(accountID: accountID, folder: folder, tag: nil, pendingRemovals: removals, limit: limit)
+            }.value
+            guard !Task.isCancelled, let self, !cached.isEmpty, self.messages.isEmpty else { return }
+            self.messages = cached
         }
     }
 
@@ -494,25 +577,39 @@ final class MailboxReaderModel: ObservableObject {
             refreshTags()
             return
         }
-        refreshTags()
-        guard cacheActive, !isRefreshing, account != nil else { return }
-        let held = Set(incoming.map(\.id))
-        let cached = cachedPage(limit: max(messages.count, Self.pageSize) + incoming.count + Self.pageSize)
-        guard !cached.isEmpty else { return }
-        guard hasLoadedOnce, !messages.isEmpty else {
-            if cached != messages { messages = Array(cached.prefix(max(messages.count, Self.pageSize))) }
-            return
-        }
-        // Mail newer than the top row waits behind the pill so the list doesn't jump under the reader.
-        let newer = newerThanShown(cached)
-        let newerIDs = Set(newer.map(\.id))
-        if !newer.isEmpty, newerIDs != held {
-            incoming = newer
-        }
-        let pinnedRows = linked.map { pinned in cached.contains { $0.id == pinned.id } ? 0 : 1 } ?? 0
-        let visible = Array(cached.filter { !newerIDs.contains($0.id) }.prefix(messages.count - pinnedRows))
-        if visible != messages {
-            messages = visible
+        cacheReloadTask?.cancel()
+        cacheReloadTask = Task { [weak self] in
+            // Coalesce rapid sync notifications off the main thread.
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.refreshTags()
+            guard self.cacheActive, !self.isRefreshing, self.account != nil else { return }
+            let accountID = self.accountID
+            let folder = self.folder
+            let removals = self.pendingRemovals
+            let currentCount = max(self.messages.count, Self.pageSize)
+            let limit = currentCount + self.incoming.count + Self.pageSize
+            let cached = await Task.detached(priority: .utility) {
+                Self.fetchCachedPage(accountID: accountID, folder: folder, tag: nil, pendingRemovals: removals, limit: limit)
+            }.value
+            guard !Task.isCancelled, !cached.isEmpty else { return }
+            guard self.hasLoadedOnce, !self.messages.isEmpty else {
+                let firstPage = Array(cached.prefix(max(self.messages.count, Self.pageSize)))
+                if firstPage != self.messages { self.messages = firstPage }
+                return
+            }
+            let held = Set(self.incoming.map(\.id))
+            // Mail newer than the top row waits behind the pill so the list doesn't jump under the reader.
+            let newer = self.newerThanShown(cached)
+            let newerIDs = Set(newer.map(\.id))
+            if !newer.isEmpty, newerIDs != held {
+                self.incoming = newer
+            }
+            let pinnedRows = self.linked.map { pinned in cached.contains { $0.id == pinned.id } ? 0 : 1 } ?? 0
+            let visible = Array(cached.filter { !newerIDs.contains($0.id) }.prefix(max(self.messages.count - pinnedRows, 0)))
+            if visible != self.messages {
+                self.messages = visible
+            }
         }
     }
 
@@ -554,10 +651,8 @@ final class MailboxReaderModel: ObservableObject {
         return canonicalThreads[thread] ?? thread
     }
 
+    /// Pure in-memory row rebuild using cached thread/tag metadata so optimistic local mutations and redraws never hit SQLite on MainActor.
     private func rebuildRows() {
-        let store = MailboxCacheStore.shared
-        let grouping = cacheActive && folderKind != .drafts
-        canonicalThreads = grouping ? store.canonicalThreadIDs(accountID: accountID, keys: Set(messages.compactMap(\.threadID))) : [:]
         var groups: [String: [MailSummary]] = [:]
         var order: [String] = []
         for message in messages {
@@ -565,18 +660,14 @@ final class MailboxReaderModel: ObservableObject {
             if groups[key] == nil { order.append(key) }
             groups[key, default: []].append(message)
         }
-        let counts = grouping ? store.threadMessageCounts(accountID: accountID, threadIDs: Set(order)) : [:]
-        let tagMap = store.tagsByMessage(accountID: accountID, ids: messages.map(\.id) + conversation.map(\.id))
-        if tagMap != messageTags { messageTags = tagMap }
-        let tagList = store.tagList()
-        if tagList != allTags { allTags = tagList }
+        let grouping = cacheActive && folderKind != .drafts
         let built = order.compactMap { key -> ConversationRow? in
             guard let members = groups[key], let latest = members.first else { return nil }
             var seen = Set<String>()
             let unique = members.filter { seen.insert(MailThread.copyKey($0)).inserted }
             var tags: [String] = []
             for member in members {
-                for name in tagMap[member.id] ?? [] where !tags.contains(name) { tags.append(name) }
+                for name in messageTags[member.id] ?? [] where !tags.contains(name) { tags.append(name) }
             }
             return ConversationRow(
                 key: key,
@@ -584,31 +675,97 @@ final class MailboxReaderModel: ObservableObject {
                 memberIDs: members.map(\.id),
                 isUnread: members.contains(where: \.isUnread),
                 isStarred: members.contains(where: \.isStarred),
-                count: max(unique.count, counts[key] ?? 0),
+                count: max(unique.count, grouping ? (threadCounts[key] ?? 0) : 0),
                 tags: tags.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
             )
         }
         childrenCache = [:]
-        if built != rows { rows = built }
+        if built != rows {
+            rows = built
+            recomputeFilteredRows()
+        }
         if let conversationKey {
-            let fresh = conversationMembers(key: conversationKey)
-            if fresh != conversation { conversation = fresh }
+            let listed = listedConversationMembers(key: conversationKey)
+            if !listed.isEmpty {
+                var merged = conversation.isEmpty ? listed : conversation
+                for message in listed {
+                    if let idx = merged.firstIndex(where: { $0.id == message.id }) {
+                        merged[idx] = message
+                    } else if let copy = merged.firstIndex(where: { MailThread.copyKey($0) == MailThread.copyKey(message) }) {
+                        merged[copy] = message
+                    } else {
+                        merged.append(message)
+                    }
+                }
+                merged.sort { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }
+                if merged != conversation { conversation = merged }
+            }
+        }
+    }
+
+    /// Loads canonical thread links, cross-folder thread counts, and local tags off the MainActor.
+    private func scheduleMetadataRefresh(force: Bool) {
+        let messageIDs = messages.map(\.id) + conversation.map(\.id) + (openMessage.map { [$0.id] } ?? [])
+        let threadIDs = Set(messages.compactMap(\.threadID))
+        if !force, messageIDs == lastMetadataMessageIDs, threadIDs == lastMetadataThreadIDs {
+            return
+        }
+        lastMetadataMessageIDs = messageIDs
+        lastMetadataThreadIDs = threadIDs
+
+        let accountID = accountID
+        let grouping = cacheActive && folderKind != .drafts
+        let currentMessages = messages
+        let isDrafts = folderKind == .drafts
+        metadataTask?.cancel()
+        metadataTask = Task { [weak self] in
+            let fetched: (
+                canonical: [String: String],
+                counts: [String: Int],
+                tagMap: [String: [String]],
+                tagList: [TagSummary]
+            ) = await Task.detached(priority: .userInitiated) {
+                MailboxCacheStore.$currentReadLane.withValue(.background) {
+                    let store = MailboxCacheStore.shared
+                    let canonical = grouping ? store.canonicalThreadIDs(accountID: accountID, keys: threadIDs) : [:]
+                    let orderKeys: Set<String> = Set(currentMessages.map { message in
+                        guard !isDrafts, let thread = message.threadID else { return message.id }
+                        return canonical[thread] ?? thread
+                    })
+                    let counts = grouping ? store.threadMessageCounts(accountID: accountID, threadIDs: orderKeys) : [:]
+                    let tagMap = messageIDs.isEmpty ? [:] : store.tagsByMessage(accountID: accountID, ids: messageIDs)
+                    let tagList = store.tagList()
+                    return (canonical, counts, tagMap, tagList)
+                }
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            let changed = fetched.canonical != self.canonicalThreads
+                || fetched.counts != self.threadCounts
+                || fetched.tagMap != self.messageTags
+                || fetched.tagList != self.allTags
+            if fetched.canonical != self.canonicalThreads { self.canonicalThreads = fetched.canonical }
+            if fetched.counts != self.threadCounts { self.threadCounts = fetched.counts }
+            if fetched.tagMap != self.messageTags { self.messageTags = fetched.tagMap }
+            if fetched.tagList != self.allTags { self.allTags = fetched.tagList }
+            if changed {
+                self.rebuildRows()
+            }
         }
     }
 
     // MARK: - Tags
 
     func refreshTags() {
-        rebuildRows()
+        scheduleMetadataRefresh(force: true)
     }
 
     func tagColor(_ name: String) -> TagColor? {
         allTags.first { $0.id == TagName.key(name) }?.color
     }
 
-    /// Tags of one message, also for messages filed elsewhere that the list doesn't hold.
+    /// Tags of one message from the cached metadata map (never performs synchronous SQLite reads in view bodies).
     func tags(of id: String) -> [String] {
-        messageTags[id] ?? MailboxCacheStore.shared.tagsByMessage(accountID: accountID, ids: [id])[id] ?? []
+        messageTags[id] ?? []
     }
 
     /// Whether every message a tag action on `id` touches has the tag.
@@ -665,12 +822,35 @@ final class MailboxReaderModel: ObservableObject {
         return memberIDs(of: id)
     }
 
-    /// An expanded row's messages, newest first, including ones filed in other folders.
+    /// An expanded row's messages, newest first, including ones filed in other folders (loaded asynchronously).
     func children(of row: ConversationRow) -> [MailSummary] {
         if let cached = childrenCache[row.key] { return cached }
-        let members = Array(conversationMembers(key: row.key).reversed())
-        childrenCache[row.key] = members
-        return members
+        let listed = Array(listedConversationMembers(key: row.key).reversed())
+        childrenCache[row.key] = listed
+        if cacheActive, folderKind != .drafts, listed.contains(where: { $0.threadID != nil }), childrenTasks[row.key] == nil {
+            let key = row.key
+            let accountID = accountID
+            let folder = folder
+            let listedSnapshot = listed
+            childrenTasks[key] = Task { [weak self] in
+                let merged = await Task.detached(priority: .userInitiated) {
+                    Self.mergeThreadSummaries(
+                        accountID: accountID,
+                        threadKey: key,
+                        folder: folder,
+                        listed: Array(listedSnapshot.reversed())
+                    )
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                self.childrenTasks[key] = nil
+                let newestFirst = Array(merged.reversed())
+                if self.childrenCache[key] != newestFirst {
+                    self.childrenCache[key] = newestFirst
+                    self.objectWillChange.send()
+                }
+            }
+        }
+        return listed
     }
 
     func toggleExpanded(_ row: ConversationRow) {
@@ -697,13 +877,21 @@ final class MailboxReaderModel: ObservableObject {
         }
     }
 
-    /// Listed members plus, from the cache, the rest of the thread in other folders, oldest first.
-    private func conversationMembers(key: String) -> [MailSummary] {
+    /// Listed members for `key` from memory, oldest first.
+    private func listedConversationMembers(key: String) -> [MailSummary] {
         let listed = rows.first { $0.key == key }.map { row in messages.filter { row.memberIDs.contains($0.id) } } ?? []
-        guard cacheActive, folderKind != .drafts, listed.contains(where: { $0.threadID != nil }) else {
-            return listed.reversed()
+        return listed.reversed()
+    }
+
+    private nonisolated static func mergeThreadSummaries(
+        accountID: UUID,
+        threadKey: String,
+        folder: String,
+        listed: [MailSummary]
+    ) -> [MailSummary] {
+        var members = MailboxCacheStore.$currentReadLane.withValue(.background) {
+            MailboxCacheStore.shared.threadSummaries(accountID: accountID, threadID: threadKey, preferredMailbox: folder)
         }
-        var members = MailboxCacheStore.shared.threadSummaries(accountID: accountID, threadID: key, preferredMailbox: folder)
         for message in listed where !members.contains(where: { $0.id == message.id }) {
             if let copy = members.firstIndex(where: { MailThread.copyKey($0) == MailThread.copyKey(message) }) {
                 members[copy] = message
@@ -714,14 +902,36 @@ final class MailboxReaderModel: ObservableObject {
         return members.sorted { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }
     }
 
-    private func openConversation(containing id: String) {
+    private func openConversation(containing id: String, autoExpandIfMulti: Bool = false) {
         let key = key(of: id) ?? id
         guard key != conversationKey else { return }
         conversationKey = key
-        conversation = conversationMembers(key: key)
+        conversationTask?.cancel()
+        let listed = listedConversationMembers(key: key)
+        conversation = listed
         for task in bodyTasks.values { task.cancel() }
         bodyTasks = [:]
         conversationBodies = [:]
+
+        guard cacheActive, folderKind != .drafts, listed.contains(where: { $0.threadID != nil }) else { return }
+        let accountID = accountID
+        let folder = folder
+        conversationTask = Task { [weak self] in
+            let merged = await Task.detached(priority: .userInitiated) {
+                Self.mergeThreadSummaries(accountID: accountID, threadKey: key, folder: folder, listed: listed)
+            }.value
+            guard !Task.isCancelled, let self, self.conversationKey == key else { return }
+            if merged != self.conversation {
+                self.conversation = merged
+                if autoExpandIfMulti && merged.count > 1 && !self.showsConversation {
+                    self.showsConversation = true
+                    if let open = self.openMessage {
+                        self.conversationBodies[open.id] = open
+                    }
+                }
+                self.scheduleMetadataRefresh(force: false)
+            }
+        }
     }
 
     /// A row click shows the whole conversation, as Apple Mail does.
@@ -733,7 +943,7 @@ final class MailboxReaderModel: ObservableObject {
         let key = key(of: id) ?? id
         guard key != conversationKey || selectedID == nil || !showsConversation else { return }
         focusedMessageID = nil
-        openConversation(containing: id)
+        openConversation(containing: id, autoExpandIfMulti: true)
         showsConversation = conversation.count > 1
         select(id)
     }
@@ -760,6 +970,7 @@ final class MailboxReaderModel: ObservableObject {
         guard let id else {
             selectedID = nil
             conversationKey = nil
+            conversationTask?.cancel()
             conversation = []
             showsConversation = false
             focusedMessageID = nil
@@ -790,6 +1001,7 @@ final class MailboxReaderModel: ObservableObject {
                 self.openMessage = message
                 self.isLoadingMessage = false
                 self.isLoadingSlowly = false
+                self.scheduleMetadataRefresh(force: false)
                 if self.isUnread(id) || message.isUnread {
                     self.scheduleMarkRead(id)
                 }
@@ -1393,18 +1605,10 @@ final class MailboxReaderModel: ObservableObject {
     }
 }
 
-enum MailboxSubView: Hashable {
-    case messages
-    case overview
-    case settings
-}
-
-/// Hosts the active `MailboxReaderModel` (and per-account `AccountOverviewModel`) shared between Panel 2 and Panel 3.
+/// Hosts the active `MailboxReaderModel` shared between Panel 2 and Panel 3.
 @MainActor
 final class ActiveMailboxCoordinator: ObservableObject {
     @Published private(set) var model: MailboxReaderModel?
-    @Published private(set) var overviewModel: AccountOverviewModel?
-    @Published var subView: MailboxSubView = .messages
 
     private var activeAccountID: UUID?
     private var activeFolder: String?
@@ -1414,44 +1618,24 @@ final class ActiveMailboxCoordinator: ObservableObject {
             consumeOpenRequest(appState: appState, model: existing)
             return
         }
-        let accountChanged = activeAccountID != accountID
         model?.stop()
         activeAccountID = accountID
         activeFolder = folder
-        subView = .messages
-        if accountChanged {
-            overviewModel = nil
-        }
         let fresh = MailboxReaderModel(accountID: accountID, folder: folder, tag: nil)
         model = fresh
         fresh.start(appState: appState)
         consumeOpenRequest(appState: appState, model: fresh)
     }
 
-    func toggleOverview(for account: MailAccount, appState: AppState) {
-        if subView == .overview {
-            subView = .messages
-        } else {
-            if overviewModel?.account.id != account.id {
-                let fresh = AccountOverviewModel(account: account)
-                fresh.start(appState: appState)
-                overviewModel = fresh
-            }
-            subView = .overview
-        }
-    }
-
     func deactivate() {
         model?.stop()
         model = nil
-        overviewModel = nil
         activeAccountID = nil
         activeFolder = nil
     }
 
     func cacheDidChange() {
         model?.cacheDidChange()
-        overviewModel?.cacheDidChange()
     }
 
     func consumeOpenRequest(appState: AppState, model target: MailboxReaderModel? = nil) {
@@ -1460,18 +1644,15 @@ final class ActiveMailboxCoordinator: ObservableObject {
               request.folder == activeFolder,
               let reader = target ?? model else { return }
         appState.messageOpenRequest = nil
-        subView = .messages
         reader.openLinked(request)
     }
 }
 
-/// Panel 2 for an individual mailbox folder: centered filter bar, compact sync status, Sync/Overview/Settings pills,
-/// and either the folder message list or the in-place 3-panel Overview directory/drill-down.
+/// Panel 2 for an individual mailbox folder: filter bar, compact sync status + Sync button, and message list.
 struct MailboxFolderListColumn: View {
     @EnvironmentObject private var appState: AppState
     let account: MailAccount
     let folder: String
-    @ObservedObject var coordinator: ActiveMailboxCoordinator
     @ObservedObject var model: MailboxReaderModel
     @State private var showSyncPopover = false
 
@@ -1482,49 +1663,42 @@ struct MailboxFolderListColumn: View {
         let isSyncing = model.isRefreshing || status.kind == .syncing
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                if coordinator.subView == .overview, let ov = coordinator.overviewModel {
-                    OverviewSearchBarAdapter(model: ov)
-                } else {
-                    UnifiedPanelSearchBar(
-                        text: $model.filterQuery,
-                        placeholder: "Filter \(folderTitle)…"
-                    )
-                }
+                UnifiedPanelSearchBar(
+                    text: $model.filterQuery,
+                    placeholder: "Filter \(folderTitle)…"
+                )
 
-                // Row 1: Compact single-line sync status (no pill; click for full MailboxInfoCard popover)
-                Button {
-                    showSyncPopover.toggle()
-                } label: {
-                    HStack(spacing: 6) {
-                        MailboxStatusIndicator(status: status)
-                        if let badge = status.badge {
-                            Text(badge.title)
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(badge.prominent ? Color.accentColor : .secondary)
+                // Compact sync status bar with inline Sync action
+                HStack(spacing: 8) {
+                    Button {
+                        showSyncPopover.toggle()
+                    } label: {
+                        HStack(spacing: 6) {
+                            MailboxStatusIndicator(status: status)
+                            if let badge = status.badge {
+                                Text(badge.title)
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(badge.prominent ? Color.accentColor : .secondary)
+                            }
+                            Text(status.lines.joined(separator: " · "))
+                                .font(.caption)
+                                .foregroundStyle(status.kind == .error ? Color.red : .secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
-                        Text(status.lines.joined(separator: " · "))
-                            .font(.caption)
-                            .foregroundStyle(status.kind == .error ? Color.red : .secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer(minLength: 4)
-                        Image(systemName: "info.circle")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Mailbox sync & cache status")
-                .popover(isPresented: $showSyncPopover, arrowEdge: .bottom) {
-                    MailboxInfoCard(account: account)
-                        .environmentObject(appState)
-                        .padding(6)
-                        .frame(width: 260)
-                }
+                    .buttonStyle(.plain)
+                    .help("Mailbox sync & cache status")
+                    .popover(isPresented: $showSyncPopover, arrowEdge: .bottom) {
+                        MailboxInfoCard(account: account)
+                            .environmentObject(appState)
+                            .padding(6)
+                            .frame(width: 260)
+                    }
 
-                // Row 2: Uniform capsule pills (Sync + Overview + Mailbox Settings)
-                FlowLayout(spacing: 6) {
+                    Spacer(minLength: 4)
+
                     Button {
                         model.refresh()
                         Task { await appState.syncMailboxCacheNow(account: account) }
@@ -1544,37 +1718,14 @@ struct MailboxFolderListColumn: View {
                                 .lineLimit(1)
                         }
                         .foregroundStyle(isSyncing ? Color.accentColor : .primary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
                         .background(isSyncing ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.14), in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .disabled(isSyncing)
                     .keyboardShortcut("r", modifiers: .command)
                     .help("Sync this mailbox now")
-
-                    Button {
-                        coordinator.toggleOverview(for: account, appState: appState)
-                    } label: {
-                        PanelFilterChipLabel(
-                            title: "Overview",
-                            icon: "chart.bar.doc.horizontal",
-                            active: coordinator.subView == .overview
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .help("See all services and contacts this mailbox interacts with")
-
-                    Button {
-                        coordinator.subView = (coordinator.subView == .settings) ? .messages : .settings
-                    } label: {
-                        PanelFilterChipLabel(
-                            title: "Mailbox Settings",
-                            icon: "gearshape",
-                            active: coordinator.subView == .settings
-                        )
-                    }
-                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 12)
@@ -1584,88 +1735,40 @@ struct MailboxFolderListColumn: View {
 
             Divider()
 
-            if coordinator.subView == .overview, let ov = coordinator.overviewModel {
-                AccountOverviewListContent(model: ov)
-            } else {
-                HStack {
-                    let count = model.filteredRows.count
-                    Text("\(folderTitle) · \(count) \(count == 1 ? "conversation" : "conversations")")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer()
-                    if !model.filterQuery.isEmpty {
-                        Button("Clear") { model.filterQuery = "" }
-                            .font(.caption2)
-                            .buttonStyle(.link)
-                    }
+            HStack {
+                let count = model.filteredRows.count
+                Text("\(folderTitle) · \(count) \(count == 1 ? "conversation" : "conversations")")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                if !model.filterQuery.isEmpty {
+                    Button("Clear") { model.filterQuery = "" }
+                        .font(.caption2)
+                        .buttonStyle(.link)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-
-                Divider()
-
-                MessageListPane(
-                    model: model,
-                    isSelectionVisible: coordinator.subView == .messages,
-                    onSelect: {
-                        if coordinator.subView != .messages {
-                            coordinator.subView = .messages
-                        }
-                    }
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+
+            Divider()
+
+            MessageListPane(model: model)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 }
 
-/// Observes `AccountOverviewModel` directly so Panel 2's top search bar switches cleanly between
-/// directory filtering and contact-drilldown message filtering.
-private struct OverviewSearchBarAdapter: View {
-    @ObservedObject var model: AccountOverviewModel
-
-    var body: some View {
-        if let entry = model.selectedEntry {
-            UnifiedPanelSearchBar(
-                text: $model.drilldownQuery,
-                placeholder: "Filter \(entry.displayName)…"
-            )
-        } else {
-            UnifiedPanelSearchBar(
-                text: $model.searchText,
-                placeholder: "Filter services & contacts…"
-            )
-        }
-    }
-}
-
-/// Panel 3 for an individual mailbox folder: reading pane, 3-panel overview summary/reader, or mailbox settings.
+/// Panel 3 for an individual mailbox folder: standard reading pane with unified toolbar.
 struct MailboxReadingDetailColumn: View {
-    let account: MailAccount
-    @ObservedObject var coordinator: ActiveMailboxCoordinator
     @ObservedObject var model: MailboxReaderModel
 
     var body: some View {
-        switch coordinator.subView {
-        case .messages:
-            MessageReadingPane(model: model)
-                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-                .toolbar { ReaderToolbar(model: model) }
-                .modifier(ReaderAlerts(model: model))
-        case .overview:
-            if let ov = coordinator.overviewModel {
-                AccountOverviewDetailContent(account: account, model: ov)
-            } else {
-                Color.clear
-                    .toolbar { EmptyDetailToolbarAnchor() }
-            }
-        case .settings:
-            AccountDetailView(account: account)
-                .id("\(account.id)|settings")
-                .toolbar { EmptyDetailToolbarAnchor() }
-        }
+        MessageReadingPane(model: model)
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            .toolbar { ReaderToolbar(model: model) }
+            .modifier(ReaderAlerts(model: model))
     }
 }
 
@@ -1917,6 +2020,7 @@ struct MessageListPane: View {
     private var messageList: some View {
         // Menus are built with every row on every redraw, not when opened, so shared work happens once here.
         let destinations = model.moveDestinations()
+        let recentOrders = appState.recentCachedOrdersForPromotion(limit: 12)
         let visibleRows = model.filteredRows
         return List(selection: selection) {
                     ForEach(visibleRows) { row in
@@ -1932,7 +2036,7 @@ struct MessageListPane: View {
                         .listRowBackground(
                             model.freshIDs.contains(row.id) ? Color.accentColor.opacity(0.14) : Color.clear
                         )
-                        .contextMenu { ReaderRowMenu(model: model, message: row.latest, row: row, destinations: destinations, conversation: true) }
+                        .contextMenu { ReaderRowMenu(model: model, message: row.latest, row: row, destinations: destinations, recentOrders: recentOrders, conversation: true) }
                         if model.expandedKeys.contains(row.key) {
                             ForEach(model.children(of: row)) { child in
                                 ConversationChildRow(
@@ -1943,7 +2047,7 @@ struct MessageListPane: View {
                                 )
                                     .tag(Self.childTag(child.id) as String?)
                                     .id(Self.childTag(child.id))
-                                    .contextMenu { ReaderRowMenu(model: model, message: child, row: row, destinations: destinations, conversation: false) }
+                                    .contextMenu { ReaderRowMenu(model: model, message: child, row: row, destinations: destinations, recentOrders: recentOrders, conversation: false) }
                             }
                         }
                     }
@@ -2028,6 +2132,7 @@ struct ReaderRowMenu: View {
     let message: MailSummary
     let row: ConversationRow
     let destinations: [ReaderFolder]
+    var recentOrders: [OrderRecord] = []
     let conversation: Bool
 
     var body: some View {
@@ -2041,7 +2146,12 @@ struct ReaderRowMenu: View {
         Menu(conversation && row.count > 1 ? "Tag Conversation" : "Tag") {
             TagMenuItems(model: model, id: message.id, conversation: conversation)
         }
-        MarkAsOrderMenuItems(accountID: message.accountID, messageID: message.id)
+        MarkAsOrderMenuItems(
+            recentOrders: recentOrders,
+            onSelectOrder: { target in
+                model.markAsOrder(messageID: message.id, targetOrder: target)
+            }
+        )
         Divider()
         if model.canArchive {
             Button("Archive") { model.remove(id: message.id, .archive) }
@@ -2169,16 +2279,11 @@ struct MessageRow: View {
     }
 
     private var correspondent: String {
-        if showsRecipients {
-            let names = message.to.map { MailDisplayFormat.address($0).name }
-            return names.isEmpty ? "(no recipients)" : "To: " + names.joined(separator: ", ")
-        }
-        let name = MailDisplayFormat.address(message.from).name
-        return name.isEmpty ? "(unknown sender)" : name
+        showsRecipients ? row.displayRecipients : row.displayFrom
     }
 
     private var snippet: String {
-        MailDisplayFormat.preview(snippet: message.snippet, subject: message.subject)
+        row.displaySnippet
     }
 }
 
@@ -2591,21 +2696,28 @@ private struct MessageDetail: View {
         VStack(spacing: 0) {
             header
                 .padding(stacked ? 14 : 16)
-            if !allowRemote, let html = message.bodyHTML, MailBodyDocument.hasRemoteContent(html) {
+            if !allowRemote, let html = message.bodyHTML, MailBodyDocument.hasRemoteContent(html, messageID: message.id) {
                 remoteContentBanner
             }
             MessageTrackingBanner(message: message)
             Divider()
             if stacked {
                 let quoted = MailBodyDocument.hasQuotedHistory(message)
+                let hidingQuotes = !showsQuoted
                 MailHTMLView(
                     html: MailBodyDocument.html(
                         for: message,
                         allowRemoteContent: allowRemote,
-                        hidingQuotes: !showsQuoted,
+                        hidingQuotes: hidingQuotes,
                         hideScrollbars: hideScrollIndicators
                     ),
                     allowRemoteContent: allowRemote,
+                    contentKey: MailBodyDocument.cacheKey(
+                        for: message,
+                        allowRemoteContent: allowRemote,
+                        hidingQuotes: hidingQuotes,
+                        hideScrollbars: hideScrollIndicators
+                    ),
                     onContentHeight: { bodyHeight = max($0, 40) },
                     findQuery: activeFindQuery,
                     findMatchCase: findController.matchCase,
@@ -2627,6 +2739,11 @@ private struct MessageDetail: View {
                         hideScrollbars: hideScrollIndicators
                     ),
                     allowRemoteContent: allowRemote,
+                    contentKey: MailBodyDocument.cacheKey(
+                        for: message,
+                        allowRemoteContent: allowRemote,
+                        hideScrollbars: hideScrollIndicators
+                    ),
                     findQuery: activeFindQuery,
                     findMatchCase: findController.matchCase,
                     findStepToken: findController.stepToken,

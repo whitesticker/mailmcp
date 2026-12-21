@@ -105,6 +105,10 @@ final class TaggedMailModel: ObservableObject {
         for reader in readers { reader.cacheDidChange() }
     }
 
+    func recentPromotionOrders(limit: Int = 12) -> [OrderRecord] {
+        appState?.recentCachedOrdersForPromotion(limit: limit) ?? []
+    }
+
     var hasActiveFilters: Bool {
         selectedAccountID != nil || unreadOnly || starredOnly || !filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -350,6 +354,7 @@ private struct TaggedMessageList: View {
         } else {
             let showsAccount = model.readers.count > 1
             let destinations = Dictionary(uniqueKeysWithValues: model.readers.map { ($0.accountID, $0.moveDestinations()) })
+            let recentOrders = model.recentPromotionOrders(limit: 12)
             List(selection: Binding(get: { model.selection }, set: { model.select($0) })) {
                 ForEach(entries) { entry in
                     let reader = entry.reader
@@ -367,7 +372,7 @@ private struct TaggedMessageList: View {
                     .contextMenu {
                         ReaderRowMenu(
                             model: reader, message: entry.row.latest, row: entry.row,
-                            destinations: destinations[reader.accountID] ?? [], conversation: true
+                            destinations: destinations[reader.accountID] ?? [], recentOrders: recentOrders, conversation: true
                         )
                     }
                     if expanded {
@@ -382,7 +387,7 @@ private struct TaggedMessageList: View {
                                 .contextMenu {
                                     ReaderRowMenu(
                                         model: reader, message: child, row: entry.row,
-                                        destinations: destinations[reader.accountID] ?? [], conversation: false
+                                        destinations: destinations[reader.accountID] ?? [], recentOrders: recentOrders, conversation: false
                                     )
                                 }
                         }

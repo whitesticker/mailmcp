@@ -64,6 +64,8 @@ final class GlobalSearchModel: ObservableObject {
     private var countTask: Task<Void, Never>?
     private var moreTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var cacheDebounceTask: Task<Void, Never>?
+    private var tagsTask: Task<Void, Never>?
     private var hasStarted = false
     private let cancelToken = SearchCancelBox()
     private static let searchQueue = DispatchQueue(label: "com.mailmcp.global-search", qos: .userInitiated, attributes: .concurrent)
@@ -114,17 +116,33 @@ final class GlobalSearchModel: ObservableObject {
         countTask?.cancel()
         moreTask?.cancel()
         toastTask?.cancel()
+        cacheDebounceTask?.cancel()
+        tagsTask?.cancel()
         for host in readerHosts.values { host.stop() }
     }
 
     func cacheDidChange() {
-        refreshTags()
-        for host in readerHosts.values { host.cacheDidChange() }
-        runSearch(debounced: false, preserveSelection: true)
+        cacheDebounceTask?.cancel()
+        cacheDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled, let self else { return }
+            self.refreshTags()
+            for host in self.readerHosts.values { host.cacheDidChange() }
+            self.runSearch(debounced: false, preserveSelection: true)
+        }
     }
 
     func refreshTags() {
-        allTags = MailboxCacheStore.shared.tagList().filter { $0.messages + $0.conversations > 0 }
+        tagsTask?.cancel()
+        tagsTask = Task { [weak self] in
+            let loaded = await Self.runBackgroundRead {
+                MailboxCacheStore.shared.tagList().filter { $0.messages + $0.conversations > 0 }
+            }
+            guard !Task.isCancelled, let self else { return }
+            if loaded != self.allTags {
+                self.allTags = loaded
+            }
+        }
     }
 
     func tagColor(_ name: String) -> TagColor? {
@@ -306,7 +324,12 @@ final class GlobalSearchModel: ObservableObject {
         host.onMutation = { [weak self] mutation in
             self?.handleReaderMutation(mutation)
         }
-        readerObservers[accountID] = host.objectWillChange.sink { [weak self] _ in
+        readerObservers[accountID] = Publishers.Merge(
+            host.$actionError.map { _ in () },
+            host.$newTagRequest.map { _ in () }
+        )
+        .dropFirst(2)
+        .sink { [weak self] _ in
             self?.objectWillChange.send()
         }
         readerHosts[accountID] = host
@@ -336,10 +359,20 @@ final class GlobalSearchModel: ObservableObject {
             }
         case .tagsChanged:
             refreshTags()
-            // Re-attach tags for current hits cleanly.
-            let updated = MailboxCacheStore.shared.attachTags(hits.map(\.summary))
-            for i in hits.indices where i < updated.count {
-                hits[i].summary.tags = updated[i].tags
+            let currentSummaries = hits.map(\.summary)
+            Task { [weak self] in
+                let updated = await Self.runBackgroundRead {
+                    MailboxCacheStore.shared.attachTags(currentSummaries)
+                }
+                guard let self else { return }
+                let tagsByKey = Dictionary(
+                    uniqueKeysWithValues: updated.map { ("\($0.accountID.uuidString)|\($0.id)", $0.tags) }
+                )
+                for i in self.hits.indices {
+                    if let freshTags = tagsByKey[self.hits[i].id], self.hits[i].summary.tags != freshTags {
+                        self.hits[i].summary.tags = freshTags
+                    }
+                }
             }
         }
     }
@@ -2239,11 +2272,10 @@ private struct SearchHitRow: View {
     }
 
     private var senderName: String {
-        let name = MailDisplayFormat.address(message.from).name
-        return name.isEmpty ? "(unknown sender)" : name
+        hit.displaySender
     }
 
     private var snippet: String {
-        MailDisplayFormat.preview(snippet: message.snippet, subject: message.subject)
+        hit.displaySnippet
     }
 }

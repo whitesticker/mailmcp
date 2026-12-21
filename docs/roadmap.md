@@ -1,5 +1,14 @@
 # Roadmap
 
+## Mail Rules Engine
+
+Gmail-style filter & rule engine to automatically organize incoming or existing mail matching user-defined criteria (per-account or global).
+
+- [ ] **Filter conditions:** reuse the existing search query grammar (`from:`, `to:`, `subject:`, keywords/phrases, `has:attachment`, `filename:`, `larger:`, account/folder scope, and exclusions) with live match preview before saving.
+- [ ] **Automated actions:** apply local tags (message or conversation), move to a folder, archive, mark as read, star, or move to trash — respecting server-side safety/sync rules and avoiding duplicate execution on already-processed messages.
+- [ ] **Execution & backfill:** run automatically on newly synced messages, plus an on-demand "Run on existing mail" pass with dry-run preview and activity log.
+- [ ] **Sync & management UI:** enable/disable, reorder, edit, and sync rules encrypted across devices via vault state sync.
+
 ## MCP Token Efficiency
 
 Investigate ways to reduce token consumption for invoking agents by making MCP tool return payloads more compact and selective without losing needed context.
