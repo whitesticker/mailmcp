@@ -38,6 +38,7 @@
 		2F7880FB4236D54568D5F204 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A6B7D6EFD88A2BBA396AF82 /* ContentView.swift */; };
 		2F91E1A52FF0EC733B75C880 /* MailHTMLView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E31A7E2229FED5875CD4CA26 /* MailHTMLView.swift */; };
 		305EEADD50C4F93D99CD3DB4 /* MailboxCacheStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A9CECC9713309E0D75155F6 /* MailboxCacheStore.swift */; };
+		34BE83DFE943B01B56E6B721 /* MCPResponseFormatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D79C65B7B02E7467B8012927 /* MCPResponseFormatter.swift */; };
 		35031F583B589A78AA227531 /* GmailProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDA8EF6E29FDF525BF0C07DC /* GmailProvider.swift */; };
 		359F8472D4AD26C35B1EC711 /* MCPClientInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05BBA7E6FAFCFB00A6E8F82B /* MCPClientInstaller.swift */; };
 		3600E730CE7AAB0FAAF997AB /* SwiftMail in Frameworks */ = {isa = PBXBuildFile; productRef = F4A1A79DB8A1281F569B48B7 /* SwiftMail */; };
@@ -65,6 +66,7 @@
 		54B368C5286EC54F3E601C37 /* CursorInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A7017B4A2E2F2F4D754478B /* CursorInstaller.swift */; };
 		55B33FD12AD816DE848F602F /* AccountDirectoryEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96FD092252E833FAEFF3A7C4 /* AccountDirectoryEngine.swift */; };
 		565E4FD5F3FE948A49E6DCE1 /* RFC822.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6192651BB9621E1CFAF96C00 /* RFC822.swift */; };
+		5706E9DE354E3C5F3513A293 /* MCPHTMLContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A81582D0D57620ABB5468CAC /* MCPHTMLContent.swift */; };
 		59236A0A41960F1B8406530C /* MailText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CD2C54C1AC901EFE8267D1D /* MailText.swift */; };
 		5E64354F316AED61A9E4B382 /* MailTags.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B95B7FB9AD212473B242DA /* MailTags.swift */; };
 		60ECD9A63E98C79AD10727E1 /* OrderIntelligence.swift in Sources */ = {isa = PBXBuildFile; fileRef = F702CFC96C832B2DC5B15DD3 /* OrderIntelligence.swift */; };
@@ -127,6 +129,7 @@
 		CEB597ABB48C180186522889 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E995A0B2FDE4B2E2C8EAE63 /* AppState.swift */; };
 		CED3D4873729CEF475635E1F /* MessageLocator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C28AA9E56F3870F8B7ABBC5 /* MessageLocator.swift */; };
 		D1D7F0E51BFDCE2D06614230 /* MailMCPTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFF9B3F8239B44DC92234C4C /* MailMCPTools.swift */; };
+		D70D15671CCAC4D1C027893D /* MCPResponseFormatterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27B720AF499B1E62F0FF6B7F /* MCPResponseFormatterTests.swift */; };
 		D7BF7C0D5468E23C5A7A3FB7 /* ToolHistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDDEA58E481D7B96F1B94FCB /* ToolHistoryView.swift */; };
 		D8E94333A67103CC3FF6D1E7 /* MailText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CD2C54C1AC901EFE8267D1D /* MailText.swift */; };
 		DAC875AE1B9A425942F1B80C /* VaultMerge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A3F06F59A6535868BB58220 /* VaultMerge.swift */; };
@@ -142,6 +145,7 @@
 		E73A184E7A1A9E3B0CA11B68 /* MCPCLI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7284ADE081EDFD9FAD5E7A5B /* MCPCLI.swift */; };
 		E763EE384E32C649AEF7C677 /* VaultFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = D22394015555AFDFAF6287AF /* VaultFile.swift */; };
 		E7AAA77001756E68F641FEFD /* SnoozeStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85421CFF4AEA3C549127418C /* SnoozeStore.swift */; };
+		E7CA65C7E243701788B6A063 /* MCPHTMLContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A81582D0D57620ABB5468CAC /* MCPHTMLContent.swift */; };
 		E7FBB0C2DA2F04974D465906 /* MailQuery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52D628B0D0BDA2572E58946D /* MailQuery.swift */; };
 		E8BF54F118776C842AEBD9E8 /* MailboxScope.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B043A8FEE974E959DD65BBD /* MailboxScope.swift */; };
 		EE03BD642FB56C9E64E962DF /* SnoozeStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85421CFF4AEA3C549127418C /* SnoozeStore.swift */; };
@@ -152,6 +156,7 @@
 		F507DADEB462F075FAFA7693 /* MCPActivityStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42974B291F4C36881BDAB7BC /* MCPActivityStore.swift */; };
 		F5205E5DFE70AD659DAD6FE6 /* SyncSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 247E717DB1C0C619F611BAAF /* SyncSettingsView.swift */; };
 		F671480014F450BE29E020EB /* AccountOverviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2552C43E03B8860FF96D10B /* AccountOverviewView.swift */; };
+		F6A48081DAB0E1A64E61A02E /* MCPResponseFormatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D79C65B7B02E7467B8012927 /* MCPResponseFormatter.swift */; };
 		F7643DB0C0F55BF3879051EA /* GmailProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDA8EF6E29FDF525BF0C07DC /* GmailProvider.swift */; };
 		FADE2DA7AD88EBF492CA7AD7 /* MailSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72C4818DBD7059E6D7EA7056 /* MailSearch.swift */; };
 		FB955CD2F464542106E481B9 /* AccountDirectoryEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96FD092252E833FAEFF3A7C4 /* AccountDirectoryEngine.swift */; };
@@ -186,6 +191,7 @@
 		1AAB61A505A53B4E2A51F164 /* VaultTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultTests.swift; sourceTree = "<group>"; };
 		247E717DB1C0C619F611BAAF /* SyncSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncSettingsView.swift; sourceTree = "<group>"; };
 		26FC65F8A79B9D0991F7E5CA /* KeychainWrap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainWrap.swift; sourceTree = "<group>"; };
+		27B720AF499B1E62F0FF6B7F /* MCPResponseFormatterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPResponseFormatterTests.swift; sourceTree = "<group>"; };
 		2A3F06F59A6535868BB58220 /* VaultMerge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultMerge.swift; sourceTree = "<group>"; };
 		2B7702C6200708276D2901FF /* mailmcp-mcp */ = {isa = PBXFileReference; includeInIndex = 0; path = "mailmcp-mcp"; sourceTree = BUILT_PRODUCTS_DIR; };
 		2EE5A62310F8B2DEC0A0637B /* VaultStateSyncTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultStateSyncTests.swift; sourceTree = "<group>"; };
@@ -244,6 +250,7 @@
 		9CC5CDFC8CA8F5A1F7CDD5C6 /* MailThreadTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailThreadTests.swift; sourceTree = "<group>"; };
 		A2552C43E03B8860FF96D10B /* AccountOverviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountOverviewView.swift; sourceTree = "<group>"; };
 		A38B3E75FEF5BD190400DF0F /* MailProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailProvider.swift; sourceTree = "<group>"; };
+		A81582D0D57620ABB5468CAC /* MCPHTMLContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPHTMLContent.swift; sourceTree = "<group>"; };
 		A9E651308ABE2FBB2BCD84DF /* MailDeadline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailDeadline.swift; sourceTree = "<group>"; };
 		AEF814428EA59499CFD983E7 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		B31A8DAD6B31251B5F29A203 /* MailTextTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailTextTests.swift; sourceTree = "<group>"; };
@@ -258,6 +265,7 @@
 		D367E0A45B72352A6A07983A /* EML.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EML.swift; sourceTree = "<group>"; };
 		D4F496757F45C4DEC6799052 /* OAuthClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OAuthClient.swift; sourceTree = "<group>"; };
 		D741A19E7664D16B1815008F /* AccountDirectoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountDirectoryTests.swift; sourceTree = "<group>"; };
+		D79C65B7B02E7467B8012927 /* MCPResponseFormatter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPResponseFormatter.swift; sourceTree = "<group>"; };
 		D9B0E25B8BB6B1EBF751EAAE /* PanelSearchBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelSearchBar.swift; sourceTree = "<group>"; };
 		D9B95B7FB9AD212473B242DA /* MailTags.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailTags.swift; sourceTree = "<group>"; };
 		DFF9B3F8239B44DC92234C4C /* MailMCPTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailMCPTools.swift; sourceTree = "<group>"; };
@@ -478,6 +486,7 @@
 				B31A8DAD6B31251B5F29A203 /* MailTextTests.swift */,
 				9CC5CDFC8CA8F5A1F7CDD5C6 /* MailThreadTests.swift */,
 				72DA75E62C3B3C6F76545A63 /* MCPActivityStoreTests.swift */,
+				27B720AF499B1E62F0FF6B7F /* MCPResponseFormatterTests.swift */,
 				7F6DCE26EE1546532D015BBF /* MessageLinkTests.swift */,
 				640D78CEEA35F73AC332E923 /* MessageMetaAndAttachmentTests.swift */,
 				833BCAF1620D140ED1F96CA6 /* OrderTrackingTests.swift */,
@@ -515,6 +524,8 @@
 				42974B291F4C36881BDAB7BC /* MCPActivityStore.swift */,
 				5E49BF94D5977E87B0CAC8A6 /* MCPCallLog.swift */,
 				7284ADE081EDFD9FAD5E7A5B /* MCPCLI.swift */,
+				A81582D0D57620ABB5468CAC /* MCPHTMLContent.swift */,
+				D79C65B7B02E7467B8012927 /* MCPResponseFormatter.swift */,
 				C1F5ED52C7CFBFDA0102B974 /* MCPStdioServer.swift */,
 				53060A0311A1A60896048E08 /* MCPToolCatalog.swift */,
 			);
@@ -701,6 +712,8 @@
 				2E24FAB4A81D637F040E7C8C /* MCPCLI.swift in Sources */,
 				8FD9FDB8DECF468E5E77AAFD /* MCPCallLog.swift in Sources */,
 				A9A51EB7C62BDD2438FF6131 /* MCPClientInstaller.swift in Sources */,
+				E7CA65C7E243701788B6A063 /* MCPHTMLContent.swift in Sources */,
+				34BE83DFE943B01B56E6B721 /* MCPResponseFormatter.swift in Sources */,
 				21EDFCCB8032CFF5C3904064 /* MCPStdioServer.swift in Sources */,
 				198704516EAA85800AC051B8 /* MCPToolCatalog.swift in Sources */,
 				E0228945C55303FEB672A624 /* MailDeadline.swift in Sources */,
@@ -743,6 +756,7 @@
 				67AD452573ECF185B1DBA178 /* GlobalSearchTests.swift in Sources */,
 				DADFFCAF50B47ABBFFA22D0E /* IMAPFetchTests.swift in Sources */,
 				9AA68CF54F2AA9FC06A52E5A /* MCPActivityStoreTests.swift in Sources */,
+				D70D15671CCAC4D1C027893D /* MCPResponseFormatterTests.swift in Sources */,
 				F1ACEC5ECE6FC3FBB3257DA0 /* MailQueryTests.swift in Sources */,
 				A3FCD77E9FF200EA1E9960B9 /* MailSearchTests.swift in Sources */,
 				4B3776A2BDC30662AEADEB19 /* MailTextTests.swift in Sources */,
@@ -790,6 +804,8 @@
 				E73A184E7A1A9E3B0CA11B68 /* MCPCLI.swift in Sources */,
 				9E31FC05A37EB34EA684E4AF /* MCPCallLog.swift in Sources */,
 				359F8472D4AD26C35B1EC711 /* MCPClientInstaller.swift in Sources */,
+				5706E9DE354E3C5F3513A293 /* MCPHTMLContent.swift in Sources */,
+				F6A48081DAB0E1A64E61A02E /* MCPResponseFormatter.swift in Sources */,
 				4FFA866E988C734A5D65EF23 /* MCPStdioServer.swift in Sources */,
 				F08CBDE33C7135C42DAD948C /* MCPToolCatalog.swift in Sources */,
 				3D71B66AAE840852D2837B1F /* MailDeadline.swift in Sources */,
@@ -985,13 +1001,13 @@
 				CODE_SIGN_ENTITLEMENTS = MailMCP/MailMCP.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 15;
+				CURRENT_PROJECT_VERSION = 16;
 				ENABLE_HARDENED_RUNTIME = NO;
 				INFOPLIST_FILE = MailMCP/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.12.0;
+				MARKETING_VERSION = 1.13.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.mailmcp.app;
 				PRODUCT_NAME = MailMCP;
 				SDKROOT = macosx;
@@ -1007,13 +1023,13 @@
 				CODE_SIGN_ENTITLEMENTS = MailMCP/MailMCP.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 15;
+				CURRENT_PROJECT_VERSION = 16;
 				ENABLE_HARDENED_RUNTIME = NO;
 				INFOPLIST_FILE = MailMCP/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.12.0;
+				MARKETING_VERSION = 1.13.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.mailmcp.app;
 				PRODUCT_NAME = MailMCP;
 				SDKROOT = macosx;

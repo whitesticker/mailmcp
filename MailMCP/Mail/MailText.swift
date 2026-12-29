@@ -253,10 +253,19 @@ enum MailQuote {
 
     /// The new part of a plain-text body, or nil when no quoted history was recognized.
     static func reply(inPlainText text: String) -> String? {
+        split(plainText: text)?.reply
+    }
+
+    /// Splits a plain-text body into `(reply, quoted)` when a recognized quote boundary is found
+    /// with non-empty new text above it.
+    static func split(plainText text: String) -> (reply: String, quoted: String)? {
         let lines = text.components(separatedBy: "\n")
         guard let start = plainQuoteStart(lines) else { return nil }
         let reply = lines[..<start].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return reply.isEmpty ? nil : reply
+        guard !reply.isEmpty else { return nil }
+        let quoted = lines[start...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !quoted.isEmpty else { return nil }
+        return (reply, quoted)
     }
 
     private static func htmlQuoteStart(_ html: String) -> String.Index? {
@@ -309,6 +318,9 @@ enum MailQuote {
             if line.hasPrefix("On "), line.hasSuffix("wrote:") || (index + 1 < trimmed.count && trimmed[index + 1].hasSuffix("wrote:")) {
                 return index
             }
+            if line.hasPrefix("在"), isChineseQuoteSuffix(line) || (index + 1 < trimmed.count && isChineseQuoteSuffix(trimmed[index + 1])) {
+                return index
+            }
             if line.range(of: #"^From\s*:"#, options: [.regularExpression, .caseInsensitive]) != nil,
                !trimmed[max(0, index - 3)..<index].contains(where: { $0.localizedCaseInsensitiveContains("forwarded message") }) {
                 let next = trimmed[(index + 1)..<min(index + 5, trimmed.count)]
@@ -322,6 +334,10 @@ enum MailQuote {
             }
         }
         return nil
+    }
+
+    private static func isChineseQuoteSuffix(_ line: String) -> Bool {
+        line.hasSuffix("写道：") || line.hasSuffix("写道:") || line.hasSuffix("寫道：") || line.hasSuffix("寫道:")
     }
 
     private static func regex(_ pattern: String) -> NSRegularExpression {

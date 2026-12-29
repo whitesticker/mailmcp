@@ -64,6 +64,7 @@ struct LocalFolderCoverage: Codable, Sendable {
 
 struct LocalAccountReport: Codable, Sendable {
     var account: String
+    var accountID: String? = nil
     /// ok, no_matches, not_synced, or folder_not_found.
     var status: String
     var total: Int
@@ -445,6 +446,7 @@ enum LocalMailSearch {
         let incomplete = folders.filter { !$0.complete || $0.error != nil }
         return LocalAccountReport(
             account: account.email,
+            accountID: account.id.uuidString,
             status: status,
             total: total,
             complete: !searched.isEmpty && searched.allSatisfy(\.complete),

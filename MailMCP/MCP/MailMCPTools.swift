@@ -12,51 +12,54 @@ enum MailMCPTools {
     private static let catalog: [[String: Any]] = [
         tool(
             "list_accounts",
-            "List mailboxes in the active vault, or all unlocked vaults if that setting is on. Each row includes vault_id and vault_name.",
+            "List mailboxes in the active vault (or all unlocked vaults if enabled) with vault metadata.",
             [:]
         ),
         tool(
             "search_messages",
-            "Search the local copy of mail across accounts, including Spam/Junk and Trash/Deleted Items (mailbox=everywhere, the default). query takes Gmail search syntax, e.g. `from:amazon has:attachment newer_than:30d`, `\"order confirmation\" -in:trash`, `tag:receipts is:unread` (full operator list under query). Never contacts a mail server, so results are as current as each account's last sync: every entry in accounts has freshness.syncedAt (when its last complete sync finished), freshness.syncState, and complete (whether the searched folders are completely stored). If that is too old for the question, call sync_accounts, then search again. Newest first, one entry per message, limit per page (default 20, max 100); total is how many match, and nextCursor fetches the next page. status is ok, partial (matches, but some folders aren't completely stored yet), incomplete (no matches, and some folders aren't completely stored yet), or no_matches. Does not mark messages read. " + linkHint,
+            "Search local mail across accounts (default mailbox=everywhere, incl. Spam/Trash). Never contacts a server; omitted account flags default to complete=true, syncState=idle, bodiesSearchable=true. Fresh complete 0-match accounts fold into otherAccounts (stale/incomplete/syncing accounts stay expanded); pass fresh_since or include_all_accounts=true to control folding. status: ok, partial, incomplete, no_matches. Does not mark read. Messages include mailmcp:// link.",
             [
-                "account_id": stringProp("Account UUID or email. Repeat as comma-separated values, or omit to search every connected account."),
-                "account_ids": arrayProp("Optional list of account UUIDs or emails. Combined with account_id."),
-                "query": stringProp("Gmail search syntax, answered from the local copy. Words must all match; put alternatives in one group to match any of them, e.g. `(flight trip itinerary) Tokyo` or `invoice OR receipt`; parentheses and braces always mean any-of, also after an operator: `from:(alice bob)`. \"quoted phrase\" matches words in order; - negates a word, phrase, operator or group (`-from:noreply -in:trash`). Matching is by exact word, not meaning, so list synonyms yourself; Chinese, Japanese and Korean words match as character sequences. Operators: from:, to: (also Cc/Bcc), cc:, bcc:, subject: (from:me / to:me mean the account itself); in:inbox / in:spam / in:trash / in:anywhere or a folder name (top-level in: picks the folders searched); label:name (a Gmail label or folder; spaces and slashes may be written as hyphens); is:unread, is:read, is:starred; has:attachment, filename:pdf, has:userlabels, has:nouserlabels; larger:5M, smaller:100K, size:; tag:name (local MailMCP tags, nested ones included; see list_tags); after:/before:/older:/newer: YYYY/MM/DD or YYYY-MM-DD; older_than:/newer_than: 3d, 2w, 6m, 1y; rfc822msgid:. Other Gmail operators (category:, list:, deliveredto:, is:important, AROUND) return an error naming the operator. has:attachment and filename: see only messages whose content is stored (freshness.bodiesSearchable)."),
-                "mailbox": stringProp("Canonical folder: everywhere (default), spam, trash, inbox, all, or a folder name. Comma-separated lists are allowed."),
-                "after": stringProp("Optional inclusive start date (YYYY-MM-DD or ISO-8601)."),
-                "before": stringProp("Optional exclusive end date (YYYY-MM-DD or ISO-8601)."),
-                "limit": numberProp("Messages per page (default 20, max 100)."),
-                "cursor": stringProp("nextCursor from the previous page of the same search.")
+                "account_id": stringProp("Account UUID or email (comma-separated allowed; omit for all)."),
+                "account_ids": arrayProp("Optional list of account UUIDs/emails, merged with account_id."),
+                "query": stringProp("Gmail syntax (local exact-word match; CJK matches char sequences; list synonyms yourself). Space=AND, ()/{}/OR=any-of (also after ops: from:(a b)), \"phrase\", -negate. Ops: from:, to: (incl. Cc/Bcc), cc:, bcc:, subject: (me=account); in:inbox|spam|trash|anywhere|<folder>; label:<name> (spaces/slashes as -); is:unread|read|starred; has:attachment, filename:<ext>, has:userlabels|nouserlabels; larger:/smaller:/size: (e.g. 5M, 100K); tag:<name> (local tags, nested incl.); after:/before:/older:/newer: YYYY-MM-DD; older_than:/newer_than: 3d|2w|6m|1y; rfc822msgid:. Unsupported Gmail ops return an error. has:attachment/filename: require bodiesSearchable."),
+                "mailbox": stringProp("everywhere (default), inbox, spam, trash, all, or folder name(s) (comma-separated)."),
+                "after": stringProp("Inclusive start date (YYYY-MM-DD or ISO-8601)."),
+                "before": stringProp("Exclusive end date (YYYY-MM-DD or ISO-8601)."),
+                "limit": numberProp("Page size (default 20, max 100)."),
+                "cursor": stringProp("nextCursor from previous page."),
+                "fresh_since": stringProp("Optional freshness cutoff (ISO-8601 or relative like 24h, 7d); 0-match accounts synced before this stay expanded instead of folding (default 24h behind freshest account)."),
+                "include_all_accounts": boolProp("If true, list every searched account individually instead of folding fresh complete 0-match accounts into otherAccounts.")
             ]
         ),
         tool(
             "get_message",
-            "Fetch a single message body, headers, and attachment metadata. Pass message_id exactly as returned by search_messages so Spam/Trash IMAP mail can be opened. Does not mark the message read. " + linkHint,
+            "Fetch one message's readable body, headers, attachments, and mailmcp:// link. Pass message_id from search_messages verbatim. Does not mark read. Omits raw bodyHTML by default (sets hasHTML:true; preserves actionable HTML links inline or in links[], reporting linksOmitted if capped).",
             [
                 "account_id": stringProp("Account UUID or email."),
-                "message_id": stringProp("Location-aware id from search_messages, or a provider message id.")
+                "message_id": stringProp("Location-aware id from search_messages, or provider message id."),
+                "include_html": boolProp("If true, also include raw bodyHTML (default false).")
             ],
             required: ["message_id"]
         ),
         tool(
             "list_threads",
-            "List conversations with a matching message from the local copy, newest first. Never contacts a mail server; freshness.syncedAt says how current the copy is. Pass a thread id to get_thread to read the conversation. limit per page (default 20, max 100); total is how many conversations match, and nextCursor fetches the next page.",
+            "List local conversations newest first. Never contacts a server; check freshness.syncedAt. Pass thread id to get_thread.",
             [
                 "account_id": stringProp("Account UUID or email."),
-                "query": stringProp("Optional search, same syntax as search_messages."),
-                "mailbox": stringProp("Folder to look in: inbox (default), everywhere, spam, trash, all, or a folder name."),
-                "limit": numberProp("Conversations per page (default 20, max 100)."),
-                "cursor": stringProp("nextCursor from the previous page.")
+                "query": stringProp("Optional query (same syntax as search_messages)."),
+                "mailbox": stringProp("inbox (default), everywhere, spam, trash, all, or folder name."),
+                "limit": numberProp("Page size (default 20, max 100)."),
+                "cursor": stringProp("nextCursor from previous page.")
             ]
         ),
         tool(
             "modify_message",
-            "Archive, trash, mark read/unread, or add/remove a label. Requires drafts/organize safety mode.",
+            "Archive, trash, mark read/unread, star/unstar, or add/remove a label. Requires drafts/organize safety mode.",
             [
                 "account_id": stringProp("Account UUID or email."),
-                "message_id": stringProp("Location-aware id from search_messages, or a provider message id."),
+                "message_id": stringProp("Location-aware id from search_messages, or provider id."),
                 "action": enumProp("archive, trash, markRead, markUnread, star, unstar, addLabel, removeLabel"),
-                "label": stringProp("Label/category for addLabel or removeLabel.")
+                "label": stringProp("Label for addLabel/removeLabel.")
             ],
             required: ["message_id", "action"]
         ),
@@ -65,7 +68,7 @@ enum MailMCPTools {
             "Create a draft. Requires drafts safety mode.",
             [
                 "account_id": stringProp("Account UUID or email."),
-                "to": arrayProp("Recipient email addresses."),
+                "to": arrayProp("Recipient addresses."),
                 "cc": arrayProp("CC addresses."),
                 "bcc": arrayProp("BCC addresses."),
                 "subject": stringProp("Subject."),
@@ -75,10 +78,10 @@ enum MailMCPTools {
         ),
         tool(
             "send_message",
-            "Send a message. Requires send safety mode. If confirm-before-send is on, this queues a pending send for confirmation in the MailMCP app.",
+            "Send an email (requires send mode; queues pending send if confirm-before-send is on).",
             [
                 "account_id": stringProp("Account UUID or email."),
-                "to": arrayProp("Recipient email addresses."),
+                "to": arrayProp("Recipient addresses."),
                 "cc": arrayProp("CC addresses."),
                 "bcc": arrayProp("BCC addresses."),
                 "subject": stringProp("Subject."),
@@ -88,7 +91,7 @@ enum MailMCPTools {
         ),
         tool(
             "get_attachment",
-            "Download one attachment as base64. Use ids from get_message. Pass the same location-aware message_id so Spam/Trash attachments resolve.",
+            "Download one attachment as base64 using message_id and attachment_id from get_message.",
             [
                 "account_id": stringProp("Account UUID or email."),
                 "message_id": stringProp("Location-aware id from search_messages or get_message."),
@@ -98,59 +101,59 @@ enum MailMCPTools {
         ),
         tool(
             "list_pending_sends",
-            "List outbound messages waiting for in-app confirmation.",
+            "List outbound messages awaiting in-app confirmation.",
             [:]
         ),
         tool(
             "list_folders",
-            "List folders from the local copy, with message and unread counts as of the last sync. Never contacts a mail server; use probe_accounts for a live connection check.",
+            "List local folders with counts as of last sync (omitted selectable defaults to true; never contacts server; use probe_accounts for live check).",
             [
-                "account_id": stringProp("Account UUID or email. Optional if only one account exists.")
+                "account_id": stringProp("Account UUID or email (optional if single account).")
             ]
         ),
         tool(
             "probe_accounts",
-            "Fast connection diagnostics: ping each selected account and resolve inbox, spam, and trash names. Does not STATUS every folder.",
+            "Live connection check: ping accounts and resolve inbox/spam/trash names.",
             [
-                "account_id": stringProp("Optional account UUID or email. Omit to probe every connected account."),
-                "account_ids": arrayProp("Optional list of account UUIDs or emails."),
+                "account_id": stringProp("Account UUID/email (omit for all)."),
+                "account_ids": arrayProp("Optional list of account UUIDs/emails."),
                 "timeout_seconds": numberProp("Per-account deadline (default 8).")
             ]
         ),
         tool(
             "sync_accounts",
-            "Sync accounts with their mail servers now so later reads see new mail. Omit account_id for every account. Returns right away with what happened to each account (queued, already_syncing, already_queued) and its freshness. With wait_seconds (max 120) it waits up to that long for the syncs to finish, then reports updated freshness. A sync keeps running in MailMCP after the call returns; later results show it in freshness.syncedAt and syncState. Downloads mail; changes nothing on the server.",
+            "Trigger mailbox sync so later reads see new mail (omit account_id for all). Downloads mail; changes nothing on server.",
             [
-                "account_id": stringProp("Account UUID or email. Repeat as comma-separated values, or omit for every connected account."),
-                "account_ids": arrayProp("Optional list of account UUIDs or emails. Combined with account_id."),
-                "wait_seconds": numberProp("Wait up to this many seconds for the syncs to finish (default 0, max 120).")
+                "account_id": stringProp("Account UUID/email (comma-separated; omit for all)."),
+                "account_ids": arrayProp("Optional list of account UUIDs/emails."),
+                "wait_seconds": numberProp("Wait up to N seconds for completion (default 0, max 120).")
             ]
         ),
         tool(
             "tag_messages",
-            "Add or remove local MailMCP tags. Tags are kept on this Mac only: no server or person sees them, and they don't change the mail. Target messages by message_ids (each message, every folder copy), thread_ids (the whole conversation, including replies that arrive later), or query (every local match of a search_messages query, up to 5000; an empty query is refused). Names are case-insensitive; use / to nest (tag:work also finds work/acme). Removing a tag from a message also removes it from its conversation. Find tagged mail with search_messages query tag:name or -tag:name; results carry each message's tags. list_tags shows existing tags; reuse their names rather than inventing near-duplicates.",
+            "Add/remove local MailMCP tags (Mac-only; never touches server). Target by message_ids, thread_ids (whole conversation + future replies), or query (up to 5000 local matches; empty refused). Case-insensitive; / nests (tag:work matches work/acme). Check list_tags first to reuse names.",
             [
-                "account_id": stringProp("Account UUID or email. Required with message_ids or thread_ids. With query, comma-separated values or omitted for every account."),
-                "account_ids": arrayProp("Optional list of account UUIDs or emails for query. Combined with account_id."),
+                "account_id": stringProp("Account UUID/email (required for message_ids/thread_ids; optional/comma-separated for query)."),
+                "account_ids": arrayProp("Optional account UUIDs/emails for query."),
                 "message_ids": arrayProp("Message ids from search_messages or get_thread."),
-                "thread_ids": arrayProp("Conversation ids from list_threads (or any message id in the conversation)."),
-                "query": stringProp("Tag every match of this search_messages query instead of listing ids, e.g. `from:billing@example.com has:attachment`."),
-                "mailbox": stringProp("Folders the query searches: everywhere (default), inbox, spam, trash, all, or a folder name."),
-                "add": arrayProp("Tag names to add, e.g. [\"receipts\", \"travel/2026\"]. New names create the tag."),
+                "thread_ids": arrayProp("Thread ids from list_threads (or any message id in thread)."),
+                "query": stringProp("Tag all local matches of this search_messages query."),
+                "mailbox": stringProp("Query folder scope: everywhere (default), inbox, spam, trash, all, or folder name."),
+                "add": arrayProp("Tag names to add, e.g. [\"receipts\", \"travel/2026\"]."),
                 "remove": arrayProp("Tag names to remove."),
-                "color": stringProp("Optional color for the tags in add: red, orange, yellow, green, mint, teal, blue, indigo, purple, pink, brown, gray, or none.")
+                "color": stringProp("Optional color for added tags: red, orange, yellow, green, mint, teal, blue, indigo, purple, pink, brown, gray, none.")
             ]
         ),
         tool(
             "list_tags",
-            "List local MailMCP tags with how many stored messages and conversations carry each. Search with tag:name in search_messages.",
+            "List local MailMCP tags with stored message and conversation counts. Search via tag:name.",
             [
-                "account_id": stringProp("Optional account UUID or email to count for; omit to count across every account.")
+                "account_id": stringProp("Optional account UUID/email to scope counts.")
             ]
         ),
         tool(
             "confirm_send",
-            "Confirm a pending send after the user asked you to send it. Still requires send safety mode.",
+            "Confirm a pending send after explicit user approval (requires send mode).",
             [
                 "pending_id": stringProp("Pending send UUID from send_message or list_pending_sends.")
             ],
@@ -158,38 +161,40 @@ enum MailMCPTools {
         ),
         tool(
             "get_thread",
-            "Read a conversation from the local copy, oldest first. Returns the newest limit messages (default 20, max 100); when hasOlder is true, nextCursor returns the ones before them. Pass a thread id from list_threads or any message id in the conversation. A message stored as headers only is downloaded once to read its text, as get_message does. " + linkHint,
+            "Read a conversation oldest-first (returns newest limit messages; use nextCursor when hasOlder=true). Downloads header-only messages once. Omits raw HTML and verified-duplicate quoted blocks on follow-up messages by default (omitted subject inherits message 0).",
             [
                 "account_id": stringProp("Account UUID or email."),
-                "thread_id": stringProp("Thread id or message id."),
+                "thread_id": stringProp("Thread id or any message id in the thread."),
                 "limit": numberProp("Messages per page (default 20, max 100)."),
-                "cursor": stringProp("nextCursor from the previous page, for older messages.")
+                "cursor": stringProp("nextCursor for older messages."),
+                "include_html": boolProp("If true, include raw bodyHTML on messages (default false)."),
+                "include_quotes": boolProp("If true, keep repeated quoted reply blocks on follow-up messages (default false).")
             ],
             required: ["thread_id"]
         ),
         tool(
             "inbox_digest",
-            "Unread snapshot of the local Inbox: aging mail, top senders, and snoozed items, with freshness.syncedAt. Read only; never contacts a mail server. " + linkHint,
+            "Unread snapshot of local Inbox: needsReply, agingUnreadIDs (>7d subset of needsReply), topSenders, snoozed count, and freshness. Read-only.",
             [
                 "account_id": stringProp("Account UUID or email."),
-                "limit": numberProp("How many unread items to sample (default 20).")
+                "limit": numberProp("Max unread items to sample (default 20).")
             ]
         ),
         tool(
             "list_contacts",
-            "People you write to most, from the local copy of Sent mail.",
+            "Frequent recipients from local Sent mail.",
             [
                 "account_id": stringProp("Account UUID or email."),
-                "limit": numberProp("Maximum contacts (default 20).")
+                "limit": numberProp("Max contacts (default 20).")
             ]
         ),
         tool(
             "suggest_recipients",
-            "Filter frequent contacts (from the local copy of Sent mail) by a name or address fragment.",
+            "Filter frequent Sent contacts by name or address fragment.",
             [
                 "account_id": stringProp("Account UUID or email."),
                 "query": stringProp("Substring to match."),
-                "limit": numberProp("Maximum suggestions (default 8).")
+                "limit": numberProp("Max suggestions (default 8).")
             ]
         ),
         tool(
@@ -197,7 +202,7 @@ enum MailMCPTools {
             "List drafts in the mailbox. Does not send.",
             [
                 "account_id": stringProp("Account UUID or email."),
-                "limit": numberProp("Maximum drafts (default 20).")
+                "limit": numberProp("Max drafts (default 20).")
             ]
         ),
         tool(
@@ -206,7 +211,7 @@ enum MailMCPTools {
             [
                 "account_id": stringProp("Account UUID or email."),
                 "draft_id": stringProp("Draft id from list_drafts."),
-                "to": arrayProp("Recipient email addresses."),
+                "to": arrayProp("Recipient addresses."),
                 "cc": arrayProp("CC addresses."),
                 "bcc": arrayProp("BCC addresses."),
                 "subject": stringProp("Subject."),
@@ -225,11 +230,11 @@ enum MailMCPTools {
         ),
         tool(
             "file_message",
-            "Move a message to a folder and/or apply labels. Nobody else is notified.",
+            "Move a message to a folder and/or change labels. Nobody else is notified.",
             [
                 "account_id": stringProp("Account UUID or email."),
-                "message_id": stringProp("Location-aware id from search_messages, or a provider message id."),
-                "folder": stringProp("Destination folder name, e.g. Applied intuition."),
+                "message_id": stringProp("Location-aware id from search_messages, or provider id."),
+                "folder": stringProp("Destination folder name."),
                 "add_labels": arrayProp("Labels to add."),
                 "remove_labels": arrayProp("Labels to remove.")
             ],
@@ -237,53 +242,53 @@ enum MailMCPTools {
         ),
         tool(
             "file_search",
-            "Move or label every match for a search into a folder. Creates the folder if needed. Use mailbox=all for Gmail All Mail (COPY/label, does not leave All Mail). Gmail queries like has:nouserlabels work. Empty query is refused.",
+            "Move/label all matches for a search into a folder (creates folder if needed; mailbox=all copies/labels in Gmail All Mail). Empty query refused.",
             [
                 "account_id": stringProp("Account UUID or email."),
-                "query": stringProp("Required search. IMAP: from:, to:, subject:, in:all. Gmail: has:nouserlabels and other web operators."),
+                "query": stringProp("Required search query."),
                 "folder": stringProp("Destination folder, e.g. Receipts/Orders."),
-                "mailbox": stringProp("Optional source folder. spam, trash, everywhere, all, or a folder name. Default Inbox."),
-                "limit": numberProp("Optional max messages to file this call. Use 200 for unlabeled Inbox pulls.")
+                "mailbox": stringProp("Source folder (default INBOX): spam, trash, everywhere, all, or folder name."),
+                "limit": numberProp("Max messages to file this call.")
             ],
             required: ["query", "folder"]
         ),
         tool(
             "snooze_message",
-            "Hide a message from inbox_digest until a time. Local to this Mac; does not email anyone.",
+            "Hide a message from inbox_digest until a time (local only).",
             [
                 "account_id": stringProp("Account UUID or email."),
-                "message_id": stringProp("Location-aware id from search_messages, or a provider message id."),
-                "until": stringProp("ISO-8601 date or +3d / +12h / +1w. Default +1d.")
+                "message_id": stringProp("Location-aware id from search_messages, or provider id."),
+                "until": stringProp("ISO-8601 or +12h / +3d / +1w (default +1d).")
             ],
             required: ["message_id"]
         ),
         tool(
             "reply_message",
-            "Reply to a message. The original sender will receive mail. Requires send safety mode.",
+            "Reply to a message (requires send mode).",
             [
                 "account_id": stringProp("Account UUID or email."),
                 "message_id": stringProp("Message to reply to."),
-                "body": stringProp("Your reply text."),
+                "body": stringProp("Reply text."),
                 "reply_all": stringProp("true to include original To/Cc.")
             ],
             required: ["message_id", "body"]
         ),
         tool(
             "import_imap_file",
-            "One-time IMAP import from a local text file. Reads email/password pairs from disk; does not send the file anywhere. Skips addresses already in the vault.",
+            "Import IMAP email/app-password pairs from a local text file (skips existing addresses).",
             [
-                "path": stringProp("Absolute path to a local text file of email + app password pairs.")
+                "path": stringProp("Absolute path to local text file.")
             ],
             required: ["path"]
         ),
         tool(
             "forward_message",
-            "Forward a message to someone else. Requires send safety mode.",
+            "Forward a message (requires send mode).",
             [
                 "account_id": stringProp("Account UUID or email."),
                 "message_id": stringProp("Message to forward."),
                 "to": arrayProp("New recipients."),
-                "body": stringProp("Optional note above the forwarded mail.")
+                "body": stringProp("Optional note above forwarded mail.")
             ],
             required: ["message_id", "to"]
         )
@@ -337,18 +342,18 @@ enum MailMCPTools {
             let rows = await MainActor.run {
                 let state = AppState.shared
                 return state.accounts.map {
-                    [
-                        "id": $0.id.uuidString,
-                        "email": $0.email,
-                        "provider": $0.provider.rawValue,
-                        "display_name": $0.displayName,
-                        "last_error": $0.lastError ?? "",
-                        "vault_id": state.vaultID(for: $0)?.uuidString ?? "",
-                        "vault_name": state.vaultName(for: $0)
-                    ]
+                    MCPResponseFormatter.AccountInput(
+                        id: $0.id,
+                        email: $0.email,
+                        provider: $0.provider.rawValue,
+                        displayName: $0.displayName,
+                        lastError: $0.lastError,
+                        vaultID: state.vaultID(for: $0)?.uuidString ?? "",
+                        vaultName: state.vaultName(for: $0)
+                    )
                 }
             }
-            return try encode(rows)
+            return try MCPResponseFormatter.formatAccounts(rows)
 
         case "list_folders":
             let accountRef = string(arguments["account_id"])
@@ -357,21 +362,13 @@ enum MailMCPTools {
                 let account = try state.resolveAccount(idOrEmail: accountRef)
                 return (account, MailboxFreshness.memorySnapshot(account, state: state))
             }
-            let census = try await runMCPRead(gate: mcpFastReadGate) {
+            let (folders, freshness) = try await runMCPRead(gate: mcpFastReadGate) {
                 let folders = MailboxCacheStore.shared.cachedFolders(accountID: account.id)
                     .map { MailFolderCount(name: $0.name, messages: $0.messages, unseen: $0.unseen, selectable: $0.selectable, remoteID: $0.remoteID) }
                 let freshness = snapshot.withSyncedAt(accountID: account.id)
-                return FolderCensus(
-                    account: account.email,
-                    folderCount: folders.count,
-                    note: folders.isEmpty
-                        ? "No folders are stored for this account yet. Call sync_accounts, then list again."
-                        : "From the local copy; counts are as of each folder's last sync and can overlap (Gmail All Mail includes Inbox, Sent, etc.).",
-                    folders: folders,
-                    freshness: freshness
-                )
+                return (folders, freshness)
             }
-            return try encode(census)
+            return try MCPResponseFormatter.formatFolders(account: account.email, folders: folders, freshness: freshness)
 
         case "probe_accounts":
             return try await probeAccounts(arguments: arguments)
@@ -390,20 +387,17 @@ enum MailMCPTools {
             let account: MailAccount? = try await MainActor.run {
                 try accountRef.map { try AppState.shared.resolveAccount(idOrEmail: $0) }
             }
-            let listing = try await runMCPRead(gate: mcpFastReadGate) {
-                TagListing(
-                    account: account?.email,
-                    tags: MailboxCacheStore.shared.tagList(accountID: account?.id),
-                    note: "Counts are of stored messages and of whole conversations. Find tagged mail with search_messages query tag:name; nested tags (name/child) are included."
-                )
+            let tags = try await runMCPRead(gate: mcpFastReadGate) {
+                MailboxCacheStore.shared.tagList(accountID: account?.id)
             }
-            return try encode(listing)
+            return try MCPResponseFormatter.formatTags(account: account?.email, tags: tags)
 
         case "get_message":
             guard let id = string(arguments["message_id"]) else {
                 throw MailMCPError.invalidInput("message_id is required")
             }
             let accountRef = string(arguments["account_id"])
+            let includeHTML = bool(arguments["include_html"])
             let (account, mail, cacheActive) = try await MainActor.run {
                 let state = AppState.shared
                 let account = try state.resolveAccount(idOrEmail: accountRef)
@@ -415,7 +409,7 @@ enum MailMCPTools {
                 msg.tags = MailboxCacheStore.shared.tagsByMessage(accountID: account.id, ids: [msg.id])[msg.id]
                 return msg
             }) {
-                return try encodeLinked(cached)
+                return try MCPResponseFormatter.formatMessage(cached, includeHTML: includeHTML)
             }
             var message = try await MailboxCacheStore.$currentReadLane.withValue(.background) {
                 try await mail.getMessage(id: id)
@@ -424,7 +418,7 @@ enum MailMCPTools {
             message.tags = try await runMCPRead(gate: mcpFastReadGate) {
                 MailboxCacheStore.shared.tagsByMessage(accountID: account.id, ids: [messageID])[messageID]
             }
-            return try encodeLinked(message)
+            return try MCPResponseFormatter.formatMessage(message, includeHTML: includeHTML)
 
         case "list_threads":
             let accountRef = string(arguments["account_id"])
@@ -441,7 +435,7 @@ enum MailMCPTools {
                 let freshness = snapshot.withSyncedAt(accountID: account.id)
                 return try LocalMailSearch.threads(account: account, freshness: freshness, query: query, mailbox: mailbox, limit: limit, cursor: cursor)
             }
-            return try encode(result)
+            return try MCPResponseFormatter.formatThreads(result)
 
         case "modify_message":
             guard let id = string(arguments["message_id"]) else {
@@ -532,7 +526,7 @@ enum MailMCPTools {
                 let freshness = snapshot.withSyncedAt(accountID: account.id)
                 return LocalMailSearch.digest(account: account, limit: limit, snoozed: snoozedIDs, freshness: freshness)
             }
-            return try encodeLinked(digest)
+            return try MCPResponseFormatter.formatDigest(digest, accountID: account.id)
 
         case "list_contacts":
             let accountRef = string(arguments["account_id"])
@@ -542,16 +536,16 @@ enum MailMCPTools {
                 let account = try state.resolveAccount(idOrEmail: accountRef)
                 return (account, MailboxFreshness.memorySnapshot(account, state: state))
             }
-            let contactList = try await runMCPRead(gate: mcpFastReadGate) {
+            let (contacts, freshness) = try await runMCPRead(gate: mcpFastReadGate) {
                 let contacts = MailboxCacheStore.shared.frequentContacts(
                     accountID: account.id,
                     accountEmail: account.email,
                     limit: limit
                 )
                 let freshness = snapshot.withSyncedAt(accountID: account.id)
-                return ContactList(account: account.email, contacts: contacts, freshness: freshness)
+                return (contacts, freshness)
             }
-            return try encode(contactList)
+            return try MCPResponseFormatter.formatContacts(account: account.email, contacts: contacts, freshness: freshness)
 
         case "suggest_recipients":
             let accountRef = string(arguments["account_id"])
@@ -562,19 +556,15 @@ enum MailMCPTools {
                 let account = try state.resolveAccount(idOrEmail: accountRef)
                 return (account, MailboxFreshness.memorySnapshot(account, state: state))
             }
-            let contactList = try await runMCPRead(gate: mcpFastReadGate) {
+            let (contacts, freshness) = try await runMCPRead(gate: mcpFastReadGate) {
                 let contacts = MailboxCacheStore.shared.frequentContacts(accountID: account.id, accountEmail: account.email, limit: 40)
                 let filtered = query.isEmpty ? contacts : contacts.filter {
                     $0.address.lowercased().contains(query) || $0.name.lowercased().contains(query)
                 }
                 let freshness = snapshot.withSyncedAt(accountID: account.id)
-                return ContactList(
-                    account: account.email,
-                    contacts: Array(filtered.prefix(limit)),
-                    freshness: freshness
-                )
+                return (Array(filtered.prefix(limit)), freshness)
             }
-            return try encode(contactList)
+            return try MCPResponseFormatter.formatContacts(account: account.email, contacts: contacts, freshness: freshness)
 
         case "list_drafts":
             let accountRef = string(arguments["account_id"])
@@ -798,6 +788,10 @@ enum MailMCPTools {
         ["type": "number", "description": description]
     }
 
+    private static func boolProp(_ description: String) -> [String: Any] {
+        ["type": "boolean", "description": description]
+    }
+
     private static func arrayProp(_ description: String) -> [String: Any] {
         ["type": "array", "description": description, "items": ["type": "string"]]
     }
@@ -841,26 +835,6 @@ enum MailMCPTools {
             return value.compactMap { string($0) }
         }
         return []
-    }
-
-    private struct FolderCensus: Encodable, Sendable {
-        var account: String
-        var folderCount: Int
-        var note: String
-        var folders: [MailFolderCount]
-        var freshness: MailboxFreshness
-    }
-
-    private struct ContactList: Encodable, Sendable {
-        var account: String
-        var contacts: [MailContact]
-        var freshness: MailboxFreshness
-    }
-
-    private struct TagListing: Encodable, Sendable {
-        var account: String?
-        var tags: [TagSummary]
-        var note: String
     }
 
     private struct TagAccountResult: Encodable {
@@ -971,6 +945,8 @@ enum MailMCPTools {
 
     private static func searchMessages(arguments: [String: Any]) async throws -> String {
         let ids = accountIDs(arguments)
+        let includeAllAccounts = bool(arguments["include_all_accounts"])
+        let freshSince = try parseFreshSince(string(arguments["fresh_since"]))
         let request = LocalSearchRequest(
             query: string(arguments["query"]) ?? "",
             mailbox: string(arguments["mailbox"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
@@ -979,10 +955,14 @@ enum MailMCPTools {
             limit: int(arguments["limit"]),
             cursor: try LocalCursor.messagePosition(string(arguments["cursor"]))
         )
-        let scopedSnapshots = try await MainActor.run {
+        let (scopedSnapshots, ambiguousEmails) = try await MainActor.run {
             let state = AppState.shared
             let accounts = try state.resolveAccounts(ids: ids)
-            return accounts.map { (account: $0, freshness: MailboxFreshness.memorySnapshot($0, state: state)) }
+            let exposed = (try? state.resolveAccounts(ids: [])) ?? accounts
+            let counts = Dictionary(grouping: exposed, by: { $0.email.lowercased() }).mapValues(\.count)
+            let ambiguous = Set(counts.compactMap { $0.value > 1 ? $0.key : nil })
+            let snaps = accounts.map { (account: $0, freshness: MailboxFreshness.memorySnapshot($0, state: state)) }
+            return (snaps, ambiguous)
         }
         let result = try await runMCPRead(gate: mcpSearchGate) {
             let scoped = scopedSnapshots.map {
@@ -990,7 +970,55 @@ enum MailMCPTools {
             }
             return try LocalMailSearch.search(accounts: scoped, request: request)
         }
-        return try encodeLinked(result)
+        return try MCPResponseFormatter.formatSearch(
+            result,
+            includeAllAccounts: includeAllAccounts,
+            freshSince: freshSince,
+            ambiguousEmails: ambiguousEmails
+        )
+    }
+
+    static func parseFreshSince(_ raw: String?, now: Date = Date()) throws -> Date? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+
+        // 1. Complete ISO-8601 timestamp with timezone offset (with or without fractional seconds).
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = isoFrac.date(from: trimmed) {
+            return date
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        if let date = iso.date(from: trimmed) {
+            return date
+        }
+
+        // 2. Exact date-only YYYY-MM-DD (UTC midnight) — only when the entire string is a calendar date.
+        if trimmed.count == 10, trimmed.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+            let isoDateOnly = ISO8601DateFormatter()
+            isoDateOnly.formatOptions = [.withFullDate, .withDashSeparatorInDate]
+            if let date = isoDateOnly.date(from: trimmed) {
+                return date
+            }
+        }
+
+        // 3. Relative duration (e.g. 30m, 24h, 7d, 2w; optional leading "-").
+        let lower = trimmed.lowercased()
+        let cleaned = lower.hasPrefix("-") ? String(lower.dropFirst()) : lower
+        if cleaned.range(of: #"^\d+(?:\.\d+)?[mhdw]$"#, options: .regularExpression) != nil,
+           let amount = Double(cleaned.dropLast()), amount > 0 {
+            switch cleaned.last {
+            case "m": return now.addingTimeInterval(-amount * 60)
+            case "h": return now.addingTimeInterval(-amount * 3600)
+            case "d": return now.addingTimeInterval(-amount * 24 * 3600)
+            case "w": return now.addingTimeInterval(-amount * 7 * 24 * 3600)
+            default: break
+            }
+        }
+
+        throw MailMCPError.invalidInput("Invalid fresh_since '\(trimmed)'. Pass an ISO-8601 timestamp (e.g. 2026-12-29T01:10:00Z), YYYY-MM-DD, or a relative duration (e.g. 30m, 24h, 7d, 2w).")
     }
 
     private static func getThread(arguments: [String: Any]) async throws -> String {
@@ -998,6 +1026,8 @@ enum MailMCPTools {
             throw MailMCPError.invalidInput("thread_id is required")
         }
         let accountRef = string(arguments["account_id"])
+        let includeHTML = bool(arguments["include_html"])
+        let includeQuotes = bool(arguments["include_quotes"])
         let limit = LocalMailSearch.clampLimit(int(arguments["limit"]))
         let skip = try LocalCursor.olderThan(string(arguments["cursor"]))
         let (account, snapshot, mail, cacheActive) = try await MainActor.run {
@@ -1036,7 +1066,7 @@ enum MailMCPTools {
             messages[index].tags = tags[messages[index].id]
         }
         let returned = skip + page.slice.count
-        return try encodeLinked(LocalThreadResponse(
+        let response = LocalThreadResponse(
             account: account.email,
             accountID: account.id.uuidString,
             threadID: found.key,
@@ -1050,7 +1080,12 @@ enum MailMCPTools {
             note: page.hasOlder
                 ? "Oldest first. \(found.members.count - returned) earlier messages; pass nextCursor for them."
                 : "Oldest first. This is the start of the conversation."
-        ))
+        )
+        return try MCPResponseFormatter.formatThread(
+            response,
+            includeHTML: includeHTML,
+            includeQuotes: includeQuotes
+        )
     }
 
     private static let maxSyncWait = 120.0
@@ -1088,7 +1123,10 @@ enum MailMCPTools {
                     account: account.email,
                     accountID: account.id.uuidString,
                     request: (outcomes[account.id] ?? .alreadyQueued).rawValue,
-                    freshness: snapshot.withSyncedAt(accountID: account.id)
+                    freshness: MCPResponseFormatter.CompactFreshness(
+                        snapshot.withSyncedAt(accountID: account.id),
+                        alwaysIncludeState: true
+                    )
                 )
             }
         }
@@ -1104,7 +1142,7 @@ enum MailMCPTools {
         var account: String
         var accountID: String
         var request: String
-        var freshness: MailboxFreshness
+        var freshness: MCPResponseFormatter.CompactFreshness
     }
 
     private struct SyncRequestResult: Encodable {
@@ -1132,13 +1170,14 @@ enum MailMCPTools {
                                 let mail = try await MainActor.run { try AppState.shared.provider(for: account) }
                                 let ping = try await mail.testConnection()
                                 let resolved = try await mail.resolveMailboxes(["inbox", "spam", "trash"])
+                                let nonEmptyFolders = resolved.filter { !$0.name.isEmpty }
                                 return AccountProbe(
                                     account: account.email,
                                     accountID: account.id.uuidString,
                                     provider: account.provider.rawValue,
                                     status: "ok",
                                     ping: ping,
-                                    folders: resolved.filter { !$0.name.isEmpty },
+                                    folders: nonEmptyFolders.isEmpty ? nil : nonEmptyFolders,
                                     error: nil,
                                     elapsedMs: Int(Date().timeIntervalSince(started) * 1000)
                                 )
@@ -1151,7 +1190,7 @@ enum MailMCPTools {
                             provider: account.provider.rawValue,
                             status: "error",
                             ping: nil,
-                            folders: [],
+                            folders: nil,
                             error: error.localizedDescription,
                             elapsedMs: Int(Date().timeIntervalSince(started) * 1000)
                         )
@@ -1166,8 +1205,7 @@ enum MailMCPTools {
         return try encode(
             AccountProbeResult(
                 status: rows.contains(where: { $0.status != "ok" }) ? (rows.contains(where: { $0.status == "ok" }) ? "partial" : "error") : "ok",
-                accounts: rows,
-                note: "Folder discovery only. Message counts were not fetched."
+                accounts: rows
             )
         )
     }
@@ -1178,7 +1216,7 @@ enum MailMCPTools {
         var provider: String
         var status: String
         var ping: String?
-        var folders: [ResolvedMailbox]
+        var folders: [ResolvedMailbox]?
         var error: String?
         var elapsedMs: Int
     }
@@ -1186,24 +1224,21 @@ enum MailMCPTools {
     private struct AccountProbeResult: Encodable {
         var status: String
         var accounts: [AccountProbe]
-        var note: String
     }
 
     private static func makeEncoder(pretty: Bool) -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
+        encoder.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.sortedKeys, .withoutEscapingSlashes]
         return encoder
     }
 
     private static func encode<T: Encodable>(_ value: T) throws -> String {
-        let data = try makeEncoder(pretty: true).encode(value)
-        return String(decoding: data, as: UTF8.self)
+        try MCPResponseFormatter.encode(value)
     }
 
     private static func encode(_ value: Any) throws -> String {
-        let data = try JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        return String(decoding: data, as: UTF8.self)
+        try MCPResponseFormatter.encodeJSONObject(value)
     }
 
     /// Encodes `value` with a `link` on every message in it, so an agent can cite mail the user opens with one click.
